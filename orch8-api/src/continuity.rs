@@ -18,13 +18,13 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{Duration, SubsecRound, Utc};
-use orch8_publisher::capsule::SignedCapsuleManifest;
+use orch8_publisher::capsule::{SignedCapsuleManifest, sign_capsule_manifest};
 use orch8_publisher::grant::{
     SignedContinuationGrant, sign_continuation_grant, verify_signed_continuation_grant,
 };
@@ -48,11 +48,12 @@ use orch8_types::continuity_advanced::{
     DurableWritePhase, EvaluationId, EvaluationOutcome, EvaluationScope, EvaluationScore,
     ExtractedEffectMock, ExtractedTestFixture, FaultInjection, FaultKind, FaultLabRun,
     FaultProfile, FederationEnvelope, FederationPeerId, ForkEffectMode, GeneratedScenario,
-    InvariantId, InvariantResult, InvariantRule, LiveMigrationPlan, LiveMigrationRecord,
-    LiveMigrationState, LiveMigrationSummary, MigrationDisposition, MigrationPlanId,
-    OptimizationRecommendation, OwnershipTransition, ProviderCandidate, RecommendationId,
-    ReservationState, ResidencyEvidence, ReviewerCapabilities, ScenarioGenerationSpec, ScenarioId,
-    StateTransform, WhatIfRunRecord, WhatIfScenario, WorkflowInvariant,
+    InvariantId, InvariantResult, InvariantResultId, InvariantRule, LiveMigrationPlan,
+    LiveMigrationRecord, LiveMigrationState, LiveMigrationSummary, MigrationDisposition,
+    MigrationPlanId, OptimizationRecommendation, OwnershipTransition, ProviderCandidate,
+    RecommendationId, ReservationState, ResidencyEvidence, ReviewerCapabilities,
+    ScenarioGenerationSpec, ScenarioId, StateTransform, WhatIfRunRecord, WhatIfScenario,
+    WorkflowInvariant,
 };
 use orch8_types::ids::{InstanceId, SequenceId, TenantId};
 use orch8_types::release::{InFlightPolicy, ReleaseDecision, ReleaseState, WorkflowRelease};
@@ -145,6 +146,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/continuity/executions/{id}/invariants/results",
             get(list_invariant_results),
+        )
+        .route(
+            "/continuity/executions/{id}/invariants/results/{result_id}",
+            get(get_invariant_result),
         )
         .route(
             "/continuity/executions/{id}/evaluations",
@@ -781,14 +786,64 @@ async fn register_runtime(
     Ok((StatusCode::CREATED, Json(body.capabilities)))
 }
 
-async fn list_runtimes(
+#[derive(Debug, Deserialize)]
+pub(crate) struct ListRuntimesQuery {
+    tenant_id: String,
+    runtime_id: Option<RuntimeId>,
+}
+
+/// List live runtime advertisements for the tenant.
+///
+/// Device sessions can use the unfiltered list to discover eligible delegation
+/// destinations. Those records include only runtime ID, kind, handlers, observation
+/// time and expiry, with trust reported as registered. Exact UUID selection is
+/// available to ordinary authorized tenant reads.
+#[utoipa::path(get, path = "/runtimes", tag = "continuity",
+    params(("tenant_id" = String, Query, description = "Tenant that owns the runtime registrations"),
+           ("runtime_id" = Option<Uuid>, Query, description = "Read one live runtime by UUID, independent of the list limit")),
+    responses(
+        (status = 200, description = "Live runtime advertisements. Device sessions receive only reduced delegation destinations from the unfiltered list.",
+         body = Vec<RuntimeCapabilities>,
+         headers(("x-orch8-runtime-id" = String, description = "Confirmed exact runtime UUID, even when the result is empty"))),
+        (status = 403, description = "Tenant authorization or exact-read access is denied")
+    )
+)]
+pub(crate) async fn list_runtimes(
     State(state): State<AppState>,
     tenant_ctx: crate::auth::OptionalTenant,
     binding: crate::browser_sessions::OptionalBinding,
-    Query(query): Query<TenantQuery>,
-) -> Result<Json<Vec<RuntimeCapabilities>>, ApiError> {
+    Query(query): Query<ListRuntimesQuery>,
+) -> Result<impl IntoResponse, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
     let now = Utc::now();
+    if let Some(id) = query.runtime_id {
+        if crate::browser_sessions::device_binding(&binding).is_some() {
+            return Err(ApiError::Forbidden(
+                "Device sessions can list eligible delegation destinations".into(),
+            ));
+        }
+        let exact = state
+            .storage
+            .get_runtime_capability(&tenant_id, id, now)
+            .await
+            .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
+        let id_header = HeaderValue::from_str(&id.into_uuid().to_string())
+            .expect("a runtime UUID is a valid header");
+        return Ok((
+            [
+                (
+                    axum::http::header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store"),
+                ),
+                (
+                    axum::http::HeaderName::from_static("x-orch8-runtime-id"),
+                    id_header,
+                ),
+            ],
+            Json(exact.into_iter().collect::<Vec<_>>()),
+        )
+            .into_response());
+    }
     let runtimes = state
         .storage
         .list_runtime_capabilities(&tenant_id, now, 1_000)
@@ -801,9 +856,10 @@ async fn list_runtimes(
             runtimes,
             binding.runtime_id,
             now,
-        )));
+        ))
+        .into_response());
     }
-    Ok(Json(runtimes))
+    Ok(Json(runtimes).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1158,20 +1214,166 @@ pub(crate) async fn list_handoffs(
     }))
 }
 
+#[derive(Deserialize)]
+struct HandoffQuery {
+    tenant_id: String,
+    #[serde(default)]
+    include_export_requirements: bool,
+    #[serde(default)]
+    include_export_bundle: bool,
+}
+
+#[derive(Serialize)]
+struct StoredExportRequirements {
+    placement_decision_id: PlacementDecisionId,
+    requirements: CapsuleRequirements,
+}
+
+#[derive(Serialize)]
+struct HandoffDetail {
+    #[serde(flatten)]
+    handoff: ExecutionHandoff,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    export_requirements: Option<StoredExportRequirements>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    export_bundle: Option<StoredExportBundle>,
+}
+
+async fn authorized_handoff_placement(
+    state: &AppState,
+    tenant_id: &TenantId,
+    handoff: &ExecutionHandoff,
+) -> Result<PlacementDecision, ApiError> {
+    let placement_id = handoff.placement_decision_id.ok_or_else(|| {
+        ApiError::Conflict("handoff is missing dispatch placement evidence".into())
+    })?;
+    let placement = state
+        .storage
+        .get_placement_decision(tenant_id, placement_id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "placement decision"))?
+        .ok_or_else(|| ApiError::Conflict("handoff placement evidence no longer exists".into()))?;
+    if placement.id != placement_id
+        || placement.tenant_id != *tenant_id
+        || placement.continuity_id != handoff.continuity_id
+        || placement.epoch != handoff.expected_epoch
+        || placement.selected_runtime_id != Some(handoff.destination_runtime_id)
+    {
+        return Err(ApiError::Conflict(
+            "handoff requirements or ownership no longer match placement evidence".into(),
+        ));
+    }
+    Ok(placement)
+}
+
+#[derive(Serialize)]
+struct StoredExportBundle {
+    capsule: SignedCapsuleManifest,
+    payload_base64: String,
+}
+
+async fn read_stored_export_bundle(
+    state: &AppState,
+    tenant_id: &TenantId,
+    handoff: &ExecutionHandoff,
+) -> Result<StoredExportBundle, ApiError> {
+    let unavailable = || ApiError::Conflict("handoff has no recoverable Engine export".into());
+    let capsule_id = handoff
+        .capsule_id
+        .filter(|_| handoff.state == HandoffState::Exported)
+        .ok_or_else(unavailable)?;
+    let crypto = state.continuity_crypto.as_ref().ok_or_else(unavailable)?;
+    let publishable = || state.storage.capsule_cut_publishable(tenant_id, capsule_id);
+    if !publishable()
+        .await
+        .map_err(|error| ApiError::from_storage(error, "capsule cut"))?
+    {
+        return Err(unavailable());
+    }
+    let manifest = state
+        .storage
+        .get_capsule_manifest(tenant_id, capsule_id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "capsule manifest"))?
+        .ok_or_else(unavailable)?;
+    if manifest.capsule_id != capsule_id
+        || manifest.tenant_id != *tenant_id
+        || manifest.continuity_id != handoff.continuity_id
+        || manifest.epoch != handoff.expected_epoch
+        || manifest.source_runtime_id != handoff.source_runtime_id
+        || manifest.allowed_destination_runtime_id != Some(handoff.destination_runtime_id)
+        || manifest.signing_key_id != crypto.signing_key_id
+        || manifest.expires_at <= Utc::now()
+    {
+        return Err(unavailable());
+    }
+    let payload = state
+        .storage
+        .get_artifact(&manifest.payload_artifact.key)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "capsule payload"))?
+        .ok_or_else(unavailable)?;
+    let current = state
+        .storage
+        .get_handoff(tenant_id, handoff.id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "handoff"))?;
+    if current.as_ref() != Some(handoff)
+        || manifest.expires_at <= Utc::now()
+        || payload.len() as u64 != manifest.payload_artifact.bytes
+        || hex_sha256(&payload) != manifest.payload_artifact.sha256
+        || !publishable()
+            .await
+            .map_err(|error| ApiError::from_storage(error, "capsule cut"))?
+    {
+        return Err(unavailable());
+    }
+    let capsule = sign_capsule_manifest(manifest, &crypto.signing_key).map_err(|_| {
+        ApiError::Internal("stored capsule signature could not be reconstructed".into())
+    })?;
+    Ok(StoredExportBundle {
+        capsule,
+        payload_base64: BASE64.encode(payload),
+    })
+}
+
 async fn get_handoff(
     State(state): State<AppState>,
     tenant_ctx: crate::auth::OptionalTenant,
     Path(id): Path<HandoffId>,
-    Query(query): Query<TenantQuery>,
-) -> Result<Json<ExecutionHandoff>, ApiError> {
+    Query(query): Query<HandoffQuery>,
+) -> Result<Json<HandoffDetail>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
+    if query.include_export_requirements && query.include_export_bundle {
+        return Err(ApiError::InvalidArgument(
+            "choose one handoff projection".into(),
+        ));
+    }
     let handoff = state
         .storage
         .get_handoff(&tenant_id, id)
         .await
         .map_err(|error| ApiError::from_storage(error, "handoff"))?
         .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
-    Ok(Json(handoff))
+    let export_requirements = if query.include_export_requirements {
+        let placement = authorized_handoff_placement(&state, &tenant_id, &handoff).await?;
+        Some(StoredExportRequirements {
+            placement_decision_id: placement.id,
+            requirements: placement.requirements,
+        })
+    } else {
+        None
+    };
+    let export_bundle = if query.include_export_bundle {
+        Some(read_stored_export_bundle(&state, &tenant_id, &handoff).await?)
+    } else {
+        None
+    };
+    Ok(Json(HandoffDetail {
+        handoff,
+        export_requirements,
+        export_bundle,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1315,20 +1517,8 @@ async fn export_handoff(
             "handoff source ownership has changed".into(),
         ));
     }
-    let placement_id = handoff.placement_decision_id.ok_or_else(|| {
-        ApiError::Conflict("handoff is missing dispatch placement evidence".into())
-    })?;
-    let authorized = state
-        .storage
-        .get_placement_decision(&tenant_id, placement_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "placement decision"))?
-        .ok_or_else(|| ApiError::Conflict("handoff placement evidence no longer exists".into()))?;
-    if authorized.requirements != body.requirements
-        || authorized.continuity_id != handoff.continuity_id
-        || authorized.epoch != execution.epoch
-        || authorized.selected_runtime_id != Some(handoff.destination_runtime_id)
-    {
+    let authorized = authorized_handoff_placement(&state, &tenant_id, &handoff).await?;
+    if authorized.requirements != body.requirements {
         return Err(ApiError::Conflict(
             "handoff requirements or ownership no longer match placement evidence".into(),
         ));
@@ -3029,6 +3219,54 @@ async fn list_invariant_results(
     Ok(Json(results))
 }
 
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub(crate) struct InvariantResultLookup {
+    tenant_id: TenantId,
+    continuity_id: ContinuityId,
+    result_id: InvariantResultId,
+    result: Option<InvariantResult>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/continuity/executions/{id}/invariants/results/{result_id}",
+    tag = "continuity",
+    params(
+        ("id" = ContinuityId, Path, description = "Continuity execution ID"),
+        ("result_id" = InvariantResultId, Path, description = "Stored invariant report ID"),
+        ("tenant_id" = String, Query, description = "Execution tenant"),
+    ),
+    responses(
+        (status = 200, description = "Exact report lookup", body = InvariantResultLookup),
+        (status = 404, description = "Continuity execution not found"),
+    )
+)]
+pub(crate) async fn get_invariant_result(
+    State(state): State<AppState>,
+    tenant_ctx: crate::auth::OptionalTenant,
+    Path((id, result_id)): Path<(ContinuityId, InvariantResultId)>,
+    Query(query): Query<TenantQuery>,
+) -> Result<Json<InvariantResultLookup>, ApiError> {
+    let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
+    state
+        .storage
+        .get_continuity_execution(&tenant_id, id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let result = state
+        .storage
+        .get_invariant_result(&tenant_id, id, result_id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "invariant result"))?;
+    Ok(Json(InvariantResultLookup {
+        tenant_id,
+        continuity_id: id,
+        result_id,
+        result,
+    }))
+}
+
 fn collect_output_paths(
     outputs: &[orch8_types::output::BlockOutput],
 ) -> std::collections::BTreeSet<(orch8_types::ids::BlockId, String)> {
@@ -3198,20 +3436,50 @@ async fn reserve_execution_budget(
     Ok((StatusCode::CREATED, Json(reservation)))
 }
 
-async fn list_execution_budget_reservations(
+#[derive(Debug, Deserialize)]
+pub(crate) struct BudgetReservationsQuery {
+    tenant_id: String,
+    reservation_id: Option<BudgetReservationId>,
+}
+
+#[utoipa::path(get, path = "/continuity/executions/{id}/budget-reservations", tag = "continuity",
+    params(
+        ("id" = uuid::Uuid, Path, description = "Continuity execution ID"),
+        ("tenant_id" = String, Query, description = "Tenant that owns the execution"),
+        ("reservation_id" = Option<uuid::Uuid>, Query, description = "Find one stored reservation by ID, including outside the recent inventory"),
+    ),
+    responses((status = 200, description = "Up to 1,000 recent records, or zero or one scoped record for an exact ID lookup",
+        body = Vec<BudgetReservation>,
+        headers(("x-orch8-budget-reservation-lookup" = String, description = "The requested UUID when an exact lookup was performed"))))
+)]
+pub(crate) async fn list_execution_budget_reservations(
     State(state): State<AppState>,
     tenant_ctx: crate::auth::OptionalTenant,
     Path(id): Path<ContinuityId>,
-    Query(query): Query<TenantQuery>,
-) -> Result<Json<Vec<BudgetReservation>>, ApiError> {
+    Query(query): Query<BudgetReservationsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
     continuity_instance(&state, &tenant_id, id).await?;
-    state
+    let mut headers = HeaderMap::new();
+    if let Some(reservation_id) = query.reservation_id {
+        let record = state
+            .storage
+            .get_budget_reservation(&tenant_id, reservation_id)
+            .await
+            .map_err(|error| ApiError::from_storage(error, "budget reservation"))?
+            .filter(|record| record.tenant_id == tenant_id && record.continuity_id == id);
+        headers.insert(
+            "x-orch8-budget-reservation-lookup",
+            HeaderValue::from_str(&reservation_id.to_string()).expect("UUID is ASCII"),
+        );
+        return Ok((headers, Json(record.into_iter().collect())));
+    }
+    let records = state
         .storage
         .list_budget_reservations(&tenant_id, id, 1_000)
         .await
-        .map(Json)
-        .map_err(|error| ApiError::from_storage(error, "budget reservations"))
+        .map_err(|error| ApiError::from_storage(error, "budget reservations"))?;
+    Ok((headers, Json(records)))
 }
 
 #[derive(Debug, Deserialize)]

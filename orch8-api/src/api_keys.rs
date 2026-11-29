@@ -13,11 +13,12 @@ use axum::Router;
 use axum::extract::{Json, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{delete, post};
+use axum::routing::{delete, get, post};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use orch8_types::api_key::ApiCapability;
+pub use orch8_types::api_key::ApiKeyMetadata as ApiKeyInfo;
 use orch8_types::ids::TenantId;
 
 use crate::AppState;
@@ -27,7 +28,12 @@ use crate::error::ApiError;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api-keys", post(create_api_key).get(list_api_keys))
-        .route("/api-keys/{id}", delete(revoke_api_key))
+        .route(
+            "/api-keys/{id}",
+            get(get_api_key_metadata).delete(revoke_api_key),
+        )
+        .route("/api-keys/{id}/scoped", delete(revoke_tenant_api_key))
+        .route("/api-keys/inventory/page", get(api_key_inventory_page))
 }
 
 /// Require that the caller authenticated with the root/admin key.
@@ -68,34 +74,6 @@ pub struct CreatedApiKey {
     pub secret: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-/// List/metadata view — never includes the secret or its hash.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct ApiKeyInfo {
-    pub id: String,
-    pub tenant_id: String,
-    pub name: String,
-    pub capabilities: Vec<ApiCapability>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub revoked: bool,
-}
-
-impl From<orch8_types::api_key::ApiKeyRecord> for ApiKeyInfo {
-    fn from(r: orch8_types::api_key::ApiKeyRecord) -> Self {
-        Self {
-            id: r.id,
-            tenant_id: r.tenant_id,
-            name: r.name,
-            capabilities: r.capabilities,
-            created_at: r.created_at,
-            last_used_at: r.last_used_at,
-            expires_at: r.expires_at,
-            revoked: r.revoked,
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,6 +154,154 @@ async fn list_api_keys(
         .map_err(|e| ApiError::from_storage(e, "api_key"))?;
     let infos: Vec<ApiKeyInfo> = keys.into_iter().map(ApiKeyInfo::from).collect();
     Ok(Json(infos))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExactApiKeyQuery {
+    tenant_id: String,
+}
+
+fn exact_tenant(tenant_id: String) -> Result<TenantId, ApiError> {
+    if tenant_id.trim().is_empty() || tenant_id.contains('\0') {
+        return Err(ApiError::InvalidArgument(
+            "tenant_id query parameter is required".into(),
+        ));
+    }
+    Ok(TenantId::unchecked(tenant_id))
+}
+
+const API_KEY_PAGE_SIZE: u32 = 250;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApiKeyInventoryQuery {
+    tenant_id: String,
+    after: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ApiKeyInventoryPage {
+    tenant_id: String,
+    /// Exclusive public ID cursor used by the requested page.
+    #[schema(required = true)]
+    after: Option<String>,
+    items: Vec<ApiKeyInfo>,
+    /// Last public ID when another page is available.
+    #[schema(required = true)]
+    next_after: Option<String>,
+}
+
+#[utoipa::path(
+    get, path = "/api-keys/inventory/page", tag = "api_keys",
+    params(("tenant_id" = String, Query, description = "Key owner tenant"),
+           ("after" = Option<String>, Query, description = "Exclusive public ID from the previous page")),
+    responses((status = 200, description = "Up to 250 redacted keys ordered by public ID", body = ApiKeyInventoryPage),
+              (status = 400, description = "Invalid query or cursor"),
+              (status = 403, description = "Root authorization required"))
+)]
+pub(crate) async fn api_key_inventory_page(
+    State(state): State<AppState>,
+    admin: OptionalAdmin,
+    Query(query): Query<ApiKeyInventoryQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_admin(&admin)?;
+    let tenant = exact_tenant(query.tenant_id)?;
+    if query
+        .after
+        .as_ref()
+        .is_some_and(|cursor| cursor.len() > 4096 || cursor.contains('\0'))
+    {
+        return Err(ApiError::InvalidArgument(
+            "invalid API key inventory cursor".into(),
+        ));
+    }
+    let mut items = state
+        .storage
+        .api_key_inventory_page(&tenant, query.after.as_deref(), API_KEY_PAGE_SIZE + 1)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "api_key"))?;
+    let has_more = items.len() > API_KEY_PAGE_SIZE as usize;
+    items.truncate(API_KEY_PAGE_SIZE as usize);
+    let next_after = items
+        .last()
+        .filter(|_| has_more)
+        .map(|item| item.id.clone());
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(ApiKeyInventoryPage {
+            tenant_id: tenant.as_str().to_owned(),
+            after: query.after,
+            items,
+            next_after,
+        }),
+    ))
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ApiKeyLookup {
+    tenant_id: String,
+    id: String,
+    #[schema(required = true)]
+    key: Option<orch8_types::api_key::ApiKeyMetadata>,
+}
+
+#[utoipa::path(
+    get, path = "/api-keys/{id}", tag = "api_keys",
+    params(("id" = String, Path, description = "Public key ID"),
+           ("tenant_id" = String, Query, description = "Key owner tenant")),
+    responses((status = 200, description = "Exact metadata or null for a tenant-scoped miss", body = ApiKeyLookup),
+              (status = 403, description = "Root authorization required"))
+)]
+pub(crate) async fn get_api_key_metadata(
+    State(state): State<AppState>,
+    admin: OptionalAdmin,
+    Path(id): Path<String>,
+    Query(query): Query<ExactApiKeyQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_admin(&admin)?;
+    let tenant = exact_tenant(query.tenant_id)?;
+    let key = state
+        .storage
+        .get_api_key_metadata(&tenant, &id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "api_key"))?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(ApiKeyLookup {
+            tenant_id: tenant.as_str().to_owned(),
+            id,
+            key,
+        }),
+    ))
+}
+
+#[utoipa::path(
+    delete, path = "/api-keys/{id}/scoped", tag = "api_keys",
+    params(("id" = String, Path, description = "Public key ID"),
+           ("tenant_id" = String, Query, description = "Key owner tenant")),
+    responses((status = 204, description = "Tenant key revoked"),
+              (status = 403, description = "Root authorization required"),
+              (status = 404, description = "No key with this ID in the tenant"))
+)]
+pub(crate) async fn revoke_tenant_api_key(
+    State(state): State<AppState>,
+    admin: OptionalAdmin,
+    Path(id): Path<String>,
+    Query(query): Query<ExactApiKeyQuery>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&admin)?;
+    let tenant = exact_tenant(query.tenant_id)?;
+    let revoked = state
+        .storage
+        .revoke_tenant_api_key(&tenant, &id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "api_key"))?;
+    if revoked {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound("api_key".into()))
+    }
 }
 
 async fn revoke_api_key(

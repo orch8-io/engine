@@ -100,6 +100,9 @@ pub(super) async fn list_deliveries(
           -- Filter on the final attempt's class *before* LIMIT (see the
           -- Postgres twin).
           WHERE (?5 IS NULL OR d.last_error_class = ?5)
+            AND (?7 IS NULL OR d.last_attempt_at >= ?7)
+            AND (?8 IS NULL OR d.last_attempt_at < ?8)
+            AND (?9 IS NULL OR (d.last_attempt_at, d.delivery_id) < (?9, ?10))
           ORDER BY d.last_attempt_at DESC, d.delivery_id DESC
           LIMIT ?4",
     )
@@ -109,6 +112,10 @@ pub(super) async fn list_deliveries(
     .bind(i64::from(limit))
     .bind(class_to_str(filter.error_class))
     .bind(filter.instance_id.map(|id| id.to_string()))
+    .bind(filter.last_attempt_from.map(ts))
+    .bind(filter.last_attempt_before.map(ts))
+    .bind(filter.after.map(|(time, _)| ts(time)))
+    .bind(filter.after.map(|(_, id)| id.to_string()))
     .fetch_all(&storage.pool)
     .await?;
 

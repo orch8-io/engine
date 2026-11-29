@@ -2,7 +2,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use orch8_types::error::StorageError;
-use orch8_types::webhook_outbox::{WebhookOutboxEntry, WebhookOutboxStatus};
+use orch8_types::webhook_outbox::{ParkedWebhookSummary, WebhookOutboxEntry, WebhookOutboxStatus};
 
 use super::SqliteStorage;
 use super::helpers::{begin_immediate, parse_ts, ts};
@@ -107,6 +107,65 @@ pub(super) async fn get(
     .fetch_optional(&storage.pool)
     .await?;
     row.as_ref().map(row_to_entry).transpose()
+}
+
+pub(super) async fn inventory_page(
+    store: &SqliteStorage,
+    after: Option<Uuid>,
+    limit: u32,
+) -> Result<Vec<ParkedWebhookSummary>, StorageError> {
+    let rows = sqlx::query(
+        "SELECT id, url, event_type, instance_id, attempts, created_at, delivery_id
+         FROM webhook_outbox WHERE status = 'parked' AND id >= COALESCE(?1, '')
+           AND (?1 IS NULL OR id <> ?1) ORDER BY id LIMIT ?2",
+    )
+    .bind(after.map(|id| id.to_string()))
+    .bind(i64::from(limit))
+    .fetch_all(&store.pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(ParkedWebhookSummary {
+                id: Uuid::parse_str(row.get::<&str, _>("id"))
+                    .map_err(|error| StorageError::Query(error.to_string()))?,
+                instance_id: row
+                    .get::<Option<&str>, _>("instance_id")
+                    .and_then(|value| Uuid::parse_str(value).ok()),
+                delivery_id: row
+                    .get::<Option<&str>, _>("delivery_id")
+                    .and_then(|value| Uuid::parse_str(value).ok()),
+                created_at: parse_ts(row.get::<&str, _>("created_at"))?,
+                url: row.get("url"),
+                event_type: row.get("event_type"),
+                attempts: row.get("attempts"),
+            })
+        })
+        .collect()
+}
+
+pub(super) async fn list_for_delivery(
+    store: &SqliteStorage,
+    delivery_id: Uuid,
+    limit: u32,
+) -> Result<Vec<WebhookOutboxEntry>, StorageError> {
+    let rows = sqlx::query(
+        "SELECT id, url, event_type, instance_id, payload, attempts, last_error, created_at, delivery_id, status, next_attempt_at, claimed_at
+         FROM webhook_outbox WHERE status = 'parked' AND delivery_id = ?1
+         ORDER BY created_at DESC, id DESC LIMIT ?2",
+    )
+    .bind(delivery_id.to_string())
+    .bind(i64::from(limit))
+    .fetch_all(&store.pool)
+    .await?;
+    rows.iter().map(row_to_entry).collect()
+}
+
+pub(super) async fn discard_parked(store: &SqliteStorage, id: Uuid) -> Result<bool, StorageError> {
+    let result = sqlx::query("DELETE FROM webhook_outbox WHERE id = ?1 AND status = 'parked'")
+        .bind(id.to_string())
+        .execute(&store.pool)
+        .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 pub(super) async fn delete(storage: &SqliteStorage, id: Uuid) -> Result<(), StorageError> {

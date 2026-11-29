@@ -478,6 +478,9 @@ async fn next_fires_returns_n_ascending_instants() {
     assert_eq!(resp.status(), StatusCode::OK);
     let out: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(out["timezone"], "America/New_York");
+    assert_eq!(out["cron_expr"], "0 * * * *");
+    assert_eq!(out["enabled"], true);
+    assert!(out.get("metadata").is_none());
     let fires = out["fires"].as_array().unwrap();
     assert_eq!(fires.len(), 5);
     // Strictly ascending — proves the iterative bound advances.

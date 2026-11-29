@@ -886,6 +886,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
     revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_api_keys_inventory ON api_keys(tenant_id, id COLLATE BINARY);
 
 CREATE TABLE IF NOT EXISTS webhook_outbox (
     id          TEXT PRIMARY KEY,
@@ -1774,6 +1775,10 @@ CREATE INDEX IF NOT EXISTS idx_mobile_approval_requests_settled_created
 -- Parked-row prune (Postgres migration 111).
 CREATE INDEX IF NOT EXISTS idx_webhook_outbox_parked_created
     ON webhook_outbox(created_at) WHERE status = 'parked';
+CREATE INDEX IF NOT EXISTS idx_webhook_outbox_parked_delivery
+    ON webhook_outbox(delivery_id, created_at DESC, id DESC) WHERE status = 'parked' AND delivery_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_webhook_outbox_parked_inventory
+    ON webhook_outbox(id) WHERE status = 'parked';
 -- Embed-token revocation + sub-tenant suspension (Postgres migration 115).
 CREATE TABLE IF NOT EXISTS sub_tenant_status (
     tenant_id TEXT NOT NULL,

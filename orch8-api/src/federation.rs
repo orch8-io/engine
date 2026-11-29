@@ -6,6 +6,7 @@
 //!   — the per-tenant trust registry. Writes require the root/admin key: a
 //!   peer entry authorizes another organization to start sequences here and
 //!   receive declared outputs, which is a platform-level trust decision.
+//! - `GET /federation/calls` — outbound call locators for one tenant execution.
 //! - `GET /federation/calls/{call_id}` — outbound call status (tenant-scoped).
 //! - `POST /api/v1/federation/inbound` — the transport endpoint. It is mounted
 //!   *outside* API-key auth ([`inbound_routes`]); the ed25519 envelope from a
@@ -18,7 +19,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
@@ -28,9 +29,10 @@ use orch8_types::continuity_advanced::FederationPeerId;
 use orch8_types::error::StorageError;
 use orch8_types::federation::{
     DISCLOSE_ALL, FEDERATION_INBOUND_PATH, FEDERATION_PROTOCOL_VERSION, FederationCall,
-    FederationIdentity, FederationPeerRecord, FederationRequest, FederationRequestKind,
-    FederationResponse, PeerInboundPolicy, PeerOutboundPolicy, PeerRelationship, RemoteCallState,
-    SignedFederationMessage, call_continuity_id, inbound_idempotency_key,
+    FederationCallLocator, FederationIdentity, FederationPeerRecord, FederationRequest,
+    FederationRequestKind, FederationResponse, PeerInboundPolicy, PeerOutboundPolicy,
+    PeerRelationship, RemoteCallState, SignedFederationMessage, call_continuity_id,
+    inbound_idempotency_key,
 };
 use orch8_types::ids::{BlockId, InstanceId, Namespace, TenantId};
 use orch8_types::instance::{InstanceState, Priority, TaskInstance};
@@ -70,6 +72,7 @@ pub(crate) fn routes() -> Router<AppState> {
             "/federation/peers/{peer_id}",
             get(get_peer).put(update_peer).delete(delete_peer),
         )
+        .route("/federation/calls", get(list_calls))
         .route("/federation/calls/{call_id}", get(get_call))
 }
 
@@ -333,6 +336,71 @@ pub(crate) async fn delete_peer(
     } else {
         Err(ApiError::NotFound(format!("federation peer {peer_id}")))
     }
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FederationCallQuery {
+    tenant_id: Option<String>,
+    instance_id: Uuid,
+    block_id: Option<String>,
+    after: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct FederationCallPage {
+    tenant_id: TenantId,
+    instance_id: InstanceId,
+    block_id: Option<BlockId>,
+    items: Vec<FederationCallLocator>,
+    next_after: Option<Uuid>,
+}
+
+#[utoipa::path(get, path = "/federation/calls", tag = "federation",
+    params(FederationCallQuery),
+    responses((status = 200, body = FederationCallPage), (status = 400))
+)]
+pub(crate) async fn list_calls(
+    State(state): State<AppState>,
+    admin: OptionalAdmin,
+    tenant_ctx: OptionalTenant,
+    Query(query): Query<FederationCallQuery>,
+) -> Result<Json<FederationCallPage>, ApiError> {
+    const PAGE_SIZE: usize = 50;
+    let tenant_id = tenant_of(&tenant_ctx, &admin, query.tenant_id.as_deref())?;
+    if query
+        .block_id
+        .as_ref()
+        .is_some_and(|id| id.is_empty() || id.len() > 4096 || id.contains('\0'))
+    {
+        return Err(ApiError::InvalidArgument("invalid block_id".into()));
+    }
+    let instance_id = InstanceId::from_uuid(query.instance_id);
+    let block_id = query.block_id.map(BlockId::new);
+    let mut items = state
+        .storage
+        .list_federation_call_locators(
+            &tenant_id,
+            instance_id,
+            block_id.as_ref(),
+            query.after,
+            PAGE_SIZE as u32 + 1,
+        )
+        .await
+        .map_err(|error| ApiError::from_storage(error, "federation calls"))?;
+    let next_after = if items.len() > PAGE_SIZE {
+        items.truncate(PAGE_SIZE);
+        items.last().map(|call| call.call_id)
+    } else {
+        None
+    };
+    Ok(Json(FederationCallPage {
+        tenant_id,
+        instance_id,
+        block_id,
+        items,
+        next_after,
+    }))
 }
 
 #[utoipa::path(get, path = "/federation/calls/{call_id}", tag = "federation",

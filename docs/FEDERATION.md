@@ -132,6 +132,12 @@ store result, send human_input:<block> → gate opens → handler returns result
 - **Cancellation propagates.** If the local instance becomes terminal (cancelled, failed, or completed through another path) while the call is outstanding, the poller sends a signed `cancel`. The receiver enqueues a normal `cancel` signal, which also cascades to the remote instance's children. Cancel delivery is retried up to 10 times.
 - **Cross-cluster children** (`relationship: "cluster"`) use the same path. The request additionally carries the parent `{instance_id, block_id}`, which the child records under `metadata.federation.parent`. Organization peers never receive it.
 
+### Find outbound calls
+
+On a Cloud execution page, use **Find calls for this execution** or select a step and use **Find calls for selected step**. The list also works while the step is waiting for the peer. Open a call to review its private evidence through the Federation inspector.
+
+`GET /api/v1/federation/calls?instance_id=<execution UUID>` returns up to 50 call IDs, step IDs, and states in UUID order for the selected tenant. Pass `block_id` to match one exact step. Send the response's `next_after` as `after` to continue with the same execution and step filters. Use `GET /api/v1/federation/calls/{call_id}` for the full record.
+
 ### Transport security
 
 - Peer endpoints must be `https://`. `ORCH8_FEDERATION_ALLOW_HTTP=1` allows `http://`, for loopback tests only.

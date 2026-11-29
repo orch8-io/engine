@@ -61,6 +61,20 @@ impl Default for WebhookOutboxStatus {
     }
 }
 
+/// Searchable parked delivery metadata. The payload is read separately on inspection.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ParkedWebhookSummary {
+    pub id: Uuid,
+    pub url: String,
+    pub event_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<Uuid>,
+    pub attempts: i32,
+    pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<Uuid>,
+}
+
 /// One outbound webhook delivery. `Pending`/`InFlight` rows are being worked
 /// by the engine; `Parked` rows failed after all retries and were kept for
 /// manual inspection / redelivery.

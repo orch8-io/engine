@@ -184,6 +184,12 @@ pub struct DeliveryFilter {
     /// `Some(true)` = only delivered, `Some(false)` = only failed.
     pub delivered: Option<bool>,
     pub error_class: Option<DeliveryErrorClass>,
+    /// Inclusive lower bound on the group's latest attempt time.
+    pub last_attempt_from: Option<DateTime<Utc>>,
+    /// Exclusive upper bound on the group's latest attempt time.
+    pub last_attempt_before: Option<DateTime<Utc>>,
+    /// Exclusive continuation position in descending time and delivery UUID order.
+    pub after: Option<(DateTime<Utc>, Uuid)>,
 }
 
 #[cfg(test)]

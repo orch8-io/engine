@@ -217,6 +217,14 @@ impl FederationCallState {
     }
 }
 
+/// Locator for an outbound call. Private invocation evidence is read separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FederationCallLocator {
+    pub call_id: Uuid,
+    pub block_id: BlockId,
+    pub state: FederationCallState,
+}
+
 /// Durable record of one outbound call. `version` is the CAS token.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct FederationCall {

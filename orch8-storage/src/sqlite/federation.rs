@@ -8,8 +8,10 @@ use uuid::Uuid;
 
 use orch8_types::continuity_advanced::FederationPeerId;
 use orch8_types::error::StorageError;
-use orch8_types::federation::{FederationCall, FederationPeerRecord, RegionFence};
-use orch8_types::ids::TenantId;
+use orch8_types::federation::{
+    FederationCall, FederationCallLocator, FederationPeerRecord, RegionFence,
+};
+use orch8_types::ids::{BlockId, InstanceId, TenantId};
 
 use super::SqliteStorage;
 
@@ -147,6 +149,32 @@ pub(super) async fn get_call(
             .await?;
     row.map(|row| decode(&row.get::<String, _>("record")))
         .transpose()
+}
+
+pub(super) async fn list_call_locators(
+    store: &SqliteStorage,
+    tenant_id: &TenantId,
+    instance_id: InstanceId,
+    block_id: Option<&BlockId>,
+    after: Option<Uuid>,
+    limit: u32,
+) -> Result<Vec<FederationCallLocator>, StorageError> {
+    let rows = sqlx::query_scalar(
+        "SELECT json_object('call_id', call_id, 'block_id', json_extract(record, '$.block_id'), 'state', state)
+         FROM federation_calls
+         WHERE tenant_id = ?1 AND instance_id = ?2
+           AND (?3 IS NULL OR json_extract(record, '$.block_id') = ?3)
+           AND (?4 IS NULL OR call_id > ?4)
+         ORDER BY call_id LIMIT ?5",
+    )
+    .bind(tenant_id.as_str())
+    .bind(instance_id.to_string())
+    .bind(block_id.map(BlockId::as_str))
+    .bind(after.map(|id| id.to_string()))
+    .bind(i64::from(limit.min(51)))
+    .fetch_all(&store.pool)
+    .await?;
+    rows.iter().map(|row: &String| decode(row)).collect()
 }
 
 pub(super) async fn cas_call(

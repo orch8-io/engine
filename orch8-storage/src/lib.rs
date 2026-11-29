@@ -78,7 +78,7 @@ use orch8_types::continuity::{
 };
 use orch8_types::continuity_advanced::{
     AttentionTask, AttentionTaskId, BudgetReservation, EvaluationScore, FederationEnvelope,
-    InvariantResult, WorkflowInvariant,
+    InvariantResult, InvariantResultId, WorkflowInvariant,
 };
 use orch8_types::cron::CronSchedule;
 pub use orch8_types::dedupe::DedupeScope;
@@ -2827,6 +2827,29 @@ pub trait WorkerStore: Send + Sync + 'static {
         id: Uuid,
     ) -> Result<Option<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError>;
 
+    /// Read only parked metadata in ascending UUID order, without reading payloads.
+    async fn parked_webhook_inventory_page(
+        &self,
+        _after: Option<Uuid>,
+        _limit: u32,
+    ) -> Result<Vec<orch8_types::webhook_outbox::ParkedWebhookSummary>, StorageError> {
+        Err(StorageError::Unsupported("parked webhook inventory".into()))
+    }
+
+    /// Read parked rows by the delivery group that preceded parking.
+    async fn list_parked_webhooks_for_delivery(
+        &self,
+        _delivery_id: Uuid,
+        _limit: u32,
+    ) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError> {
+        Err(StorageError::Unsupported("parked webhook delivery lookup".into()))
+    }
+
+    /// Discard an outbox row only if it is still parked.
+    async fn discard_parked_webhook_outbox(&self, _id: Uuid) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported("parked webhook discard".into()))
+    }
+
     /// Remove a parked delivery (after a successful redelivery or a discard).
     async fn delete_webhook_outbox(&self, id: Uuid) -> Result<(), StorageError>;
 
@@ -3716,6 +3739,16 @@ pub trait AdminStore: Send + Sync + 'static {
         id: &str,
     ) -> Result<ClaimedRead<Option<orch8_types::credential::CredentialDef>>, StorageError>;
 
+    /// Enumerate redacted metadata in bytewise ID order, excluding the cursor.
+    async fn credential_inventory_page(
+        &self,
+        _tenant_id: Option<&TenantId>,
+        _after: Option<&str>,
+        _limit: u32,
+    ) -> Result<Vec<orch8_types::credential::CredentialInventoryEntry>, StorageError> {
+        Err(StorageError::Unsupported("credential inventory".into()))
+    }
+
     async fn list_credentials(
         &self,
         tenant_id: Option<&TenantId>,
@@ -3804,6 +3837,34 @@ pub trait AdminStore: Send + Sync + 'static {
         &self,
         tenant_id: &TenantId,
     ) -> Result<Vec<orch8_types::api_key::ApiKeyRecord>, StorageError>;
+
+    /// Read one exact tenant key without selecting its stored hash.
+    async fn get_api_key_metadata(
+        &self,
+        _tenant_id: &TenantId,
+        _id: &str,
+    ) -> Result<Option<orch8_types::api_key::ApiKeyMetadata>, StorageError> {
+        Err(StorageError::Unsupported("API key metadata lookup".into()))
+    }
+
+    /// Read redacted key metadata in ascending bytewise ID order.
+    async fn api_key_inventory_page(
+        &self,
+        _tenant_id: &TenantId,
+        _after: Option<&str>,
+        _limit: u32,
+    ) -> Result<Vec<orch8_types::api_key::ApiKeyMetadata>, StorageError> {
+        Err(StorageError::Unsupported("API key inventory paging".into()))
+    }
+
+    /// Revoke only a key owned by the selected tenant.
+    async fn revoke_tenant_api_key(
+        &self,
+        _tenant_id: &TenantId,
+        _id: &str,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported("tenant API key revocation".into()))
+    }
 
     /// Revoke a key by id. Returns `true` if a key was revoked, `false` if no
     /// key with that id exists.
@@ -5932,6 +5993,18 @@ pub trait ContinuityStore: Send + Sync + 'static {
         call_id: Uuid,
     ) -> Result<Option<orch8_types::federation::FederationCall>, StorageError>;
 
+    /// List locators in call UUID order within the exact tenant and execution.
+    async fn list_federation_call_locators(
+        &self,
+        _tenant_id: &TenantId,
+        _instance_id: InstanceId,
+        _block_id: Option<&BlockId>,
+        _after: Option<Uuid>,
+        _limit: u32,
+    ) -> Result<Vec<orch8_types::federation::FederationCallLocator>, StorageError> {
+        Err(StorageError::Unsupported("federation call lookup by execution".into()))
+    }
+
     /// Compare-and-swap on `version`: persists `next` (whose `version` must
     /// be `expected_version + 1`) only if the stored row is still at
     /// `expected_version`.
@@ -5973,6 +6046,21 @@ pub trait ContinuityStore: Send + Sync + 'static {
         fingerprint: &str,
         limit: u32,
     ) -> Result<Vec<DlqIncidentReproduction>, StorageError>;
+
+    async fn list_incident_reproductions_after(
+        &self,
+        tenant_id: &TenantId,
+        fingerprint: &str,
+        after: orch8_types::continuity_advanced::IncidentCaseId,
+        limit: u32,
+    ) -> Result<Vec<DlqIncidentReproduction>, StorageError>;
+
+    async fn get_incident_reproduction(
+        &self,
+        tenant_id: &TenantId,
+        fingerprint: &str,
+        id: orch8_types::continuity_advanced::IncidentCaseId,
+    ) -> Result<Option<DlqIncidentReproduction>, StorageError>;
 
     async fn create_continuation_grant(
         &self,
@@ -6260,6 +6348,15 @@ pub trait InvariantStore: Send + Sync + 'static {
         continuity_id: ContinuityId,
         limit: u32,
     ) -> Result<Vec<InvariantResult>, StorageError>;
+
+    async fn get_invariant_result(
+        &self,
+        _tenant_id: &TenantId,
+        _continuity_id: ContinuityId,
+        _id: InvariantResultId,
+    ) -> Result<Option<InvariantResult>, StorageError> {
+        Err(StorageError::Unsupported("exact invariant result lookup".into()))
+    }
 
     async fn save_what_if_run(
         &self,

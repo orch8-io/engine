@@ -52,6 +52,25 @@ impl CredentialKind {
     }
 }
 
+/// Credential inventory metadata projected without reading secret values.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CredentialInventoryEntry {
+    pub id: String,
+    pub tenant_id: String,
+    pub name: String,
+    pub kind: CredentialKind,
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_url: Option<String>,
+    pub has_refresh_token: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// A persisted credential — the secret value is redacted in Debug/Serialize
 /// output (via [`crate::config::SecretString`]) so it cannot leak through API
 /// responses or logs.

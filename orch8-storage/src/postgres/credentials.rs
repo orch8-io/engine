@@ -1,4 +1,4 @@
-use orch8_types::credential::{CredentialDef, CredentialKind};
+use orch8_types::credential::{CredentialDef, CredentialInventoryEntry, CredentialKind};
 use orch8_types::error::StorageError;
 use orch8_types::ids::TenantId;
 
@@ -120,6 +120,61 @@ pub(super) async fn list(
     rows.into_iter()
         .map(CredentialRow::into_credential)
         .collect::<Result<Vec<_>, _>>()
+}
+
+pub(super) async fn inventory_page(
+    store: &PostgresStorage,
+    tenant_id: Option<&TenantId>,
+    after: Option<&str>,
+    limit: u32,
+) -> Result<Vec<CredentialInventoryEntry>, StorageError> {
+    let rows: Vec<CredentialInventoryRow> = sqlx::query_as(
+        r#"SELECT id, tenant_id, name, kind, enabled, expires_at, refresh_url,
+                  (refresh_token IS NOT NULL) AS has_refresh_token, description, created_at, updated_at
+           FROM credentials WHERE ($1::text IS NULL OR tenant_id = $1 OR tenant_id = '')
+                    AND id COLLATE "C" >= COALESCE($2::text, '')
+                    AND ($2::text IS NULL OR id COLLATE "C" <> $2)
+                  ORDER BY id COLLATE "C" LIMIT $3"#,
+    )
+    .bind(tenant_id.map(TenantId::as_str))
+    .bind(after)
+    .bind(i64::from(limit.min(251)))
+    .fetch_all(&store.pool)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(CredentialInventoryEntry {
+                id: row.id,
+                tenant_id: row.tenant_id,
+                name: row.name,
+                kind: CredentialKind::from_str_loose(&row.kind).ok_or_else(|| {
+                    StorageError::Query(format!("unknown credential kind: {}", row.kind))
+                })?,
+                enabled: row.enabled,
+                expires_at: row.expires_at,
+                refresh_url: row.refresh_url,
+                has_refresh_token: row.has_refresh_token,
+                description: row.description,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            })
+        })
+        .collect()
+}
+
+#[derive(sqlx::FromRow)]
+struct CredentialInventoryRow {
+    id: String,
+    tenant_id: String,
+    name: String,
+    kind: String,
+    enabled: bool,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    refresh_url: Option<String>,
+    has_refresh_token: bool,
+    description: Option<String>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 pub(super) async fn update(

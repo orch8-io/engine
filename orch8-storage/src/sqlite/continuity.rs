@@ -17,7 +17,7 @@ use orch8_types::continuity_advanced::{
 };
 use orch8_types::dlq::DlqIncidentReproduction;
 use orch8_types::error::StorageError;
-use orch8_types::ids::{InstanceId, TenantId};
+use orch8_types::ids::{BlockId, InstanceId, TenantId};
 use orch8_types::instance::TaskInstance;
 
 use super::SqliteStorage;
@@ -2100,6 +2100,17 @@ impl crate::ContinuityStore for SqliteStorage {
         super::federation::get_call(self, tenant_id, call_id).await
     }
 
+    async fn list_federation_call_locators(
+        &self,
+        tenant_id: &TenantId,
+        instance_id: InstanceId,
+        block_id: Option<&BlockId>,
+        after: Option<uuid::Uuid>,
+        limit: u32,
+    ) -> Result<Vec<orch8_types::federation::FederationCallLocator>, StorageError> {
+        super::federation::list_call_locators(self, tenant_id, instance_id, block_id, after, limit).await
+    }
+
     async fn cas_federation_call(
         &self,
         expected_version: u64,
@@ -2170,6 +2181,54 @@ impl crate::ContinuityStore for SqliteStorage {
         rows.into_iter()
             .map(|row| decode(&row.get::<String, _>("record")))
             .collect()
+    }
+
+    async fn list_incident_reproductions_after(
+        &self,
+        tenant_id: &TenantId,
+        fingerprint: &str,
+        after: orch8_types::continuity_advanced::IncidentCaseId,
+        limit: u32,
+    ) -> Result<Vec<DlqIncidentReproduction>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT record FROM incident_reproductions
+             WHERE tenant_id = ? AND fingerprint = ?
+               AND (created_at, id) < (SELECT created_at, id FROM incident_reproductions
+                                       WHERE tenant_id = ? AND fingerprint = ? AND id = ?)
+             ORDER BY created_at DESC, id DESC LIMIT ?",
+        )
+        .bind(tenant_id.as_str())
+        .bind(fingerprint)
+        .bind(tenant_id.as_str())
+        .bind(fingerprint)
+        .bind(after.to_string())
+        .bind(i64::from(limit.min(1_000)))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| StorageError::Query(error.to_string()))?;
+        rows.into_iter()
+            .map(|row| decode(&row.get::<String, _>("record")))
+            .collect()
+    }
+
+    async fn get_incident_reproduction(
+        &self,
+        tenant_id: &TenantId,
+        fingerprint: &str,
+        id: orch8_types::continuity_advanced::IncidentCaseId,
+    ) -> Result<Option<DlqIncidentReproduction>, StorageError> {
+        let row = sqlx::query(
+            "SELECT record FROM incident_reproductions
+             WHERE tenant_id = ? AND fingerprint = ? AND id = ?",
+        )
+        .bind(tenant_id.as_str())
+        .bind(fingerprint)
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| StorageError::Query(error.to_string()))?;
+        row.map(|row| decode(&row.get::<String, _>("record")))
+            .transpose()
     }
 
     async fn create_continuation_grant(

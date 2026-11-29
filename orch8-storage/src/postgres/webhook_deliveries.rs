@@ -97,6 +97,9 @@ pub(super) async fn list_deliveries(
           -- is never short (or empty) just because recent deliveries had a
           -- different class.
           WHERE ($5::text IS NULL OR d.last_error_class = $5)
+            AND ($7::timestamptz IS NULL OR d.last_attempt_at >= $7)
+            AND ($8::timestamptz IS NULL OR d.last_attempt_at < $8)
+            AND ($9::timestamptz IS NULL OR (d.last_attempt_at, d.delivery_id) < ($9, $10::uuid))
           ORDER BY d.last_attempt_at DESC, d.delivery_id DESC
           LIMIT $4",
     )
@@ -106,6 +109,10 @@ pub(super) async fn list_deliveries(
     .bind(i64::from(limit))
     .bind(class_to_str(filter.error_class))
     .bind(filter.instance_id)
+    .bind(filter.last_attempt_from)
+    .bind(filter.last_attempt_before)
+    .bind(filter.after.map(|(time, _)| time))
+    .bind(filter.after.map(|(_, id)| id))
     .fetch_all(&store.pool)
     .await?;
 

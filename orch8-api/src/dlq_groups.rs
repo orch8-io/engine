@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -44,6 +44,11 @@ use crate::error::ApiError;
 const GROUP_SCAN_LIMIT: u32 = 500;
 /// Sample instance ids kept per group.
 const SAMPLES_PER_GROUP: usize = 10;
+const EXECUTION_SCAN_HEADER: &str = "x-orch8-dlq-execution-scan";
+const REPRODUCTION_LOOKUP_HEADER: &str = "x-orch8-dlq-reproduction-lookup";
+const REPRODUCTION_PAGE_HEADER: &str = "x-orch8-dlq-reproduction-page";
+const REPRODUCTION_NEXT_HEADER: &str = "x-orch8-dlq-reproduction-next";
+const REPRODUCTION_PAGE_SIZE: u32 = 100;
 /// Bulk retry bounds.
 const BULK_DEFAULT_LIMIT: u32 = 100;
 const BULK_MAX_LIMIT: u32 = 500;
@@ -69,6 +74,7 @@ pub(crate) struct GroupsQuery {
     tenant_id: Option<String>,
     #[serde(default)]
     sequence_id: Option<Uuid>,
+    execution_id: Option<Uuid>,
 }
 
 /// The failure evidence extracted for one failed instance.
@@ -82,9 +88,11 @@ struct InstanceFailure {
     params(
         ("tenant_id" = Option<String>, Query, description = "Filter by tenant"),
         ("sequence_id" = Option<Uuid>, Query, description = "Filter by sequence"),
+        ("execution_id" = Option<Uuid>, Query, description = "Find this execution in the bounded failure scan without changing the returned groups"),
     ),
     responses((status = 200, description = "Failed instances grouped by root-cause fingerprint,
-        ordered by affected count then recency", body = Vec<DlqGroup>))
+        ordered by affected count then recency", body = Vec<DlqGroup>,
+        headers(("x-orch8-dlq-execution-scan" = String, description = "When execution_id is present: UUID followed by a colon and the matching fingerprint, or a hyphen if absent from the scan."))))
 )]
 pub(crate) async fn list_groups(
     State(state): State<AppState>,
@@ -93,7 +101,19 @@ pub(crate) async fn list_groups(
 ) -> Result<impl IntoResponse, ApiError> {
     let scoped = crate::auth::scoped_tenant_id(&tenant_ctx, q.tenant_id.as_deref());
     let failures = collect_failures(&state, scoped.as_ref(), q.sequence_id).await?;
-    Ok(Json(build_groups(failures)))
+    let mut headers = HeaderMap::new();
+    if let Some(id) = q.execution_id {
+        let matched = failures
+            .iter()
+            .find(|failure| failure.instance.id.as_uuid() == &id)
+            .map(|failure| fingerprint(&failure.scope, &failure.envelope).hash);
+        let receipt = format!("{id}:{}", matched.as_deref().unwrap_or("-"));
+        headers.insert(
+            EXECUTION_SCAN_HEADER,
+            HeaderValue::from_str(&receipt).expect("UUID and hexadecimal fingerprint are ASCII"),
+        );
+    }
+    Ok((headers, Json(build_groups(failures))))
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,25 +132,97 @@ const fn default_reproduction_scenarios() -> usize {
 }
 
 #[derive(Debug, Deserialize)]
-struct ReproductionsQuery {
+pub(crate) struct ReproductionsQuery {
     tenant_id: String,
+    reproduction_id: Option<Uuid>,
+    after: Option<Uuid>,
 }
 
-async fn list_reproductions(
+#[utoipa::path(get, path = "/instances/dlq/groups/{fingerprint}/reproductions", tag = "instances",
+    params(
+        ("fingerprint" = String, Path, description = "Exact 16-character DLQ fingerprint"),
+        ("tenant_id" = String, Query, description = "Tenant that owns the evidence"),
+        ("reproduction_id" = Option<Uuid>, Query, description = "Find one stored record by ID outside the recent history limit"),
+        ("after" = Option<Uuid>, Query, description = "List records older than the last record of a previous page"),
+    ),
+    responses((status = 200, description = "Up to 100 saved records in descending creation order, or zero or one scoped record for an exact ID lookup",
+        body = Vec<DlqIncidentReproduction>,
+        headers(
+            ("x-orch8-dlq-reproduction-lookup" = String, description = "The requested UUID when an exact lookup was performed"),
+            ("x-orch8-dlq-reproduction-page" = String, description = "The requested after UUID, or start for the first page"),
+            ("x-orch8-dlq-reproduction-next" = String, description = "The UUID to send as after when an older page exists")
+        )))
+)]
+pub(crate) async fn list_reproductions(
     State(state): State<AppState>,
     tenant_ctx: crate::auth::OptionalTenant,
     Path(fingerprint_hash): Path<String>,
     Query(query): Query<ReproductionsQuery>,
-) -> Result<Json<Vec<DlqIncidentReproduction>>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     validate_fingerprint(&fingerprint_hash)?;
     let tenant_id = TenantId::new(&query.tenant_id).map_err(ApiError::InvalidArgument)?;
     crate::auth::enforce_tenant_access(&tenant_ctx, &tenant_id, "incident reproduction")?;
-    state
-        .storage
-        .list_incident_reproductions(&tenant_id, &fingerprint_hash, 100)
-        .await
-        .map(Json)
-        .map_err(|error| ApiError::from_storage(error, "incident reproductions"))
+    if query.after.is_some() && query.reproduction_id.is_some() {
+        return Err(ApiError::InvalidArgument(
+            "Select a record ID or a history cursor.".into(),
+        ));
+    }
+    let mut headers = HeaderMap::new();
+    let storage_error = |error| ApiError::from_storage(error, "incident reproductions");
+    let records = if let Some(id) = query.reproduction_id {
+        headers.insert(
+            REPRODUCTION_LOOKUP_HEADER,
+            HeaderValue::from_str(&id.to_string()).expect("UUID is ASCII"),
+        );
+        state
+            .storage
+            .get_incident_reproduction(&tenant_id, &fingerprint_hash, IncidentCaseId::from_uuid(id))
+            .await
+            .map_err(storage_error)?
+            .into_iter()
+            .collect()
+    } else {
+        let lookahead = REPRODUCTION_PAGE_SIZE + 1;
+        let mut page = if let Some(after) = query.after {
+            let after = IncidentCaseId::from_uuid(after);
+            if state
+                .storage
+                .get_incident_reproduction(&tenant_id, &fingerprint_hash, after)
+                .await
+                .map_err(storage_error)?
+                .is_none()
+            {
+                return Err(ApiError::NotFound("incident reproduction cursor".into()));
+            }
+            state
+                .storage
+                .list_incident_reproductions_after(&tenant_id, &fingerprint_hash, after, lookahead)
+                .await
+        } else {
+            state
+                .storage
+                .list_incident_reproductions(&tenant_id, &fingerprint_hash, lookahead)
+                .await
+        }
+        .map_err(storage_error)?;
+        let cursor = query
+            .after
+            .map_or_else(|| "start".into(), |id| id.to_string());
+        headers.insert(
+            REPRODUCTION_PAGE_HEADER,
+            HeaderValue::from_str(&cursor).expect("Cursor is ASCII"),
+        );
+        if page.len() > REPRODUCTION_PAGE_SIZE as usize {
+            page.truncate(REPRODUCTION_PAGE_SIZE as usize);
+            let next = page.last().expect("Found an older page").id.to_string();
+            headers.insert(
+                REPRODUCTION_NEXT_HEADER,
+                HeaderValue::from_str(&next).expect("UUID is ASCII"),
+            );
+        }
+        page
+    };
+    Ok((headers, Json(records)))
 }
 
 async fn reproduce_group(

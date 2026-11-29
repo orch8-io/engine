@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use orch8_types::config::SecretString;
-use orch8_types::credential::{CredentialDef, CredentialKind};
+use orch8_types::credential::{CredentialDef, CredentialInventoryEntry, CredentialKind};
 use orch8_types::ids::TenantId;
 
 use crate::AppState;
@@ -27,6 +27,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/credentials",
             get(list_credentials).post(create_credential),
+        )
+        .route(
+            "/credentials/inventory/page",
+            get(credential_inventory_page),
         )
         .route(
             "/credentials/{id}",
@@ -244,6 +248,82 @@ async fn list_credentials(
         .map_err(|e| ApiError::from_storage(e, "credential"))?;
     let response: Vec<CredentialResponse> = credentials.into_iter().map(Into::into).collect();
     Ok(Json(response))
+}
+
+const INVENTORY_PAGE_SIZE: u32 = 250;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CredentialInventoryQuery {
+    tenant_id: Option<String>,
+    after: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CredentialInventoryPage {
+    /// Effective tenant scope. Null represents all credentials visible to the caller.
+    #[schema(required = true)]
+    tenant_id: Option<String>,
+    /// Exclusive ID cursor used for this page.
+    #[schema(required = true)]
+    after: Option<String>,
+    items: Vec<CredentialInventoryEntry>,
+    /// ID to send as the next cursor. Null marks the end of the inventory.
+    #[schema(required = true)]
+    next_after: Option<String>,
+}
+
+/// List up to 250 visible credentials in bytewise ID order.
+#[utoipa::path(
+    get, path = "/credentials/inventory/page", tag = "credentials",
+    params(
+        ("tenant_id" = Option<String>, Query, description = "Requested tenant scope"),
+        ("after" = Option<String>, Query, description = "Exclusive credential ID from the previous page")
+    ),
+    responses(
+        (status = 200, description = "Credential metadata page", body = CredentialInventoryPage),
+        (status = 400, description = "Invalid query or cursor")
+    )
+)]
+pub(crate) async fn credential_inventory_page(
+    State(state): State<AppState>,
+    tenant_ctx: crate::auth::OptionalTenant,
+    Query(query): Query<CredentialInventoryQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    if query
+        .after
+        .as_ref()
+        .is_some_and(|cursor| cursor.len() > 4096 || cursor.contains('\0'))
+    {
+        return Err(ApiError::InvalidArgument(
+            "invalid credential inventory cursor".into(),
+        ));
+    }
+    let tenant = crate::auth::scoped_tenant_id(&tenant_ctx, query.tenant_id.as_deref());
+    let mut items = state
+        .storage
+        .credential_inventory_page(
+            tenant.as_ref(),
+            query.after.as_deref(),
+            INVENTORY_PAGE_SIZE + 1,
+        )
+        .await
+        .map_err(|error| ApiError::from_storage(error, "credential inventory"))?;
+    let has_more = items.len() > INVENTORY_PAGE_SIZE as usize;
+    items.truncate(INVENTORY_PAGE_SIZE as usize);
+    let next_after = items
+        .last()
+        .filter(|_| has_more)
+        .map(|item| item.id.clone());
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(CredentialInventoryPage {
+            tenant_id: tenant.map(|tenant| tenant.as_str().to_owned()),
+            after: query.after,
+            items,
+            next_after,
+        }),
+    ))
 }
 
 async fn get_credential(

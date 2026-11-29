@@ -15,6 +15,8 @@ use serde::Deserialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use orch8_types::webhook_outbox::{ParkedWebhookSummary, WebhookOutboxEntry, WebhookOutboxStatus};
+
 use crate::AppState;
 use crate::api_keys::require_admin;
 use crate::auth::OptionalAdmin;
@@ -23,7 +25,19 @@ use crate::error::ApiError;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/webhooks/outbox", get(list_outbox))
-        .route("/webhooks/outbox/{id}", delete(discard_outbox))
+        .route(
+            "/webhooks/outbox/inventory/page",
+            get(parked_webhook_inventory_page),
+        )
+        .route(
+            "/webhooks/outbox/{id}",
+            get(get_parked_webhook).delete(discard_outbox),
+        )
+        .route("/webhooks/outbox/{id}/parked", delete(discard_still_parked))
+        .route(
+            "/webhooks/outbox/for-delivery/{id}",
+            get(list_parked_webhooks_for_delivery),
+        )
         .route("/webhooks/outbox/{id}/redeliver", post(redeliver_outbox))
         .route(
             "/webhooks/outbox/{id}/redeliver-preview",
@@ -71,6 +85,155 @@ pub(crate) async fn list_outbox(
         .await
         .map_err(|e| ApiError::from_storage(e, "webhook_outbox"))?;
     Ok(Json(entries))
+}
+
+const PARKED_WEBHOOK_PAGE_SIZE: u32 = 250;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ParkedWebhookInventoryQuery {
+    after: Option<Uuid>,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+pub struct ParkedWebhookInventoryPage {
+    #[schema(required = true)]
+    after: Option<Uuid>,
+    items: Vec<ParkedWebhookSummary>,
+    #[schema(required = true)]
+    next_after: Option<Uuid>,
+}
+
+#[utoipa::path(get, path = "/webhooks/outbox/inventory/page", tag = "webhooks",
+    params(("after" = Option<Uuid>, Query, description = "Exclusive outbox UUID from the previous page")),
+    responses(
+        (status = 200, description = "Up to 250 parked delivery summaries in ascending UUID order", body = ParkedWebhookInventoryPage),
+        (status = 403, description = "Root authorization required"),
+    )
+)]
+pub(crate) async fn parked_webhook_inventory_page(
+    State(state): State<AppState>,
+    admin: OptionalAdmin,
+    Query(query): Query<ParkedWebhookInventoryQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_admin(&admin)?;
+    let mut items = state
+        .storage
+        .parked_webhook_inventory_page(query.after, PARKED_WEBHOOK_PAGE_SIZE + 1)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "webhook_outbox"))?;
+    let has_more = items.len() > PARKED_WEBHOOK_PAGE_SIZE as usize;
+    items.truncate(PARKED_WEBHOOK_PAGE_SIZE as usize);
+    let next_after = items.last().filter(|_| has_more).map(|item| item.id);
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(ParkedWebhookInventoryPage {
+            after: query.after,
+            items,
+            next_after,
+        }),
+    ))
+}
+
+#[derive(serde::Serialize, ToSchema)]
+pub struct ParkedWebhookLookup {
+    outbox_id: Uuid,
+    #[schema(required = true)]
+    entry: Option<WebhookOutboxEntry>,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+pub struct ParkedWebhooksForDelivery {
+    delivery_id: Uuid,
+    items: Vec<WebhookOutboxEntry>,
+    limit: u32,
+    at_limit: bool,
+}
+
+#[utoipa::path(get, path = "/webhooks/outbox/{id}", tag = "webhooks",
+    params(("id" = Uuid, Path, description = "Outbox entry UUID")),
+    responses(
+        (status = 200, description = "Exact parked row, or null when it is not parked", body = ParkedWebhookLookup),
+        (status = 403, description = "Root authorization required"),
+    )
+)]
+pub(crate) async fn get_parked_webhook(
+    State(state): State<AppState>,
+    admin: OptionalAdmin,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_admin(&admin)?;
+    let entry = state
+        .storage
+        .get_webhook_outbox(id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "webhook_outbox"))?
+        .filter(|entry| entry.status == WebhookOutboxStatus::Parked);
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(ParkedWebhookLookup {
+            outbox_id: id,
+            entry,
+        }),
+    ))
+}
+
+#[utoipa::path(get, path = "/webhooks/outbox/for-delivery/{id}", tag = "webhooks",
+    params(("id" = Uuid, Path, description = "Previous delivery group UUID")),
+    responses(
+        (status = 200, description = "Up to 1,000 parked rows for this exact delivery group", body = ParkedWebhooksForDelivery),
+        (status = 403, description = "Root authorization required"),
+    )
+)]
+pub(crate) async fn list_parked_webhooks_for_delivery(
+    State(state): State<AppState>,
+    admin: OptionalAdmin,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_admin(&admin)?;
+    let limit = 1000;
+    let items = state
+        .storage
+        .list_parked_webhooks_for_delivery(id, limit)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "webhook_outbox"))?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(ParkedWebhooksForDelivery {
+            delivery_id: id,
+            at_limit: items.len() == limit as usize,
+            items,
+            limit,
+        }),
+    ))
+}
+
+#[utoipa::path(delete, path = "/webhooks/outbox/{id}/parked", tag = "webhooks",
+    params(("id" = Uuid, Path, description = "Parked entry UUID")),
+    responses(
+        (status = 204, description = "Parked entry discarded"),
+        (status = 403, description = "Root authorization required"),
+        (status = 409, description = "The entry is absent or is no longer parked"),
+    )
+)]
+pub(crate) async fn discard_still_parked(
+    State(state): State<AppState>,
+    admin: OptionalAdmin,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&admin)?;
+    if state
+        .storage
+        .discard_parked_webhook_outbox(id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "webhook_outbox"))?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::Conflict(format!(
+            "webhook outbox {id} is no longer parked"
+        )))
+    }
 }
 
 #[utoipa::path(post, path = "/webhooks/outbox/{id}/redeliver", tag = "webhooks",
@@ -171,6 +334,12 @@ pub(crate) struct ListDeliveriesQuery {
     /// `redirect_rejected`, `http_status`).
     #[serde(default)]
     error_class: Option<String>,
+    last_attempt_from: Option<String>,
+    last_attempt_before: Option<String>,
+    #[serde(default)]
+    page: bool,
+    after_attempt_at: Option<String>,
+    after_delivery_id: Option<Uuid>,
     #[serde(default = "default_limit")]
     limit: u32,
 }
@@ -182,11 +351,22 @@ pub(crate) struct ListDeliveriesQuery {
         ("execution_id" = Option<Uuid>, Query, description = "Filter by exact execution UUID"),
         ("delivered" = Option<bool>, Query, description = "true = delivered, false = failed"),
         ("error_class" = Option<String>, Query, description = "Final-attempt error class"),
+        ("last_attempt_from" = Option<String>, Query, description = "Inclusive latest-attempt UTC time (YYYY-MM-DDTHH:MM:SSZ)"),
+        ("last_attempt_before" = Option<String>, Query, description = "Exclusive latest-attempt UTC time (YYYY-MM-DDTHH:MM:SSZ)"),
+        ("page" = Option<bool>, Query, description = "Request a pagination receipt on the response"),
+        ("after_attempt_at" = Option<String>, Query, description = "Canonical latest-attempt timestamp of the last delivery on the previous page"),
+        ("after_delivery_id" = Option<Uuid>, Query, description = "Delivery UUID of the last delivery on the previous page"),
         ("limit" = Option<u32>, Query, description = "Max rows (default 100, max 1000)"),
     ),
     responses((status = 200, description = "Delivery summaries, newest first",
         body = Vec<orch8_types::webhook_delivery::WebhookDeliverySummary>,
-        headers(("x-orch8-webhook-execution-filter" = String, description = "Confirmed execution UUID when an execution filter was applied"))))
+        headers(
+            ("x-orch8-webhook-execution-filter" = String, description = "Confirmed execution UUID when an execution filter was applied"),
+            ("x-orch8-webhook-last-attempt-from" = String, description = "Confirmed inclusive lower time bound when supplied"),
+            ("x-orch8-webhook-last-attempt-before" = String, description = "Confirmed exclusive upper time bound when supplied"),
+            ("x-orch8-webhook-history-has-older" = String, description = "Whether more matching deliveries are available when page=true"),
+            ("x-orch8-webhook-history-after" = String, description = "Confirmed continuation timestamp and delivery UUID separated by a comma")
+        )))
 )]
 pub(crate) async fn list_deliveries(
     State(state): State<AppState>,
@@ -203,19 +383,73 @@ pub(crate) async fn list_deliveries(
             .map_err(|_| ApiError::InvalidArgument(format!("unknown error_class '{s}'")))?,
         ),
     };
+    let last_attempt_from =
+        delivery_time_bound(q.last_attempt_from.as_deref(), "last_attempt_from")?;
+    let last_attempt_before =
+        delivery_time_bound(q.last_attempt_before.as_deref(), "last_attempt_before")?;
+    if matches!((last_attempt_from, last_attempt_before), (Some(from), Some(before)) if from >= before)
+    {
+        return Err(ApiError::InvalidArgument(
+            "last_attempt_from must precede last_attempt_before".into(),
+        ));
+    }
+    let after = match (q.after_attempt_at.as_deref(), q.after_delivery_id, q.page) {
+        (None, None, _) => None,
+        (Some(raw), Some(id), true) => {
+            let timestamp = raw
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .ok()
+                .filter(|time| time.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true) == raw)
+                .ok_or_else(|| {
+                    ApiError::InvalidArgument(
+                        "Use the exact latest-attempt timestamp from the previous page".into(),
+                    )
+                })?;
+            Some((timestamp, id))
+        }
+        _ => {
+            return Err(ApiError::InvalidArgument(
+                "Supply both continuation fields with page=true".into(),
+            ));
+        }
+    };
     let filter = orch8_types::webhook_delivery::DeliveryFilter {
         url: q.url,
         event_type: q.event_type,
         instance_id: q.execution_id,
         delivered: q.delivered,
         error_class,
+        last_attempt_from,
+        last_attempt_before,
+        after,
     };
-    let summaries = state
+    let limit = q.limit.clamp(1, 1000);
+    let mut summaries = state
         .storage
-        .list_webhook_deliveries(&filter, q.limit.clamp(1, 1000))
+        .list_webhook_deliveries(&filter, limit + u32::from(q.page))
         .await
         .map_err(|e| ApiError::from_storage(e, "webhook_deliveries"))?;
+    let has_older = summaries.len() > limit as usize;
+    summaries.truncate(limit as usize);
     let mut response = Json(summaries).into_response();
+    if q.page {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        response.headers_mut().insert(
+            "x-orch8-webhook-history-has-older",
+            HeaderValue::from_static(if has_older { "true" } else { "false" }),
+        );
+        if let (Some(time), Some(id)) = (q.after_attempt_at, q.after_delivery_id) {
+            let cursor = format!("{time},{id}");
+            response.headers_mut().insert(
+                "x-orch8-webhook-history-after",
+                HeaderValue::from_str(&cursor)
+                    .expect("a validated delivery cursor is a valid header"),
+            );
+        }
+    }
     if let Some(id) = filter.instance_id {
         let value = HeaderValue::from_str(&id.to_string())
             .expect("a canonical UUID is a valid HTTP header value");
@@ -223,7 +457,42 @@ pub(crate) async fn list_deliveries(
             .headers_mut()
             .insert("x-orch8-webhook-execution-filter", value);
     }
+    for (header, value) in [
+        ("x-orch8-webhook-last-attempt-from", q.last_attempt_from),
+        ("x-orch8-webhook-last-attempt-before", q.last_attempt_before),
+    ] {
+        if let Some(value) = value {
+            response.headers_mut().insert(
+                header,
+                HeaderValue::from_str(&value).expect("a validated UTC timestamp is a valid header"),
+            );
+        }
+    }
     Ok(response)
+}
+
+fn delivery_time_bound(
+    input: Option<&str>,
+    name: &str,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, ApiError> {
+    let Some(input) = input else {
+        return Ok(None);
+    };
+    input
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .ok()
+        .filter(|time| {
+            input.len() == 20
+                && !input.starts_with("0000")
+                && input.as_bytes()[17..19] != *b"60"
+                && time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true) == input
+        })
+        .map(Some)
+        .ok_or_else(|| {
+            ApiError::InvalidArgument(format!(
+                "{name} must be a UTC time in YYYY-MM-DDTHH:MM:SSZ form"
+            ))
+        })
 }
 
 #[utoipa::path(get, path = "/webhooks/deliveries/{delivery_id}", tag = "webhooks",

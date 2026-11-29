@@ -82,7 +82,10 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
         continuity_id: execution.continuity_id,
         epoch: execution.epoch,
         selected_runtime_id: Some(destination),
-        requirements: CapsuleRequirements::default(),
+        requirements: serde_json::from_value::<CapsuleRequirements>(json!({
+            "runtime_kinds": ["server"]
+        }))
+        .unwrap(),
         policy: None,
         classification: orch8_types::continuity::DataClassification::default(),
         policy_version: None,
@@ -122,7 +125,51 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
         "{}/api/v1/continuity/handoffs/{}/export",
         server.base_url, handoff.id
     );
-    let body = json!({"tenant_id":instance.tenant_id, "expires_in_seconds":300});
+    let stored_url = format!("{}/api/v1/continuity/handoffs/{}", server.base_url, handoff.id);
+    let ordinary: serde_json::Value = client
+        .get(&stored_url)
+        .query(&[("tenant_id", instance.tenant_id.as_str())])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ordinary, serde_json::to_value(&handoff).unwrap());
+    let stored: serde_json::Value = client
+        .get(&stored_url)
+        .query(&[
+            ("tenant_id", instance.tenant_id.as_str()),
+            ("include_export_requirements", "true"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        stored["export_requirements"],
+        json!({"placement_decision_id": placement.id, "requirements": placement.requirements})
+    );
+    let foreign = client
+        .get(&stored_url)
+        .query(&[("tenant_id", "other"), ("include_export_requirements", "true")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    let transfer_key = base64::engine::general_purpose::STANDARD.encode([22_u8; 32]);
+    let body = json!({
+        "tenant_id": instance.tenant_id,
+        "expires_in_seconds": 300,
+        "requirements": placement.requirements,
+        "payload_key_base64": transfer_key
+    });
     let interrupted = client.post(&url).json(&body).send().await.unwrap();
     assert!(!interrupted.status().is_success(), "fault was not observed");
     assert_eq!(faults.injected(method), 1);
@@ -149,6 +196,31 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
     let response: serde_json::Value = retry.json().await.unwrap();
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["handoff"]["state"], "exported");
+    let recover = || client.get(&stored_url).query(&[
+        ("tenant_id", instance.tenant_id.as_str()),
+        ("include_export_bundle", "true"),
+    ]);
+    let recovery = recover()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        recovery["export_bundle"],
+        json!({"capsule": response["capsule"], "payload_base64": response["payload_base64"]})
+    );
+    assert_eq!(recovery["version"], response["handoff"]["version"]);
+    let unauthorized = client
+        .get(&stored_url)
+        .query(&[("tenant_id", "other"), ("include_export_bundle", "true")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::NOT_FOUND);
     let replay = client.post(&url).json(&body).send().await.unwrap();
     assert_eq!(replay.status(), StatusCode::OK);
     assert_eq!(replay.json::<serde_json::Value>().await.unwrap(), response);
@@ -197,8 +269,12 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
     // Retries cannot extend the expiry fixed by the first durable cut.
     let extended = client
         .post(&url)
-        .json(&json!({"tenant_id":instance.tenant_id,
-        "expires_in_seconds":600}))
+        .json(&json!({
+            "tenant_id": instance.tenant_id,
+            "expires_in_seconds": 600,
+            "requirements": placement.requirements,
+            "payload_key_base64": transfer_key
+        }))
         .send()
         .await
         .unwrap();
@@ -210,8 +286,11 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
     // Replacing the transfer key cannot produce a different transport for this cut.
     let changed = client
         .post(&url)
-        .json(&json!({"tenant_id":instance.tenant_id,
-        "payload_key_base64":"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI="}))
+        .json(&json!({
+            "tenant_id": instance.tenant_id,
+            "payload_key_base64": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=",
+            "requirements": placement.requirements
+        }))
         .send()
         .await
         .unwrap();
@@ -254,6 +333,8 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
             .await
             .unwrap()
     );
+    let stale_bundle = recover().send().await.unwrap();
+    assert_eq!(stale_bundle.status(), StatusCode::CONFLICT);
     let stale = client.post(&url).json(&body).send().await.unwrap();
     assert_eq!(stale.status(), StatusCode::CONFLICT);
 }

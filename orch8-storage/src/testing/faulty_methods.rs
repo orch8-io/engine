@@ -270,6 +270,9 @@ fault_impl! {
         async fn park_webhook(&self, entry: &orch8_types::webhook_outbox::WebhookOutboxEntry) -> Result<(), StorageError>;
         async fn list_webhook_outbox(&self, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError>;
         async fn get_webhook_outbox(&self, id: Uuid) -> Result<Option<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError>;
+        async fn parked_webhook_inventory_page(&self, after: Option<Uuid>, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::ParkedWebhookSummary>, StorageError>;
+        async fn list_parked_webhooks_for_delivery(&self, delivery_id: Uuid, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError>;
+        async fn discard_parked_webhook_outbox(&self, id: Uuid) -> Result<bool, StorageError>;
         async fn delete_webhook_outbox(&self, id: Uuid) -> Result<(), StorageError>;
         async fn claim_due_webhook_outbox(&self, now: DateTime<Utc>, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError>;
         async fn claim_webhook_outbox_row(&self, id: Uuid, claimed_at: DateTime<Utc>) -> Result<bool, StorageError>;
@@ -391,6 +394,7 @@ fault_impl! {
         async fn get_credential(&self, tenant_id: Option<&TenantId>, id: &str) -> Result<Option<orch8_types::credential::CredentialDef>, StorageError>;
         async fn get_credential_for_claim(&self, instance_id: InstanceId, tenant_id: &TenantId, token: DateTime<Utc>, id: &str) -> Result<crate::ClaimedRead<Option<orch8_types::credential::CredentialDef>>, StorageError>;
         async fn list_credentials(&self, tenant_id: Option<&TenantId>, limit: u32) -> Result<Vec<orch8_types::credential::CredentialDef>, StorageError>;
+        async fn credential_inventory_page(&self, tenant_id: Option<&TenantId>, after: Option<&str>, limit: u32) -> Result<Vec<orch8_types::credential::CredentialInventoryEntry>, StorageError>;
         async fn list_all_credentials(&self, tenant_id: Option<&TenantId>) -> Result<Vec<orch8_types::credential::CredentialDef>, StorageError>;
         async fn update_credential(&self, credential: &orch8_types::credential::CredentialDef) -> Result<(), StorageError>;
         async fn update_credential_cas(&self, credential: &orch8_types::credential::CredentialDef, expected_updated_at: chrono::DateTime<chrono::Utc>) -> Result<bool, StorageError>;
@@ -402,6 +406,9 @@ fault_impl! {
         async fn create_api_key(&self, key: &orch8_types::api_key::ApiKeyRecord) -> Result<(), StorageError>;
         async fn lookup_api_key_by_hash(&self, key_hash: &str) -> Result<Option<orch8_types::api_key::ApiKeyRecord>, StorageError>;
         async fn list_api_keys(&self, tenant_id: &TenantId) -> Result<Vec<orch8_types::api_key::ApiKeyRecord>, StorageError>;
+        async fn get_api_key_metadata(&self, tenant_id: &TenantId, id: &str) -> Result<Option<orch8_types::api_key::ApiKeyMetadata>, StorageError>;
+        async fn api_key_inventory_page(&self, tenant_id: &TenantId, after: Option<&str>, limit: u32) -> Result<Vec<orch8_types::api_key::ApiKeyMetadata>, StorageError>;
+        async fn revoke_tenant_api_key(&self, tenant_id: &TenantId, id: &str) -> Result<bool, StorageError>;
         async fn revoke_api_key(&self, id: &str) -> Result<bool, StorageError>;
         async fn touch_api_key(&self, id: &str, at: chrono::DateTime<chrono::Utc>) -> Result<(), StorageError>;
         async fn register_node(&self, node: &orch8_types::cluster::ClusterNode) -> Result<(), StorageError>;
@@ -628,12 +635,15 @@ fault_impl! {
         async fn create_federation_call(&self, call: &orch8_types::federation::FederationCall) -> Result<bool, StorageError>;
         async fn create_federation_call_claimed(&self, call: &orch8_types::federation::FederationCall, claim_token: DateTime<Utc>) -> Result<Option<bool>, StorageError>;
         async fn get_federation_call(&self, tenant_id: &TenantId, call_id: Uuid) -> Result<Option<orch8_types::federation::FederationCall>, StorageError>;
+        async fn list_federation_call_locators(&self, tenant_id: &TenantId, instance_id: InstanceId, block_id: Option<&BlockId>, after: Option<Uuid>, limit: u32) -> Result<Vec<orch8_types::federation::FederationCallLocator>, StorageError>;
         async fn cas_federation_call(&self, expected_version: u64, next: &orch8_types::federation::FederationCall) -> Result<bool, StorageError>;
         async fn list_due_federation_calls(&self, now: DateTime<Utc>, limit: u32) -> Result<Vec<orch8_types::federation::FederationCall>, StorageError>;
         async fn get_region_fence(&self) -> Result<Option<orch8_types::federation::RegionFence>, StorageError>;
         async fn advance_region_fence(&self, expected_epoch: Option<u64>, next: &orch8_types::federation::RegionFence) -> Result<bool, StorageError>;
         async fn save_incident_reproduction(&self, reproduction: &DlqIncidentReproduction) -> Result<(), StorageError>;
         async fn list_incident_reproductions(&self, tenant_id: &TenantId, fingerprint: &str, limit: u32) -> Result<Vec<DlqIncidentReproduction>, StorageError>;
+        async fn list_incident_reproductions_after(&self, tenant_id: &TenantId, fingerprint: &str, after: orch8_types::continuity_advanced::IncidentCaseId, limit: u32) -> Result<Vec<DlqIncidentReproduction>, StorageError>;
+        async fn get_incident_reproduction(&self, tenant_id: &TenantId, fingerprint: &str, id: orch8_types::continuity_advanced::IncidentCaseId) -> Result<Option<DlqIncidentReproduction>, StorageError>;
         async fn create_continuation_grant(&self, grant: &ContinuationGrant) -> Result<(), StorageError>;
         async fn get_continuation_grant(&self, tenant_id: &TenantId, id: ContinuationGrantId) -> Result<Option<ContinuationGrant>, StorageError>;
         async fn consume_continuation_grant(&self, tenant_id: &TenantId, id: ContinuationGrantId, nonce_sha256: &str, now: DateTime<Utc>) -> Result<bool, StorageError>;
@@ -670,6 +680,7 @@ fault_impl! {
         async fn list_workflow_invariants(&self, tenant_id: &TenantId, sequence_id: SequenceId, sequence_version: i32, limit: u32) -> Result<Vec<WorkflowInvariant>, StorageError>;
         async fn append_invariant_result(&self, tenant_id: &TenantId, result: &InvariantResult) -> Result<bool, StorageError>;
         async fn list_invariant_results(&self, tenant_id: &TenantId, continuity_id: ContinuityId, limit: u32) -> Result<Vec<InvariantResult>, StorageError>;
+        async fn get_invariant_result(&self, tenant_id: &TenantId, continuity_id: ContinuityId, id: orch8_types::continuity_advanced::InvariantResultId) -> Result<Option<InvariantResult>, StorageError>;
         async fn save_what_if_run(&self, run: &orch8_types::continuity_advanced::WhatIfRunRecord) -> Result<(), StorageError>;
         async fn list_what_if_runs(&self, tenant_id: &TenantId, continuity_id: ContinuityId, limit: u32) -> Result<Vec<orch8_types::continuity_advanced::WhatIfRunRecord>, StorageError>;
     }

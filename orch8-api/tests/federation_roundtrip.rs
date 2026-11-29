@@ -14,11 +14,12 @@ use orch8_api::test_harness::{TestServer, spawn_federation_test_server};
 use orch8_engine::Engine;
 use orch8_engine::federation::{FederationClient, identity_for, sign_message};
 use orch8_engine::handlers::HandlerRegistry;
-use orch8_storage::StorageBackend;
+use orch8_storage::{ContinuityStore, StorageBackend};
 use orch8_types::config::SchedulerConfig;
+use orch8_types::continuity_advanced::FederationPeerId;
 use orch8_types::federation::{
-    FEDERATION_PROTOCOL_VERSION, FederationCallState, FederationRequest, FederationRequestKind,
-    derive_call_id,
+    FEDERATION_PROTOCOL_VERSION, FederationCall, FederationCallState, FederationRequest,
+    FederationRequestKind, derive_call_id,
 };
 use orch8_types::ids::{BlockId, InstanceId, TenantId};
 use orch8_types::instance::InstanceState;
@@ -29,6 +30,102 @@ use uuid::Uuid;
 
 const KEY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const KEY_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+#[tokio::test]
+async fn finds_pending_calls_by_execution_and_step_without_payloads() {
+    let server = spawn_federation_test_server(KEY_A).await;
+    let client = reqwest::Client::new();
+    let execution = InstanceId::new();
+    let at = chrono::Utc::now();
+    for index in 1..=53 {
+        let call = FederationCall {
+            call_id: Uuid::from_u128(index),
+            tenant_id: TenantId::new(if index == 52 { "other" } else { "acme" }).unwrap(),
+            instance_id: if index == 53 {
+                InstanceId::new()
+            } else {
+                execution
+            },
+            block_id: BlockId::new(if index == 1 {
+                "different"
+            } else {
+                "Send/Café + 1"
+            }),
+            peer_id: FederationPeerId::from_uuid(Uuid::nil()),
+            sequence: "private workflow".into(),
+            sequence_version: None,
+            input: json!({"private": 42}),
+            withheld_sha256: Vec::new(),
+            state: FederationCallState::Pending,
+            remote_instance_id: None,
+            result: None,
+            error: None,
+            attempts: 0,
+            notified: false,
+            next_poll_at: at,
+            created_at: at,
+            updated_at: at,
+            version: 0,
+        };
+        assert!(server.storage.create_federation_call(&call).await.unwrap());
+    }
+    let url = format!("{}/federation/calls", server.v1_url());
+    let request = || {
+        client
+            .get(&url)
+            .header("X-Tenant-Id", "acme")
+            .query(&[("instance_id", execution.to_string())])
+    };
+    let first: Value = request()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["tenant_id"], "acme");
+    assert_eq!(first["items"].as_array().unwrap().len(), 50);
+    let cursor = Uuid::from_u128(50).to_string();
+    assert_eq!(first["next_after"], cursor);
+    assert_eq!(
+        first["items"][0],
+        json!({
+            "call_id": Uuid::from_u128(1), "block_id": "different", "state": "pending",
+        })
+    );
+    let next: Value = request()
+        .query(&[("after", &cursor)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        next["items"],
+        json!([{
+            "call_id": Uuid::from_u128(51), "block_id": "Send/Café + 1", "state": "pending",
+        }])
+    );
+    assert!(next["next_after"].is_null());
+    let step: Value = request()
+        .query(&[("block_id", "Send/Café + 1")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(step["items"].as_array().unwrap().len(), 50);
+    assert_eq!(step["items"][0]["call_id"], Uuid::from_u128(2).to_string());
+    assert!(step["next_after"].is_null());
+}
 
 struct Node {
     server: TestServer,

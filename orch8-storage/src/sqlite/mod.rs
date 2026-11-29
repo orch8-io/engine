@@ -3126,6 +3126,26 @@ impl crate::WorkerStore for SqliteStorage {
         webhook_outbox::get(self, id).await
     }
 
+    async fn parked_webhook_inventory_page(
+        &self,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> Result<Vec<orch8_types::webhook_outbox::ParkedWebhookSummary>, StorageError> {
+        webhook_outbox::inventory_page(self, after, limit).await
+    }
+
+    async fn list_parked_webhooks_for_delivery(
+        &self,
+        delivery_id: Uuid,
+        limit: u32,
+    ) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError> {
+        webhook_outbox::list_for_delivery(self, delivery_id, limit).await
+    }
+
+    async fn discard_parked_webhook_outbox(&self, id: Uuid) -> Result<bool, StorageError> {
+        webhook_outbox::discard_parked(self, id).await
+    }
+
     async fn delete_webhook_outbox(&self, id: Uuid) -> Result<(), StorageError> {
         webhook_outbox::delete(self, id).await
     }
@@ -3968,6 +3988,15 @@ impl crate::AdminStore for SqliteStorage {
         credentials::get_for_claim(self, instance_id, tenant_id, token, id).await
     }
 
+    async fn credential_inventory_page(
+        &self,
+        tenant_id: Option<&TenantId>,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<orch8_types::credential::CredentialInventoryEntry>, StorageError> {
+        credentials::inventory_page(self, tenant_id, after, limit).await
+    }
+
     async fn list_all_credentials(
         &self,
         tenant_id: Option<&TenantId>,
@@ -4052,6 +4081,31 @@ impl crate::AdminStore for SqliteStorage {
         tenant_id: &TenantId,
     ) -> Result<Vec<orch8_types::api_key::ApiKeyRecord>, StorageError> {
         api_keys::list(self, tenant_id).await
+    }
+
+    async fn get_api_key_metadata(
+        &self,
+        tenant_id: &TenantId,
+        id: &str,
+    ) -> Result<Option<orch8_types::api_key::ApiKeyMetadata>, StorageError> {
+        api_keys::metadata(self, tenant_id, id).await
+    }
+
+    async fn api_key_inventory_page(
+        &self,
+        tenant_id: &TenantId,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<orch8_types::api_key::ApiKeyMetadata>, StorageError> {
+        api_keys::inventory_page(self, tenant_id, after, limit).await
+    }
+
+    async fn revoke_tenant_api_key(
+        &self,
+        tenant_id: &TenantId,
+        id: &str,
+    ) -> Result<bool, StorageError> {
+        api_keys::revoke_tenant(self, tenant_id, id).await
     }
 
     async fn revoke_api_key(&self, id: &str) -> Result<bool, StorageError> {

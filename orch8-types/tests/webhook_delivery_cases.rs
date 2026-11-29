@@ -1267,6 +1267,7 @@ fn filter_holds_values() {
         instance_id: Some(Uuid::nil()),
         delivered: Some(false),
         error_class: Some(DeliveryErrorClass::Tls),
+        ..DeliveryFilter::default()
     };
     assert_eq!(f.url.as_deref(), Some("https://x.example"));
     assert_eq!(f.delivered, Some(false));
@@ -1281,6 +1282,7 @@ fn filter_clone_preserves_fields() {
         instance_id: Some(Uuid::nil()),
         delivered: Some(true),
         error_class: Some(DeliveryErrorClass::Aborted),
+        ..DeliveryFilter::default()
     };
     let g = f.clone();
     assert_eq!(g.url, f.url);

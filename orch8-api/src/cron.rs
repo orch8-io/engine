@@ -312,7 +312,9 @@ pub(crate) async fn next_fires(
     let fires = compute_next_fires(&schedule, Utc::now(), n);
 
     Ok(Json(serde_json::json!({
+        "cron_expr": schedule.cron_expr,
         "timezone": schedule.timezone,
+        "enabled": schedule.enabled,
         "fires": fires,
     })))
 }

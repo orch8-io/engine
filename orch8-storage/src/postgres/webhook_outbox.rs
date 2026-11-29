@@ -2,7 +2,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use orch8_types::error::StorageError;
-use orch8_types::webhook_outbox::{WebhookOutboxEntry, WebhookOutboxStatus};
+use orch8_types::webhook_outbox::{ParkedWebhookSummary, WebhookOutboxEntry, WebhookOutboxStatus};
 
 use super::PostgresStorage;
 
@@ -95,6 +95,62 @@ pub(super) async fn get(
     .fetch_optional(&store.pool)
     .await?;
     Ok(row.as_ref().map(row_to_entry))
+}
+
+pub(super) async fn inventory_page(
+    store: &PostgresStorage,
+    after: Option<Uuid>,
+    limit: u32,
+) -> Result<Vec<ParkedWebhookSummary>, StorageError> {
+    let rows=sqlx::query(
+        "SELECT id, url, event_type, instance_id, attempts, created_at, delivery_id
+         FROM webhook_outbox WHERE status = 'parked' AND id >= COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+           AND ($1::uuid IS NULL OR id <> $1) ORDER BY id LIMIT $2",
+    )
+    .bind(after)
+    .bind(i64::from(limit))
+    .fetch_all(&store.pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| ParkedWebhookSummary {
+            id: row.get("id"),
+            instance_id: row.get("instance_id"),
+            delivery_id: row.get("delivery_id"),
+            created_at: row.get("created_at"),
+            url: row.get("url"),
+            event_type: row.get("event_type"),
+            attempts: row.get("attempts"),
+        })
+        .collect())
+}
+
+pub(super) async fn list_for_delivery(
+    store: &PostgresStorage,
+    delivery_id: Uuid,
+    limit: u32,
+) -> Result<Vec<WebhookOutboxEntry>, StorageError> {
+    let rows = sqlx::query(
+        "SELECT id, url, event_type, instance_id, payload, attempts, last_error, created_at, delivery_id, status, next_attempt_at, claimed_at
+         FROM webhook_outbox WHERE status = 'parked' AND delivery_id = $1
+         ORDER BY created_at DESC, id DESC LIMIT $2",
+    )
+    .bind(delivery_id)
+    .bind(i64::from(limit))
+    .fetch_all(&store.pool)
+    .await?;
+    Ok(rows.iter().map(row_to_entry).collect())
+}
+
+pub(super) async fn discard_parked(
+    store: &PostgresStorage,
+    id: Uuid,
+) -> Result<bool, StorageError> {
+    let result = sqlx::query("DELETE FROM webhook_outbox WHERE id = $1 AND status = 'parked'")
+        .bind(id)
+        .execute(&store.pool)
+        .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 pub(super) async fn delete(store: &PostgresStorage, id: Uuid) -> Result<(), StorageError> {

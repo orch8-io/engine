@@ -96,6 +96,34 @@ pub struct ApiKeyRecord {
     pub revoked: bool,
 }
 
+/// Operator metadata, with neither the plaintext key nor its stored hash.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ApiKeyMetadata {
+    pub id: String,
+    pub tenant_id: String,
+    pub name: String,
+    pub capabilities: Vec<ApiCapability>,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked: bool,
+}
+
+impl From<ApiKeyRecord> for ApiKeyMetadata {
+    fn from(key: ApiKeyRecord) -> Self {
+        Self {
+            id: key.id,
+            tenant_id: key.tenant_id,
+            name: key.name,
+            capabilities: key.capabilities,
+            created_at: key.created_at,
+            last_used_at: key.last_used_at,
+            expires_at: key.expires_at,
+            revoked: key.revoked,
+        }
+    }
+}
+
 impl ApiKeyRecord {
     /// `true` if the key may currently authenticate: not revoked and not past
     /// its expiry.

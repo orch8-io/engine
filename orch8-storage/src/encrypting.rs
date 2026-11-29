@@ -1024,6 +1024,7 @@ passthrough_impl! {
                 None => Ok(None),
             }
         }
+        async fn list_federation_call_locators(&self, tenant_id: &orch8_types::ids::TenantId, instance_id: orch8_types::ids::InstanceId, block_id: Option<&orch8_types::ids::BlockId>, after: Option<Uuid>, limit: u32) -> Result<Vec<orch8_types::federation::FederationCallLocator>, StorageError>;
         async fn cas_federation_call(&self, expected_version: u64, next: &orch8_types::federation::FederationCall) -> Result<bool, StorageError> {
             let sealed = self.seal_federation_call(next)?;
             self.inner.cas_federation_call(expected_version, &sealed).await
@@ -1040,6 +1041,8 @@ passthrough_impl! {
         async fn advance_region_fence(&self, expected_epoch: Option<u64>, next: &orch8_types::federation::RegionFence) -> Result<bool, StorageError>;
         async fn save_incident_reproduction(&self, reproduction: &orch8_types::dlq::DlqIncidentReproduction) -> Result<(), StorageError>;
         async fn list_incident_reproductions(&self, tenant_id: &orch8_types::ids::TenantId, fingerprint: &str, limit: u32) -> Result<Vec<orch8_types::dlq::DlqIncidentReproduction>, StorageError>;
+        async fn list_incident_reproductions_after(&self, tenant_id: &orch8_types::ids::TenantId, fingerprint: &str, after: orch8_types::continuity_advanced::IncidentCaseId, limit: u32) -> Result<Vec<orch8_types::dlq::DlqIncidentReproduction>, StorageError>;
+        async fn get_incident_reproduction(&self, tenant_id: &orch8_types::ids::TenantId, fingerprint: &str, id: orch8_types::continuity_advanced::IncidentCaseId) -> Result<Option<orch8_types::dlq::DlqIncidentReproduction>, StorageError>;
         async fn create_continuation_grant(&self, grant: &orch8_types::continuity::ContinuationGrant) -> Result<(), StorageError>;
         async fn get_continuation_grant(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity::ContinuationGrantId) -> Result<Option<orch8_types::continuity::ContinuationGrant>, StorageError>;
         async fn consume_continuation_grant(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity::ContinuationGrantId, nonce_sha256: &str, now: chrono::DateTime<chrono::Utc>) -> Result<bool, StorageError>;
@@ -1189,6 +1192,15 @@ impl crate::InvariantStore for EncryptingStorage {
         self.inner
             .list_invariant_results(tenant_id, continuity_id, limit)
             .await
+    }
+
+    async fn get_invariant_result(
+        &self,
+        tenant_id: &orch8_types::ids::TenantId,
+        continuity_id: orch8_types::continuity::ContinuityId,
+        id: orch8_types::continuity_advanced::InvariantResultId,
+    ) -> Result<Option<orch8_types::continuity_advanced::InvariantResult>, StorageError> {
+        self.inner.get_invariant_result(tenant_id, continuity_id, id).await
     }
 
     async fn save_what_if_run(
@@ -2597,6 +2609,9 @@ passthrough_impl! {
     async fn park_webhook(&self, entry: &orch8_types::webhook_outbox::WebhookOutboxEntry) -> Result<(), StorageError>;
     async fn list_webhook_outbox(&self, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError>;
     async fn get_webhook_outbox(&self, id: Uuid) -> Result<Option<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError>;
+    async fn parked_webhook_inventory_page(&self, after: Option<Uuid>, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::ParkedWebhookSummary>, StorageError>;
+    async fn list_parked_webhooks_for_delivery(&self, delivery_id: Uuid, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError>;
+    async fn discard_parked_webhook_outbox(&self, id: Uuid) -> Result<bool, StorageError>;
     async fn delete_webhook_outbox(&self, id: Uuid) -> Result<(), StorageError>;
     async fn claim_due_webhook_outbox(&self, now: DateTime<Utc>, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError>;
     async fn claim_webhook_outbox_row(&self, id: Uuid, claimed_at: DateTime<Utc>) -> Result<bool, StorageError>;
@@ -2886,6 +2901,17 @@ passthrough_impl! {
         Ok(result)
     }
 
+    async fn credential_inventory_page(
+        &self,
+        tenant_id: Option<&TenantId>,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<orch8_types::credential::CredentialInventoryEntry>, StorageError> {
+        self.inner
+            .credential_inventory_page(tenant_id, after, limit)
+            .await
+    }
+
     async fn list_all_credentials(
         &self,
         tenant_id: Option<&orch8_types::ids::TenantId>,
@@ -2954,6 +2980,9 @@ passthrough_impl! {
     async fn create_api_key(&self, key: &orch8_types::api_key::ApiKeyRecord) -> Result<(), StorageError>;
     async fn lookup_api_key_by_hash(&self, key_hash: &str) -> Result<Option<orch8_types::api_key::ApiKeyRecord>, StorageError>;
     async fn list_api_keys(&self, tenant_id: &orch8_types::ids::TenantId) -> Result<Vec<orch8_types::api_key::ApiKeyRecord>, StorageError>;
+    async fn get_api_key_metadata(&self, tenant_id: &orch8_types::ids::TenantId, id: &str) -> Result<Option<orch8_types::api_key::ApiKeyMetadata>, StorageError>;
+    async fn api_key_inventory_page(&self, tenant_id: &orch8_types::ids::TenantId, after: Option<&str>, limit: u32) -> Result<Vec<orch8_types::api_key::ApiKeyMetadata>, StorageError>;
+    async fn revoke_tenant_api_key(&self, tenant_id: &orch8_types::ids::TenantId, id: &str) -> Result<bool, StorageError>;
     async fn revoke_api_key(&self, id: &str) -> Result<bool, StorageError>;
     async fn touch_api_key(&self, id: &str, at: chrono::DateTime<chrono::Utc>) -> Result<(), StorageError>;
 

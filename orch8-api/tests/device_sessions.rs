@@ -203,6 +203,18 @@ async fn mobile_routes_flag_operator_keys_but_not_scoped_credentials() {
         .await;
         let session: Value = response.json().await.unwrap();
         let session = session["token"].as_str().unwrap().to_owned();
+        let exact = client
+            .get(format!("{}/runtimes", server.v1_url()))
+            .header("x-api-key", &session)
+            .header("X-Tenant-Id", &tenant)
+            .query(&[
+                ("tenant_id", tenant.as_str()),
+                ("runtime_id", &Uuid::now_v7().to_string()),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exact.status(), StatusCode::FORBIDDEN, "{backend}");
 
         for (key, device, scope) in [
             (ROOT, device("phone-r"), Some("root")),
@@ -233,6 +245,123 @@ async fn mobile_routes_flag_operator_keys_but_not_scoped_credentials() {
                 "{backend}: {device}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn exact_runtime_read_reaches_old_live_registrations_and_keeps_tenant_scope() {
+    use orch8_types::continuity::RuntimeKind;
+    use orch8_types::ids::TenantId;
+
+    let contract = orch8_api::client_contract::validate_contract().unwrap();
+    let operation = &contract["paths"]["/runtimes"]["get"];
+    assert!(
+        operation["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|parameter| parameter["name"] == "runtime_id")
+    );
+    assert!(operation["responses"]["200"]["headers"]["x-orch8-runtime-id"].is_object());
+    assert!(
+        contract["components"]["schemas"]["RuntimeCapabilities"]["properties"]["runtime_id"]
+            .is_object()
+    );
+
+    let client = Client::new();
+    for (backend, server) in servers().await {
+        let tenant = format!("exact-{}", Uuid::now_v7().simple());
+        let foreign = format!("foreign-{}", Uuid::now_v7().simple());
+        let tenant_id = TenantId::new(tenant.clone()).unwrap();
+        let foreign_tenant = TenantId::new(foreign.clone()).unwrap();
+        let old_id = Uuid::now_v7();
+        let mut older = runtime(old_id, RuntimeKind::Server, &["review"]);
+        older.observed_at -= chrono::Duration::minutes(2);
+        server
+            .storage
+            .upsert_runtime_capabilities(&tenant_id, &older)
+            .await
+            .unwrap();
+        let mut expired = runtime(Uuid::now_v7(), RuntimeKind::Server, &["review"]);
+        expired.observed_at -= chrono::Duration::minutes(10);
+        expired.expires_at -= chrono::Duration::minutes(10);
+        server
+            .storage
+            .upsert_runtime_capabilities(&tenant_id, &expired)
+            .await
+            .unwrap();
+        let unrelated = runtime(Uuid::now_v7(), RuntimeKind::Server, &["foreign"]);
+        server
+            .storage
+            .upsert_runtime_capabilities(&foreign_tenant, &unrelated)
+            .await
+            .unwrap();
+        for _ in 0..1000 {
+            server
+                .storage
+                .upsert_runtime_capabilities(
+                    &tenant_id,
+                    &runtime(Uuid::now_v7(), RuntimeKind::Mobile, &["scan"]),
+                )
+                .await
+                .unwrap();
+        }
+        let url = format!("{}/runtimes", server.v1_url());
+        let key = mint_key(&client, &server, &tenant, &["auditor"]).await;
+        let list = client
+            .get(&url)
+            .header("x-api-key", &key)
+            .query(&[("tenant_id", &tenant)])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(list.headers().get("x-orch8-runtime-id").is_none());
+        let rows: Vec<Value> = list.json().await.unwrap();
+        assert_eq!(rows.len(), 1000);
+        assert!(
+            rows.iter()
+                .all(|row| row["runtime_id"] != old_id.to_string())
+        );
+
+        for (id, found) in [
+            (old_id, true),
+            (expired.runtime_id.into_uuid(), false),
+            (unrelated.runtime_id.into_uuid(), false),
+        ] {
+            let reply = client
+                .get(&url)
+                .header("x-api-key", &key)
+                .query(&[("tenant_id", &tenant), ("runtime_id", &id.to_string())])
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert_eq!(
+                reply.headers()["x-orch8-runtime-id"],
+                id.to_string(),
+                "{backend}"
+            );
+            assert_eq!(reply.headers()["cache-control"], "no-store");
+            let records: Vec<Value> = reply.json().await.unwrap();
+            assert_eq!(records.len(), usize::from(found));
+            if found {
+                assert_eq!(records[0]["runtime_id"], id.to_string());
+            }
+        }
+        let denied = client
+            .get(&url)
+            .header("x-api-key", &key)
+            .query(&[
+                ("tenant_id", &foreign),
+                ("runtime_id", &unrelated.runtime_id.into_uuid().to_string()),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{backend}");
     }
 }
 

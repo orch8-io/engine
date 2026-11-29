@@ -350,6 +350,178 @@ async fn newest_first_uses_last_attempt_not_first() {
 }
 
 #[tokio::test]
+async fn history_time_window_filters_complete_groups_before_limit() {
+    let srv = spawn_test_server().await;
+    let from = "2026-10-25T10:00:00Z";
+    let before = "2026-10-25T11:00:00Z";
+    let start: DateTime<Utc> = from.parse().unwrap();
+    let end: DateTime<Utc> = before.parse().unwrap();
+    let matching = Uuid::now_v7();
+    let too_late = Uuid::now_v7();
+    let too_early = Uuid::now_v7();
+    record(
+        &srv,
+        &mk_attempt(matching, 1, true, start - Duration::seconds(10)),
+    )
+    .await;
+    record(&srv, &failed_attempt(matching, 2, start)).await;
+    record(
+        &srv,
+        &failed_attempt(too_late, 1, start + Duration::minutes(5)),
+    )
+    .await;
+    record(&srv, &failed_attempt(too_late, 2, end)).await;
+    record(
+        &srv,
+        &failed_attempt(too_early, 1, start - Duration::nanoseconds(1)),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/webhooks/deliveries", srv.v1_url());
+    let response = client
+        .get(&url)
+        .query(&[
+            ("last_attempt_from", from),
+            ("last_attempt_before", before),
+            ("limit", "1"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        response.headers()["x-orch8-webhook-last-attempt-from"],
+        from
+    );
+    assert_eq!(
+        response.headers()["x-orch8-webhook-last-attempt-before"],
+        before
+    );
+    let rows: Vec<Value> = response.json().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["delivery_id"], matching.to_string());
+    assert_eq!(rows[0]["attempts"], 2);
+    assert_eq!(rows[0]["delivered"], true);
+    assert_eq!(rows[0]["last_error_class"], "http_status");
+    for bounds in [
+        [("last_attempt_from", before), ("last_attempt_before", from)],
+        [("last_attempt_from", from), ("last_attempt_before", from)],
+        [
+            ("last_attempt_from", "2026-10-25T10:00:60Z"),
+            ("last_attempt_before", before),
+        ],
+        [
+            ("last_attempt_from", "2026-10-25T10:00:00+00:00"),
+            ("last_attempt_before", before),
+        ],
+    ] {
+        let denied = client.get(&url).query(&bounds).send().await.unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn history_pages_use_timestamp_and_uuid_ties_with_an_exact_end() {
+    let srv = spawn_test_server().await;
+    let time: DateTime<Utc> = "2026-10-25T10:00:00.123456Z".parse().unwrap();
+    let from = "2026-10-25T09:00:00Z";
+    let before = "2026-10-25T11:00:00Z";
+    let expected: Vec<Uuid> = (1..=5).rev().map(Uuid::from_u128).collect();
+    for id in &expected {
+        record(&srv, &failed_attempt(*id, 1, time)).await;
+    }
+    record(
+        &srv,
+        &failed_attempt(Uuid::now_v7(), 1, time + Duration::hours(2)),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/webhooks/deliveries", srv.v1_url());
+    let base_query = [
+        ("page", "true"),
+        ("limit", "2"),
+        ("last_attempt_from", from),
+        ("last_attempt_before", before),
+    ];
+    let mut actual = Vec::new();
+    let mut after: Option<(String, String)> = None;
+    for expected_more in ["true", "true", "false", "false"] {
+        let mut request = client.get(&url).query(&base_query);
+        if let Some((time, id)) = &after {
+            request = request.query(&[("after_attempt_at", time), ("after_delivery_id", id)]);
+        }
+        let response = request.send().await.unwrap().error_for_status().unwrap();
+        assert_eq!(
+            response.headers()["x-orch8-webhook-history-has-older"],
+            expected_more
+        );
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        if let Some((time, id)) = &after {
+            assert_eq!(
+                response.headers()["x-orch8-webhook-history-after"],
+                format!("{time},{id}")
+            );
+        } else {
+            assert!(
+                response
+                    .headers()
+                    .get("x-orch8-webhook-history-after")
+                    .is_none()
+            );
+        }
+        let rows: Vec<Value> = response.json().await.unwrap();
+        assert_eq!(
+            rows.len(),
+            if expected_more == "true" {
+                2
+            } else {
+                5 - actual.len()
+            }
+        );
+        actual.extend(rows.iter().map(|row| {
+            row["delivery_id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap()
+        }));
+        if let Some(row) = rows.last() {
+            after = Some((
+                row["last_attempt_at"].as_str().unwrap().into(),
+                row["delivery_id"].as_str().unwrap().into(),
+            ));
+        }
+    }
+    assert_eq!(actual, expected);
+    let response = client
+        .get(&url)
+        .query(&[
+            ("page", "true"),
+            ("after_attempt_at", "2026-10-25T10:00:00Z"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let legacy = client
+        .get(&url)
+        .query(&[("limit", "2")])
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        legacy
+            .headers()
+            .get("x-orch8-webhook-history-has-older")
+            .is_none()
+    );
+    assert_eq!(legacy.json::<Vec<Value>>().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn summaries_never_leak_payload_or_error_excerpt() {
     let srv = spawn_test_server().await;
     let delivery = Uuid::now_v7();

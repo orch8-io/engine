@@ -423,22 +423,6 @@ pub(crate) const CONTINUITY_OPERATIONS: &[(&str, HttpMethod, &str)] = &[
     ),
 ];
 
-/// Caller-visible behavior worth stating on an otherwise generic
-/// continuity operation.
-fn continuity_operation_description(operation_id: &str) -> Option<&'static str> {
-    match operation_id {
-        "list_runtimes" => Some(
-            "List the tenant's live runtime advertisements (`RuntimeCapabilities`). \
-             A device-session (`dst_`) caller receives only the runtimes it could \
-             delegate to now — other than itself, not draining, not expired, at least \
-             `registered` trust, advertising `orch8.delegation` — reduced to \
-             `runtime_id`, `kind`, `handlers`, `observed_at` and `expires_at`, with \
-             `trust` reported as `registered` and every other fact omitted.",
-        ),
-        _ => None,
-    }
-}
-
 impl Modify for ContinuityOpenApi {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
         for (path, method, operation_id) in CONTINUITY_OPERATIONS {
@@ -456,7 +440,6 @@ impl Modify for ContinuityOpenApi {
             let operation = OperationBuilder::new()
                 .operation_id(Some(*operation_id))
                 .tag("continuity")
-                .description(continuity_operation_description(operation_id))
                 .responses(responses)
                 .build();
             openapi
@@ -506,6 +489,11 @@ impl Modify for EmbedSecurity {
         (url = "/", description = "Unversioned (deprecated, backward-compat)"),
     ),
     paths(
+        crate::api_keys::api_key_inventory_page,
+        crate::api_keys::get_api_key_metadata,
+        crate::api_keys::revoke_tenant_api_key,
+        crate::credentials::credential_inventory_page,
+        crate::continuity::list_runtimes,
         crate::continuity::inspect_device_capsule_attachment,
         crate::continuity::inspect_federation,
         crate::continuity::federation_acceptance::accept,
@@ -592,6 +580,7 @@ impl Modify for EmbedSecurity {
         crate::workbench::fork_preview,
         // DLQ root-cause groups
         crate::dlq_groups::list_groups,
+        crate::dlq_groups::list_reproductions,
         crate::dlq_groups::retry_group,
         // Releases
         crate::releases::create_release,
@@ -644,6 +633,10 @@ impl Modify for EmbedSecurity {
         crate::cron::next_fires,
         // Webhook outbox
         crate::webhook_outbox::list_outbox,
+        crate::webhook_outbox::parked_webhook_inventory_page,
+        crate::webhook_outbox::get_parked_webhook,
+        crate::webhook_outbox::list_parked_webhooks_for_delivery,
+        crate::webhook_outbox::discard_still_parked,
         crate::webhook_outbox::redeliver_outbox,
         crate::webhook_outbox::discard_outbox,
         crate::webhook_outbox::redeliver_preview,
@@ -706,6 +699,8 @@ impl Modify for EmbedSecurity {
         crate::triggers::list_triggers,
         crate::triggers::get_trigger,
         crate::continuity::list_attention_tasks,
+        crate::continuity::list_execution_budget_reservations,
+        crate::continuity::get_invariant_result,
         crate::continuity::inspect_attention_task,
         crate::triggers::delete_trigger,
         crate::triggers::remove_reviewed_trigger,
@@ -768,6 +763,7 @@ impl Modify for EmbedSecurity {
         crate::federation::get_peer,
         crate::federation::update_peer,
         crate::federation::delete_peer,
+        crate::federation::list_calls,
         crate::federation::get_call,
         crate::federation::inbound,
         // Streaming
@@ -869,6 +865,7 @@ impl Modify for EmbedSecurity {
         orch8_types::webhook_delivery::DeliveryErrorClass,
         crate::webhook_outbox::RedeliverPreview,
         orch8_types::dlq::DlqGroup,
+        orch8_types::dlq::DlqIncidentReproduction,
         orch8_types::dlq::DlqGroupRetryRequest,
         orch8_types::dlq::DlqGroupRetryResponse,
         orch8_types::dlq::DlqRetryMode,
@@ -989,6 +986,10 @@ impl Modify for EmbedSecurity {
         orch8_types::cron::CronSchedule,
         orch8_types::cron::OverlapPolicy,
         orch8_types::webhook_outbox::WebhookOutboxEntry,
+        crate::webhook_outbox::ParkedWebhookInventoryPage,
+        orch8_types::webhook_outbox::ParkedWebhookSummary,
+        crate::webhook_outbox::ParkedWebhookLookup,
+        crate::webhook_outbox::ParkedWebhooksForDelivery,
         crate::webhook_outbox::RedeliverResponse,
         orch8_types::queue_routing::QueueRoutingRule,
         crate::queue_routing::CreateRoutingRuleRequest,
@@ -1023,6 +1024,7 @@ impl Modify for EmbedSecurity {
         crate::device_sessions::CreateDeviceSessionRequest,
         crate::device_sessions::CreateDeviceSessionResponse,
         orch8_types::continuity::RuntimeKind,
+        orch8_types::continuity::RuntimeCapabilities,
         // Audit
         orch8_types::audit::AuditLogEntry,
         // Session
@@ -1109,11 +1111,18 @@ impl Modify for EmbedSecurity {
         orch8_types::federation::PeerRelationship,
         orch8_types::federation::PeerOutboundPolicy,
         orch8_types::federation::PeerInboundPolicy,
+        crate::federation::FederationCallPage,
+        orch8_types::federation::FederationCallLocator,
         orch8_types::federation::FederationCall,
         orch8_types::federation::FederationCallState,
         orch8_types::federation::SignedFederationMessage,
         orch8_types::continuity_advanced::FederationEnvelope,
         // Credentials
+        crate::api_keys::ApiKeyInventoryPage,
+        crate::api_keys::ApiKeyLookup,
+        orch8_types::api_key::ApiKeyMetadata,
+        crate::credentials::CredentialInventoryPage,
+        orch8_types::credential::CredentialInventoryEntry,
         crate::credentials::CredentialResponse,
         orch8_types::credential::CredentialKind,
         crate::credentials::CreateCredentialRequest,

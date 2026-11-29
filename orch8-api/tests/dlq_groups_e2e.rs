@@ -11,8 +11,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use orch8_api::test_harness::{TestServer, spawn_test_server};
-use orch8_storage::{InstanceStore, OutputStore};
-use orch8_types::ids::{BlockId, InstanceId};
+use orch8_storage::{ContinuityStore, InstanceStore, OutputStore};
+use orch8_types::continuity_advanced::IncidentCaseId;
+use orch8_types::dlq::{DlqIncidentReproduction, ReproductionStatus};
+use orch8_types::ids::{BlockId, InstanceId, TenantId};
 use orch8_types::instance::InstanceState;
 use orch8_types::output::BlockOutput;
 use reqwest::StatusCode;
@@ -33,6 +35,155 @@ async fn ctx() -> Ctx {
         client: reqwest::Client::new(),
         base,
     }
+}
+
+#[tokio::test]
+async fn reproduction_lookup_resolves_an_older_record_under_exact_scope() {
+    let ctx = ctx().await;
+    let tenant = TenantId::new("t1").unwrap();
+    let fingerprint = "abcdef0123456789";
+    let oldest = DlqIncidentReproduction {
+        id: IncidentCaseId::from_uuid(Uuid::from_u128(1)),
+        tenant_id: tenant,
+        fingerprint: fingerprint.into(),
+        source_instance_id: InstanceId::new(),
+        stable_failure_code: "HTTP_STATUS".into(),
+        status: ReproductionStatus::InsufficientEvidence,
+        scenario: None,
+        fixture: None,
+        missing_evidence: vec![],
+        attempts: 0,
+        suggested_remediation: vec![],
+        created_at: Utc::now(),
+    };
+    ctx.srv
+        .storage
+        .save_incident_reproduction(&oldest)
+        .await
+        .unwrap();
+    for seconds in 1..=100 {
+        ctx.srv
+            .storage
+            .save_incident_reproduction(&DlqIncidentReproduction {
+                id: IncidentCaseId::new(),
+                created_at: oldest.created_at + chrono::Duration::seconds(seconds - 1),
+                ..oldest.clone()
+            })
+            .await
+            .unwrap();
+    }
+    let path = format!(
+        "{}/instances/dlq/groups/{fingerprint}/reproductions",
+        ctx.base
+    );
+    let history = ctx
+        .client
+        .get(&path)
+        .header("X-Tenant-Id", "t1")
+        .query(&[("tenant_id", "t1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(history.status(), StatusCode::OK);
+    assert!(
+        history
+            .headers()
+            .get("x-orch8-dlq-reproduction-lookup")
+            .is_none()
+    );
+    assert_eq!(history.headers()["x-orch8-dlq-reproduction-page"], "start");
+    let cursor = history.headers()["x-orch8-dlq-reproduction-next"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let rows: Vec<DlqIncidentReproduction> = history.json().await.unwrap();
+    assert_eq!(rows.len(), 100);
+    assert!(!rows.iter().any(|row| row.id == oldest.id));
+    assert_eq!(cursor, rows.last().unwrap().id.to_string());
+    ctx.srv
+        .storage
+        .save_incident_reproduction(&DlqIncidentReproduction {
+            id: IncidentCaseId::new(),
+            created_at: oldest.created_at + chrono::Duration::seconds(100),
+            ..oldest.clone()
+        })
+        .await
+        .unwrap();
+    let page = ctx
+        .client
+        .get(&path)
+        .header("X-Tenant-Id", "t1")
+        .query(&[("tenant_id", "t1"), ("after", cursor.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(
+        page.headers()["x-orch8-dlq-reproduction-page"],
+        cursor.as_str()
+    );
+    assert!(
+        page.headers()
+            .get("x-orch8-dlq-reproduction-next")
+            .is_none()
+    );
+    let older: Vec<DlqIncidentReproduction> = page.json().await.unwrap();
+    assert_eq!(
+        older.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [oldest.id]
+    );
+    for (selected_path, selected_tenant) in [
+        (path.clone(), "t2"),
+        (path.replace(fingerprint, "0123456789abcdef"), "t1"),
+    ] {
+        let response = ctx
+            .client
+            .get(selected_path)
+            .header("X-Tenant-Id", selected_tenant)
+            .query(&[("tenant_id", selected_tenant), ("after", cursor.as_str())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    let record_id = oldest.id.to_string();
+    for (selected_path, selected_tenant, count) in [
+        (path.clone(), "t1", 1),
+        (path.clone(), "t2", 0),
+        (path.replace(fingerprint, "0123456789abcdef"), "t1", 0),
+    ] {
+        let response = ctx
+            .client
+            .get(selected_path)
+            .header("X-Tenant-Id", selected_tenant)
+            .query(&[
+                ("tenant_id", selected_tenant),
+                ("reproduction_id", record_id.as_str()),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["x-orch8-dlq-reproduction-lookup"],
+            record_id.as_str()
+        );
+        let rows: Vec<DlqIncidentReproduction> = response.json().await.unwrap();
+        assert_eq!(rows.len(), count);
+        if let Some(row) = rows.first() {
+            assert_eq!(row.id, oldest.id);
+        }
+    }
+    let crossed_tenant = ctx
+        .client
+        .get(&path)
+        .header("X-Tenant-Id", "t2")
+        .query(&[("tenant_id", "t1"), ("reproduction_id", record_id.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(crossed_tenant.status(), StatusCode::NOT_FOUND);
 }
 
 /// Small delay so consecutive plants get strictly increasing timestamps.
@@ -1625,4 +1776,53 @@ async fn sample_then_bulk_full_recovery_flow() {
     // 4. DLQ is clean.
     let groups = groups_t1(&c).await;
     assert!(groups.is_empty(), "{groups:#?}");
+}
+
+#[tokio::test]
+async fn execution_scan_receipt_finds_members_outside_samples_without_changing_groups() {
+    let ctx = ctx().await;
+    let seq = seq_one_block(&ctx).await;
+    let mut ids = Vec::new();
+    for _ in 0..12 {
+        ids.push(plant_default(&ctx, seq, "payment provider timed out").await);
+    }
+
+    let groups = groups_t1(&ctx).await;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["count"], 12);
+    let samples = groups[0]["sample_instance_ids"].as_array().unwrap();
+    assert_eq!(samples.len(), 10);
+    let target = ids
+        .iter()
+        .find(|id| !samples.contains(&json!(id)))
+        .expect("bounded sample excludes at least one failure");
+    let url = format!("{}/instances/dlq/groups?execution_id={target}", ctx.base);
+    let response = ctx
+        .client
+        .get(&url)
+        .header("X-Tenant-Id", "t1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let expected = format!("{target}:{}", groups[0]["fingerprint"].as_str().unwrap());
+    assert_eq!(
+        response.headers()["x-orch8-dlq-execution-scan"],
+        expected.as_str()
+    );
+    assert_eq!(response.json::<Vec<Value>>().await.unwrap(), groups);
+
+    let response = ctx
+        .client
+        .get(&url)
+        .header("X-Tenant-Id", "t2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["x-orch8-dlq-execution-scan"],
+        format!("{target}:-").as_str()
+    );
+    assert!(response.json::<Vec<Value>>().await.unwrap().is_empty());
 }
