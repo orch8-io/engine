@@ -218,3 +218,32 @@ async fn error_class_filter_applies_before_limit() {
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].delivery_id, older);
 }
+
+#[tokio::test]
+async fn execution_filter_applies_before_limit_and_excludes_mixed_groups() {
+    let storage = store().await;
+    let selected = Uuid::now_v7();
+    let older = Uuid::now_v7();
+    let mut matching = attempt(older, 1, false);
+    matching.instance_id = Some(selected);
+    storage.record_webhook_attempt(&matching).await.unwrap();
+
+    let mixed = Uuid::now_v7();
+    let mut first = attempt(mixed, 1, false);
+    first.instance_id = Some(selected);
+    first.attempted_at += Duration::seconds(20);
+    storage.record_webhook_attempt(&first).await.unwrap();
+    let mut second = attempt(mixed, 2, true);
+    second.instance_id = Some(Uuid::now_v7());
+    second.attempted_at += Duration::seconds(30);
+    storage.record_webhook_attempt(&second).await.unwrap();
+
+    let filter = DeliveryFilter {
+        instance_id: Some(selected),
+        ..DeliveryFilter::default()
+    };
+    let page = storage.list_webhook_deliveries(&filter, 1).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].delivery_id, older);
+    assert_eq!(page[0].instance_id, Some(selected));
+}
