@@ -179,6 +179,8 @@ pub struct WebhookDeliverySummary {
 pub struct DeliveryFilter {
     pub url: Option<String>,
     pub event_type: Option<String>,
+    /// When set, every included attempt must identify this execution.
+    pub instance_id: Option<Uuid>,
     /// `Some(true)` = only delivered, `Some(false)` = only failed.
     pub delivered: Option<bool>,
     pub error_class: Option<DeliveryErrorClass>,

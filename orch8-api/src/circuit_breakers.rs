@@ -1,6 +1,6 @@
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 
@@ -11,6 +11,7 @@ use orch8_types::circuit_breaker::CircuitBreakerState;
 use orch8_types::ids::TenantId;
 
 const REVIEWED_RESET: &str = "x-orch8-breaker-reviewed-reset";
+const EXACT_HANDLER: &str = "x-orch8-breaker-lookup";
 
 /// If the caller has a tenant header set, ensure the path's `tenant_id`
 /// matches it. Otherwise any authenticated caller could list/reset/read
@@ -47,6 +48,84 @@ pub fn routes() -> Router<crate::AppState> {
             "/tenants/{tenant_id}/circuit-breakers/{handler}/reset-reviewed",
             post(reset_reviewed_breaker),
         )
+        .route(
+            "/tenants/{tenant_id}/circuit-breaker-lookup",
+            get(get_breaker_by_handler).post(reset_reviewed_breaker_by_handler),
+        )
+}
+
+#[derive(serde::Deserialize)]
+struct BreakerLookup {
+    handler: String,
+}
+
+impl BreakerLookup {
+    fn target(self, tenant: String) -> Result<Path<(String, String)>, ApiError> {
+        if self.handler.trim().is_empty()
+            || self.handler.len() > 4096
+            || self
+                .handler
+                .chars()
+                .any(|c| c.is_ascii_control() || c == '\\')
+            || self
+                .handler
+                .split('/')
+                .any(|part| matches!(part, "." | ".."))
+        {
+            return Err(ApiError::InvalidArgument("Invalid breaker handler.".into()));
+        }
+        Ok(Path((tenant, self.handler)))
+    }
+}
+
+fn lookup_response(result: Result<impl IntoResponse, ApiError>) -> Response {
+    let mut response = result.into_response();
+    response
+        .headers_mut()
+        .insert(EXACT_HANDLER, HeaderValue::from_static("exact-handler"));
+    response
+}
+
+#[utoipa::path(
+    get, path = "/tenants/{tenant_id}/circuit-breaker-lookup",
+    params(("tenant_id" = String, Path, description = "Tenant id"), ("handler" = String, Query, description = "Exact handler name")),
+    responses((status = 200, body = CircuitBreakerState), (status = 404, description = "Handler not found"))
+)]
+async fn get_breaker_by_handler(
+    state: State<crate::AppState>,
+    tenant: OptionalTenant,
+    Path(tenant_id): Path<String>,
+    Query(query): Query<BreakerLookup>,
+) -> Response {
+    match query.target(tenant_id) {
+        Ok(target) => lookup_response(get_breaker(state, tenant, target).await),
+        Err(error) => lookup_response(Err::<(), _>(error)),
+    }
+}
+
+#[utoipa::path(
+    post, path = "/tenants/{tenant_id}/circuit-breaker-lookup",
+    params(("tenant_id" = String, Path, description = "Tenant id"), ("handler" = String, Query, description = "Exact handler name")),
+    request_body = CircuitBreakerState,
+    responses(
+        (status = 200, description = "The reviewed breaker was reset"),
+        (status = 400, description = "The supplied state targets a different breaker"),
+        (status = 409, description = "The reviewed breaker changed or disappeared"),
+    )
+)]
+async fn reset_reviewed_breaker_by_handler(
+    state: State<crate::AppState>,
+    tenant: OptionalTenant,
+    Path(tenant_id): Path<String>,
+    Query(query): Query<BreakerLookup>,
+    expected: Json<CircuitBreakerState>,
+) -> Response {
+    match query.target(tenant_id) {
+        Ok(target) => {
+            lookup_response(reset_reviewed_breaker(state, tenant, target, expected).await)
+        }
+        Err(error) => lookup_response(Err::<(), _>(error)),
+    }
 }
 
 #[utoipa::path(
@@ -227,5 +306,85 @@ mod tests {
         assert_eq!(accepted.status(), StatusCode::OK);
         assert_eq!(accepted.headers()[REVIEWED_RESET], "1");
         assert_eq!(registry.get(&tenant, handler).unwrap().failure_count, 0);
+    }
+
+    #[tokio::test]
+    async fn exact_handler_lookup_resets_only_the_reviewed_tenant_and_handler() {
+        let storage = Arc::new(
+            orch8_storage::sqlite::SqliteStorage::in_memory()
+                .await
+                .unwrap(),
+        );
+        let registry = Arc::new(orch8_engine::circuit_breaker::CircuitBreakerRegistry::new(
+            2, 30,
+        ));
+        let mut state = crate::test_harness::test_state(
+            storage,
+            tokio_util::sync::CancellationToken::new(),
+            false,
+            0,
+            None,
+        );
+        state.circuit_breakers = Some(registry.clone());
+        let tenant = TenantId::unchecked("Customer:EU");
+        let other = TenantId::unchecked("Customer:US");
+        let handler = " grpc://Vendor+É/Invoice ";
+        registry.record_failure(&tenant, handler);
+        registry.record_failure(&other, handler);
+        let context = || {
+            Some(axum::Extension(crate::auth::TenantContext {
+                tenant_id: tenant.clone(),
+            }))
+        };
+        let uri = "/tenants/Customer%3AEU/circuit-breaker-lookup?handler=+grpc%3A%2F%2FVendor%2B%C3%89%2FInvoice+"
+            .parse().unwrap();
+        let query = || Query::<BreakerLookup>::try_from_uri(&uri).unwrap();
+        let path = |tenant: &TenantId| Path(tenant.as_str().to_owned());
+        let response =
+            get_breaker_by_handler(State(state.clone()), context(), path(&tenant), query()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[EXACT_HANDLER], "exact-handler");
+        assert_eq!(response.headers()[REVIEWED_RESET], "1");
+        let body = axum::body::to_bytes(response.into_body(), 16_384)
+            .await
+            .unwrap();
+        let reviewed: CircuitBreakerState = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reviewed.handler, handler);
+        assert_eq!(reviewed.tenant_id, tenant);
+
+        registry.record_failure(&tenant, handler);
+        let refused = reset_reviewed_breaker_by_handler(
+            State(state.clone()),
+            context(),
+            path(&tenant),
+            query(),
+            Json(reviewed),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(refused.headers()[EXACT_HANDLER], "exact-handler");
+        assert_eq!(refused.headers()[REVIEWED_RESET], "1");
+
+        let foreign = reset_reviewed_breaker_by_handler(
+            State(state.clone()),
+            context(),
+            path(&other),
+            query(),
+            Json(registry.get(&other, handler).unwrap()),
+        )
+        .await;
+        assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+        let accepted = reset_reviewed_breaker_by_handler(
+            State(state),
+            context(),
+            path(&tenant),
+            query(),
+            Json(registry.get(&tenant, handler).unwrap()),
+        )
+        .await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_eq!(accepted.headers()[EXACT_HANDLER], "exact-handler");
+        assert_eq!(registry.get(&tenant, handler).unwrap().failure_count, 0);
+        assert_eq!(registry.get(&other, handler).unwrap().failure_count, 1);
     }
 }

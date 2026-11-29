@@ -844,6 +844,7 @@ passthrough_impl! {
         async fn list_releases(&self, tenant_id: Option<&orch8_types::ids::TenantId>, limit: u32) -> Result<Vec<orch8_types::release::WorkflowRelease>, StorageError>;
         async fn list_release_page(&self, tenant: &orch8_types::ids::TenantId, query: &crate::release_inventory::ReleasePageFilter, limit: u32) -> Result<Vec<orch8_types::release::WorkflowRelease>, StorageError>;
         async fn list_release_terminal_states(&self, release: &orch8_types::release::WorkflowRelease, variant: orch8_types::release::ReleaseVariant, limit: u32) -> Result<Vec<orch8_types::instance::InstanceState>, StorageError>;
+        async fn list_release_terminal_runs(&self, release: &orch8_types::release::WorkflowRelease, variant: orch8_types::release::ReleaseVariant, limit: u32) -> Result<Option<Vec<(Uuid, orch8_types::instance::InstanceState)>>, StorageError>;
         async fn cas_release_state(&self, id: Uuid, expected: orch8_types::release::ReleaseState, next: orch8_types::release::ReleaseState, canary_percent: Option<u8>, canary_started_at: Option<chrono::DateTime<chrono::Utc>>) -> Result<bool, StorageError>;
         async fn cas_release_state_with_executors(&self, release: &orch8_types::release::WorkflowRelease, next: orch8_types::release::ReleaseState, canary_percent: Option<u8>, executors: &[Uuid]) -> Result<bool, StorageError>;
         async fn cas_release_target(&self, release: &orch8_types::release::WorkflowRelease, target: Option<&orch8_types::release::ReleaseTarget>) -> Result<bool, StorageError>;

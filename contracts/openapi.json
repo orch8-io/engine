@@ -7666,37 +7666,6 @@
           }
         }
       },
-      "post": {
-        "tags": [
-          "routing"
-        ],
-        "operationId": "set_dispatch",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SetDispatchRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Dispatch config set",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/QueueDispatchConfig"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "push mode requires push_url"
-          }
-        }
-      },
       "put": {
         "tags": [
           "routing"
@@ -7747,6 +7716,37 @@
           },
           "409": {
             "description": "The reviewed configuration changed"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "routing"
+        ],
+        "operationId": "set_dispatch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetDispatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Dispatch config set",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDispatchConfig"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "push mode requires push_url"
           }
         }
       }
@@ -10139,6 +10139,95 @@
         }
       }
     },
+    "/tenants/{tenant_id}/circuit-breaker-lookup": {
+      "get": {
+        "tags": [
+          "crate::circuit_breakers"
+        ],
+        "operationId": "get_breaker_by_handler",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "description": "Tenant id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "handler",
+            "in": "query",
+            "description": "Exact handler name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircuitBreakerState"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Handler not found"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "crate::circuit_breakers"
+        ],
+        "operationId": "reset_reviewed_breaker_by_handler",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "description": "Tenant id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "handler",
+            "in": "query",
+            "description": "Exact handler name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CircuitBreakerState"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The reviewed breaker was reset"
+          },
+          "400": {
+            "description": "The supplied state targets a different breaker"
+          },
+          "409": {
+            "description": "The reviewed breaker changed or disappeared"
+          }
+        }
+      }
+    },
     "/tenants/{tenant_id}/circuit-breakers": {
       "get": {
         "tags": [
@@ -10771,6 +10860,16 @@
             }
           },
           {
+            "name": "execution_id",
+            "in": "query",
+            "description": "Filter by exact execution UUID",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
             "name": "delivered",
             "in": "query",
             "description": "true = delivered, false = failed",
@@ -10803,6 +10902,14 @@
         "responses": {
           "200": {
             "description": "Delivery summaries, newest first",
+            "headers": {
+              "x-orch8-webhook-execution-filter": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Confirmed execution UUID when an execution filter was applied"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -22749,10 +22856,58 @@
           "release": {
             "$ref": "#/components/schemas/WorkflowRelease"
           },
+          "sample": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReleaseGateSample",
+                "description": "The exact terminal rows used to calculate this preview when available."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "scan_limit_per_version": {
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          }
+        }
+      },
+      "ReleaseGateRun": {
+        "type": "object",
+        "required": [
+          "execution_id",
+          "state"
+        ],
+        "properties": {
+          "execution_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "$ref": "#/components/schemas/InstanceState"
+          }
+        }
+      },
+      "ReleaseGateSample": {
+        "type": "object",
+        "required": [
+          "baseline",
+          "candidate"
+        ],
+        "properties": {
+          "baseline": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReleaseGateRun"
+            }
+          },
+          "candidate": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReleaseGateRun"
+            }
           }
         }
       },

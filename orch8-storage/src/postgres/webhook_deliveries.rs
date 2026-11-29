@@ -91,6 +91,7 @@ pub(super) async fn list_deliveries(
             AND ($2::text IS NULL OR a.event_type = $2)
           GROUP BY a.delivery_id
           HAVING ($3::bool IS NULL OR BOOL_OR(a.success) = $3)
+            AND ($6::uuid IS NULL OR COUNT(CASE WHEN a.instance_id = $6 THEN 1 END) = COUNT(*))
           ) d
           -- Filter on the final attempt's class *before* LIMIT, so a page
           -- is never short (or empty) just because recent deliveries had a
@@ -104,6 +105,7 @@ pub(super) async fn list_deliveries(
     .bind(filter.delivered)
     .bind(i64::from(limit))
     .bind(class_to_str(filter.error_class))
+    .bind(filter.instance_id)
     .fetch_all(&store.pool)
     .await?;
 

@@ -789,6 +789,8 @@ impl Modify for EmbedSecurity {
         crate::circuit_breakers::get_breaker,
         crate::circuit_breakers::reset_breaker,
         crate::circuit_breakers::reset_reviewed_breaker,
+        crate::circuit_breakers::get_breaker_by_handler,
+        crate::circuit_breakers::reset_reviewed_breaker_by_handler,
         // Pools
         crate::pools::create_pool,
         crate::pools::list_pools,

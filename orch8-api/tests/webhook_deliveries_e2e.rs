@@ -160,6 +160,27 @@ async fn empty_delivery_list_returns_empty_array() {
 }
 
 #[tokio::test]
+async fn execution_filter_confirms_scope_even_for_empty_history() {
+    let srv = spawn_test_server().await;
+    let execution = Uuid::now_v7().to_string();
+    let response = reqwest::Client::new()
+        .get(format!("{}/webhooks/deliveries", srv.v1_url()))
+        .query(&[("execution_id", &execution)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["x-orch8-webhook-execution-filter"],
+        execution.as_str()
+    );
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
 async fn single_failed_attempt_summary_fields() {
     let srv = spawn_test_server().await;
     let delivery = record_group(&srv, Utc::now(), 1, false).await;

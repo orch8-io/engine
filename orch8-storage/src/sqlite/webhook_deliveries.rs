@@ -95,6 +95,7 @@ pub(super) async fn list_deliveries(
             AND (?2 IS NULL OR a.event_type = ?2)
           GROUP BY a.delivery_id
           HAVING (?3 IS NULL OR MAX(a.success) = ?3)
+            AND (?6 IS NULL OR COUNT(CASE WHEN a.instance_id = ?6 THEN 1 END) = COUNT(*))
           ) d
           -- Filter on the final attempt's class *before* LIMIT (see the
           -- Postgres twin).
@@ -107,6 +108,7 @@ pub(super) async fn list_deliveries(
     .bind(filter.delivered.map(i64::from))
     .bind(i64::from(limit))
     .bind(class_to_str(filter.error_class))
+    .bind(filter.instance_id.map(|id| id.to_string()))
     .fetch_all(&storage.pool)
     .await?;
 

@@ -1264,6 +1264,7 @@ fn filter_holds_values() {
     let f = DeliveryFilter {
         url: Some("https://x.example".into()),
         event_type: Some("instance.failed".into()),
+        instance_id: Some(Uuid::nil()),
         delivered: Some(false),
         error_class: Some(DeliveryErrorClass::Tls),
     };
@@ -1277,12 +1278,14 @@ fn filter_clone_preserves_fields() {
     let f = DeliveryFilter {
         url: Some("u".into()),
         event_type: None,
+        instance_id: Some(Uuid::nil()),
         delivered: Some(true),
         error_class: Some(DeliveryErrorClass::Aborted),
     };
     let g = f.clone();
     assert_eq!(g.url, f.url);
     assert_eq!(g.event_type, f.event_type);
+    assert_eq!(g.instance_id, f.instance_id);
     assert_eq!(g.delivered, f.delivered);
     assert_eq!(g.error_class, f.error_class);
 }

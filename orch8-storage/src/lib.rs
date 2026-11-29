@@ -378,13 +378,25 @@ pub trait SequenceStore: Send + Sync + 'static {
     /// The cohort, sequence and canary start time apply before the limit.
     async fn list_release_terminal_states(
         &self,
+        release: &orch8_types::release::WorkflowRelease,
+        variant: orch8_types::release::ReleaseVariant,
+        limit: u32,
+    ) -> Result<Vec<orch8_types::instance::InstanceState>, StorageError> {
+        self.list_release_terminal_runs(release, variant, limit)
+            .await?
+            .map(|rows| rows.into_iter().map(|(_, state)| state).collect())
+            .ok_or_else(|| StorageError::Unsupported("release terminal observations".into()))
+    }
+
+    /// Return the IDs and observed states for the newest eligible runs in one cohort.
+    /// Stores that only provide aggregate evidence can implement the states method.
+    async fn list_release_terminal_runs(
+        &self,
         _release: &orch8_types::release::WorkflowRelease,
         _variant: orch8_types::release::ReleaseVariant,
         _limit: u32,
-    ) -> Result<Vec<orch8_types::instance::InstanceState>, StorageError> {
-        Err(StorageError::Unsupported(
-            "release terminal observations".into(),
-        ))
+    ) -> Result<Option<Vec<(Uuid, orch8_types::instance::InstanceState)>>, StorageError> {
+        Ok(None)
     }
 
     /// Compare-and-swap state transition. Returns `false` when the

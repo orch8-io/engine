@@ -1003,6 +1003,7 @@ async fn failing_gate_auto_rolls_back_and_traffic_returns_to_baseline() {
             .unwrap();
     }
     // Plant 3 healthy baseline-variant observations.
+    let mut baseline_ids = Vec::new();
     for i in 0..3 {
         let (_, v) = post(
             &base,
@@ -1015,6 +1016,7 @@ async fn failing_gate_auto_rolls_back_and_traffic_returns_to_baseline() {
         )
         .await;
         let id = InstanceId::from_uuid(Uuid::parse_str(v["id"].as_str().unwrap()).unwrap());
+        baseline_ids.push(id);
         // Rewrite the annotation to the baseline variant (simulating the
         // cohort that stayed on baseline) and move the row there.
         srv.storage
@@ -1084,6 +1086,19 @@ async fn failing_gate_auto_rolls_back_and_traffic_returns_to_baseline() {
     assert_eq!(preview["evaluation"]["baseline"]["total"], 3);
     assert_eq!(preview["evaluation"]["candidate"]["total"], 3);
     assert_eq!(preview["evaluation"]["candidate"]["failed"], 3);
+    for (variant, ids, expected) in [
+        ("baseline", baseline_ids, "completed"),
+        ("candidate", candidate_ids, "failed"),
+    ] {
+        let rows = preview["sample"][variant].as_array().unwrap();
+        assert_eq!(rows.len(), ids.len());
+        for id in ids {
+            assert!(rows.iter().any(|row| row
+                == &json!({
+                    "execution_id": id.to_string(), "state": expected
+                })));
+        }
+    }
 
     let path = format!("/releases/{rid}");
     let guarded = format!("{path}/evaluate/guarded");

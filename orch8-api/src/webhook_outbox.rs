@@ -7,7 +7,7 @@
 //! per-tenant), so these endpoints are not tenant-scoped.
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -162,6 +162,8 @@ pub(crate) struct ListDeliveriesQuery {
     url: Option<String>,
     #[serde(default)]
     event_type: Option<String>,
+    #[serde(default)]
+    execution_id: Option<Uuid>,
     /// `true` = only delivered, `false` = only failed.
     #[serde(default)]
     delivered: Option<bool>,
@@ -177,12 +179,14 @@ pub(crate) struct ListDeliveriesQuery {
     params(
         ("url" = Option<String>, Query, description = "Filter by endpoint URL"),
         ("event_type" = Option<String>, Query, description = "Filter by event type"),
+        ("execution_id" = Option<Uuid>, Query, description = "Filter by exact execution UUID"),
         ("delivered" = Option<bool>, Query, description = "true = delivered, false = failed"),
         ("error_class" = Option<String>, Query, description = "Final-attempt error class"),
         ("limit" = Option<u32>, Query, description = "Max rows (default 100, max 1000)"),
     ),
     responses((status = 200, description = "Delivery summaries, newest first",
-        body = Vec<orch8_types::webhook_delivery::WebhookDeliverySummary>))
+        body = Vec<orch8_types::webhook_delivery::WebhookDeliverySummary>,
+        headers(("x-orch8-webhook-execution-filter" = String, description = "Confirmed execution UUID when an execution filter was applied"))))
 )]
 pub(crate) async fn list_deliveries(
     State(state): State<AppState>,
@@ -202,6 +206,7 @@ pub(crate) async fn list_deliveries(
     let filter = orch8_types::webhook_delivery::DeliveryFilter {
         url: q.url,
         event_type: q.event_type,
+        instance_id: q.execution_id,
         delivered: q.delivered,
         error_class,
     };
@@ -210,7 +215,15 @@ pub(crate) async fn list_deliveries(
         .list_webhook_deliveries(&filter, q.limit.clamp(1, 1000))
         .await
         .map_err(|e| ApiError::from_storage(e, "webhook_deliveries"))?;
-    Ok(Json(summaries))
+    let mut response = Json(summaries).into_response();
+    if let Some(id) = filter.instance_id {
+        let value = HeaderValue::from_str(&id.to_string())
+            .expect("a canonical UUID is a valid HTTP header value");
+        response
+            .headers_mut()
+            .insert("x-orch8-webhook-execution-filter", value);
+    }
+    Ok(response)
 }
 
 #[utoipa::path(get, path = "/webhooks/deliveries/{delivery_id}", tag = "webhooks",

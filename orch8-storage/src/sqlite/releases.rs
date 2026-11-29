@@ -17,18 +17,18 @@ use orch8_types::release::{
 use super::SqliteStorage;
 use super::helpers::{begin_immediate, parse_ts, ts};
 
-pub(super) async fn terminal_states(
+pub(super) async fn terminal_runs(
     storage: &SqliteStorage,
     release: &WorkflowRelease,
     variant: ReleaseVariant,
     limit: u32,
-) -> Result<Vec<InstanceState>, StorageError> {
+) -> Result<Vec<(Uuid, InstanceState)>, StorageError> {
     let (sequence, tag) = match variant {
         ReleaseVariant::Baseline => (release.baseline_sequence_id, "baseline"),
         ReleaseVariant::Candidate => (release.candidate_sequence_id, "candidate"),
     };
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT state FROM task_instances
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, state FROM task_instances
          WHERE tenant_id = ?1 AND sequence_id = ?2 AND created_at >= ?3
            AND state IN ('completed', 'failed', 'cancelled')
            AND json_extract(metadata, '$.release.release_id') = ?4
@@ -44,8 +44,13 @@ pub(super) async fn terminal_states(
     .bind(i64::from(limit))
     .fetch_all(&storage.pool)
     .await?;
-    rows.iter()
-        .map(|state| InstanceState::from_str(state).map_err(StorageError::Query))
+    rows.into_iter()
+        .map(|(id, state)| {
+            Ok((
+                parse_uuid(&id)?,
+                InstanceState::from_str(&state).map_err(StorageError::Query)?,
+            ))
+        })
         .collect()
 }
 

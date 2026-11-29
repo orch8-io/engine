@@ -7,8 +7,8 @@
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Json, Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -33,6 +33,70 @@ pub fn routes() -> Router<AppState> {
             "/plugins/{name}",
             get(get_plugin).delete(delete_plugin).patch(update_plugin),
         )
+        .route(
+            "/plugins/registry/by-name",
+            get(get_plugin_by_name)
+                .delete(delete_plugin_by_name)
+                .patch(update_plugin_by_name),
+        )
+}
+
+#[derive(Deserialize)]
+struct PluginNameQuery {
+    name: String,
+}
+
+impl PluginNameQuery {
+    fn target(self) -> Result<Path<String>, ApiError> {
+        if self.name.is_empty() || self.name.len() > 255 || self.name.contains('\0') {
+            return Err(ApiError::InvalidArgument("Invalid registry key".into()));
+        }
+        Ok(Path(self.name))
+    }
+}
+
+fn exact_plugin_response(result: Result<impl IntoResponse, ApiError>) -> Response {
+    let mut response = result.into_response();
+    // Distinguish a registry miss from an older Engine's unknown route.
+    response.headers_mut().insert(
+        "x-orch8-component-lookup",
+        HeaderValue::from_static("exact-name"),
+    );
+    response
+}
+
+async fn get_plugin_by_name(
+    state: State<AppState>,
+    tenant: crate::auth::OptionalTenant,
+    Query(query): Query<PluginNameQuery>,
+) -> Response {
+    match query.target() {
+        Ok(name) => exact_plugin_response(get_plugin(state, tenant, name).await),
+        Err(error) => exact_plugin_response(Err::<(), _>(error)),
+    }
+}
+
+async fn update_plugin_by_name(
+    state: State<AppState>,
+    tenant: crate::auth::OptionalTenant,
+    Query(query): Query<PluginNameQuery>,
+    body: Json<UpdatePluginRequest>,
+) -> Response {
+    match query.target() {
+        Ok(name) => exact_plugin_response(update_plugin(state, tenant, name, body).await),
+        Err(error) => exact_plugin_response(Err::<(), _>(error)),
+    }
+}
+
+async fn delete_plugin_by_name(
+    state: State<AppState>,
+    tenant: crate::auth::OptionalTenant,
+    Query(query): Query<PluginNameQuery>,
+) -> Response {
+    match query.target() {
+        Ok(name) => exact_plugin_response(delete_plugin(state, tenant, name).await),
+        Err(error) => exact_plugin_response(Err::<(), _>(error)),
+    }
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -351,6 +415,91 @@ async fn delete_plugin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_plugin_lookup_preserves_query_key_and_marks_absence() {
+        let uri = "/plugins/registry/by-name?name=grpc%3A%2F%2FWorker%2B%C3%89"
+            .parse()
+            .unwrap();
+        let Query(query) = Query::<PluginNameQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(query.target().unwrap().0, "grpc://Worker+É");
+        let missing = exact_plugin_response(Err::<(), _>(ApiError::NotFound("plugin".into())));
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            missing.headers()["x-orch8-component-lookup"],
+            HeaderValue::from_static("exact-name")
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_plugin_lookup_mutates_only_the_selected_tenant() {
+        let server = crate::test_harness::spawn_test_server().await;
+        let client = reqwest::Client::new();
+        let registry = format!("{}/plugins", server.v1_url());
+        let endpoint = format!("{registry}/registry/by-name");
+        let name = "grpc://Invoice+É";
+        for tenant in ["Customer:EU", "Customer:US"] {
+            let registered = client
+                .post(&registry)
+                .header("X-Tenant-Id", tenant)
+                .json(&serde_json::json!({
+                    "name": name,
+                    "tenant_id": tenant,
+                    "plugin_type": "grpc",
+                    "source": "host:50051/Invoice.Call"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(registered.status(), StatusCode::CREATED);
+        }
+        let read = |tenant| {
+            client
+                .get(&endpoint)
+                .header("X-Tenant-Id", tenant)
+                .query(&[("name", name)])
+        };
+        let edited = client
+            .patch(&endpoint)
+            .header("X-Tenant-Id", "Customer:EU")
+            .query(&[("name", name)])
+            .json(&serde_json::json!({"enabled": false}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(edited.headers()["x-orch8-component-lookup"], "exact-name");
+        let edited: PluginDef = edited.json().await.unwrap();
+        assert_eq!(edited.name, name);
+        assert_eq!(edited.tenant_id, "Customer:EU");
+        assert!(!edited.enabled);
+        let untouched: PluginDef = read("Customer:US")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(untouched.enabled);
+
+        let deleted = client
+            .delete(&endpoint)
+            .header("X-Tenant-Id", "Customer:EU")
+            .query(&[("name", name)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        assert_eq!(deleted.headers()["x-orch8-component-lookup"], "exact-name");
+        let absent = read("Customer:EU").send().await.unwrap();
+        assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+        assert_eq!(absent.headers()["x-orch8-component-lookup"], "exact-name");
+        assert_eq!(
+            read("Customer:US").send().await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
 
     #[test]
     fn wasm_source_rejects_traversal_pseudo_fs_and_control_chars() {

@@ -965,11 +965,26 @@ pub(crate) struct EvaluationReport {
 }
 
 #[derive(Serialize, ToSchema)]
+pub(crate) struct ReleaseGateRun {
+    pub execution_id: Uuid,
+    pub state: InstanceState,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct ReleaseGateSample {
+    pub baseline: Vec<ReleaseGateRun>,
+    pub candidate: Vec<ReleaseGateRun>,
+}
+
+#[derive(Serialize, ToSchema)]
 pub(crate) struct ReleaseGatePreview {
     pub release: WorkflowRelease,
     pub observed_at: DateTime<Utc>,
     pub scan_limit_per_version: u32,
     pub evaluation: EvaluationReport,
+    /// The exact terminal rows used to calculate this preview when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample: Option<ReleaseGateSample>,
 }
 
 #[utoipa::path(get, path = "/releases/{id}/gate-preview", tag = "releases",
@@ -990,7 +1005,7 @@ pub(crate) async fn preview_release_gates(
             "gate preview requires an active canary".into(),
         ));
     }
-    let (baseline, candidate) = observe(&state, &release).await?;
+    let (baseline, candidate, sample) = observe(&state, &release, true).await?;
     let gates = evaluate_gates(&release.gates, baseline, candidate);
     if load_release(&state, &tenant_ctx, id).await? != release {
         return Err(ApiError::Conflict(
@@ -1001,6 +1016,7 @@ pub(crate) async fn preview_release_gates(
         release,
         observed_at: Utc::now(),
         scan_limit_per_version: OBSERVATION_SCAN_LIMIT,
+        sample,
         evaluation: EvaluationReport {
             baseline,
             candidate,
@@ -1066,7 +1082,7 @@ async fn evaluate_release_from(
     tenant: &crate::auth::OptionalTenant,
     release: &WorkflowRelease,
 ) -> Result<EvaluationReport, ApiError> {
-    let (baseline, candidate) = observe(state, release).await?;
+    let (baseline, candidate, _) = observe(state, release, false).await?;
     let gates = evaluate_gates(&release.gates, baseline, candidate);
 
     let mut auto_rolled_back = false;
@@ -1115,33 +1131,70 @@ async fn evaluate_release_from(
 async fn observe(
     state: &AppState,
     release: &WorkflowRelease,
-) -> Result<(VariantStats, VariantStats), ApiError> {
-    let mut baseline = VariantStats::default();
-    let mut candidate = VariantStats::default();
-    for (variant, stats) in [
-        (ReleaseVariant::Baseline, &mut baseline),
-        (ReleaseVariant::Candidate, &mut candidate),
-    ] {
-        let states = state
+    include_sample: bool,
+) -> Result<(VariantStats, VariantStats, Option<ReleaseGateSample>), ApiError> {
+    let (baseline, baseline_runs) =
+        observe_variant(state, release, ReleaseVariant::Baseline, include_sample).await?;
+    let (candidate, candidate_runs) =
+        observe_variant(state, release, ReleaseVariant::Candidate, include_sample).await?;
+    let sample = baseline_runs
+        .zip(candidate_runs)
+        .map(|(baseline, candidate)| ReleaseGateSample {
+            baseline,
+            candidate,
+        });
+    Ok((baseline, candidate, sample))
+}
+
+async fn observe_variant(
+    state: &AppState,
+    release: &WorkflowRelease,
+    variant: ReleaseVariant,
+    include_sample: bool,
+) -> Result<(VariantStats, Option<Vec<ReleaseGateRun>>), ApiError> {
+    if include_sample
+        && let Some(rows) = state
             .storage
-            .list_release_terminal_states(release, variant, OBSERVATION_SCAN_LIMIT)
+            .list_release_terminal_runs(release, variant, OBSERVATION_SCAN_LIMIT)
             .await
-            .map_err(|e| ApiError::from_storage(e, "instances"))?;
-        for observed in states {
-            match observed {
-                InstanceState::Completed => stats.completed += 1,
-                InstanceState::Failed => stats.failed += 1,
-                InstanceState::Cancelled => stats.cancelled += 1,
-                _ => {
-                    return Err(ApiError::Conflict(
-                        "invalid release gate observation".into(),
-                    ));
-                }
-            }
-            stats.total += 1;
-        }
+            .map_err(|e| ApiError::from_storage(e, "instances"))?
+    {
+        let counts = count_terminal_states(rows.iter().map(|(_, state)| *state))?;
+        let runs = rows
+            .into_iter()
+            .map(|(execution_id, state)| ReleaseGateRun {
+                execution_id,
+                state,
+            })
+            .collect();
+        return Ok((counts, Some(runs)));
     }
-    Ok((baseline, candidate))
+    let states = state
+        .storage
+        .list_release_terminal_states(release, variant, OBSERVATION_SCAN_LIMIT)
+        .await
+        .map_err(|e| ApiError::from_storage(e, "instances"))?;
+    Ok((count_terminal_states(states)?, None))
+}
+
+fn count_terminal_states(
+    states: impl IntoIterator<Item = InstanceState>,
+) -> Result<VariantStats, ApiError> {
+    let mut stats = VariantStats::default();
+    for observed in states {
+        match observed {
+            InstanceState::Completed => stats.completed += 1,
+            InstanceState::Failed => stats.failed += 1,
+            InstanceState::Cancelled => stats.cancelled += 1,
+            _ => {
+                return Err(ApiError::Conflict(
+                    "invalid release gate observation".into(),
+                ));
+            }
+        }
+        stats.total += 1;
+    }
+    Ok(stats)
 }
 
 #[derive(Deserialize, ToSchema, Default)]
@@ -1180,7 +1233,7 @@ async fn promote_from(
 ) -> Result<(), ApiError> {
     require_candidate_ready_executors(state, release, &req.ready_executor_ids).await?;
     if !req.force && !release.gates.is_empty() {
-        let (baseline, candidate) = observe(state, release).await?;
+        let (baseline, candidate, _) = observe(state, release, false).await?;
         let gates = evaluate_gates(&release.gates, baseline, candidate);
         if let Some(bad) = gates.iter().find(|g| g.verdict != GateVerdict::Pass) {
             return Err(ApiError::Conflict(format!(
