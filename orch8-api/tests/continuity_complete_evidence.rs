@@ -125,6 +125,273 @@ async fn fixture_with_states(
     (storage, owner, destination)
 }
 
+#[tokio::test]
+async fn exact_effect_lookup_reaches_beyond_inventory_and_respects_scope() {
+    let (storage, owner, _) = fixture(false).await;
+    let id = EffectId::from_uuid(uuid::Uuid::from_u128(10_001));
+    let expected = storage
+        .get_effect_receipt(&owner.tenant_id, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let server = spawn_test_server_on(storage, None).await;
+    let client = reqwest::Client::new();
+    let path = |continuity_id| {
+        format!(
+            "{}/continuity/executions/{continuity_id}/effects",
+            server.v1_url()
+        )
+    };
+    let read = |url, tenant: &str| {
+        client
+            .get(url)
+            .header("X-Tenant-Id", tenant)
+            .query(&[("tenant_id", tenant)])
+    };
+    let tenant = owner.tenant_id.as_str();
+    let inventory: Vec<EffectReceipt> = read(path(owner.continuity_id), tenant)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inventory.len(), 10_000);
+    assert!(!inventory.iter().any(|row| row.id == id));
+
+    for (continuity_id, effect_id, requested_tenant, receipt) in [
+        (owner.continuity_id, id, tenant, json!(expected)),
+        (ContinuityId::new(), id, tenant, Value::Null),
+        (owner.continuity_id, id, "other", Value::Null),
+        (owner.continuity_id, EffectId::new(), tenant, Value::Null),
+    ] {
+        let result: Value = read(
+            format!("{}/{effect_id}", path(continuity_id)),
+            requested_tenant,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(
+            result,
+            json!({
+                "tenant_id": requested_tenant, "continuity_id": continuity_id,
+                "effect_id": effect_id, "effect": receipt,
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn exact_provenance_lookup_reads_beyond_the_rooted_window() {
+    use orch8_engine::continuity::build_provenance_entry_with_summary;
+
+    let (storage, owner, _) = fixture_with_states(false, &[]).await;
+    let tenant = owner.tenant_id.as_str();
+    let mut previous = None;
+    let mut latest = None;
+    for _ in 0..10_001 {
+        let entry = build_provenance_entry_with_summary(
+            &owner,
+            "package_identity",
+            None,
+            &"a".repeat(64),
+            previous,
+            Utc::now(),
+        );
+        storage.append_provenance(&entry).await.unwrap();
+        previous = Some(entry.entry_sha256.clone());
+        latest = Some(entry);
+    }
+    let latest = latest.unwrap();
+    let window = storage
+        .list_provenance(&owner.tenant_id, owner.continuity_id, 10_000)
+        .await
+        .unwrap();
+    assert_eq!(window.len(), 10_000);
+    assert!(!window.iter().any(|entry| entry.id == latest.id));
+    let server = spawn_test_server_on(storage, None).await;
+    let client = reqwest::Client::new();
+    for (continuity_id, entry_id, tenant, expected) in [
+        (owner.continuity_id, latest.id, tenant, json!(latest)),
+        (ContinuityId::new(), latest.id, tenant, Value::Null),
+        (owner.continuity_id, latest.id, "other", Value::Null),
+        (
+            owner.continuity_id,
+            uuid::Uuid::now_v7(),
+            tenant,
+            Value::Null,
+        ),
+    ] {
+        let result: Value = client
+            .get(format!(
+                "{}/continuity/executions/{continuity_id}/provenance/entries/{entry_id}",
+                server.v1_url()
+            ))
+            .header("X-Tenant-Id", tenant)
+            .query(&[("tenant_id", tenant)])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            json!({"tenant_id":tenant, "continuity_id":continuity_id, "entry_id":entry_id, "entry":expected})
+        );
+    }
+    let path = format!(
+        "{}/continuity/executions/{}/provenance",
+        server.v1_url(),
+        owner.continuity_id
+    );
+    let boundary = format!("{path}/boundary");
+    let review: Value = client
+        .get(&boundary)
+        .header("X-Tenant-Id", tenant)
+        .query(&[("tenant_id", tenant)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        review,
+        json!({"ownership":owner,"current_head":latest,"supports_entry_id":true})
+    );
+    let entry_id = uuid::Uuid::new_v4();
+    let expected = json!({"ownership":review["ownership"],"current_head":review["current_head"]});
+    let body = json!({"tenant_id":tenant,"kind":"terminal_outcome","payload_sha256":"b".repeat(64),"expected":expected,"entry_id":entry_id});
+    let post = || {
+        client
+            .post(&boundary)
+            .header("X-Tenant-Id", tenant)
+            .json(&body)
+    };
+    let (first, second) = tokio::join!(post().send(), post().send());
+    let (first, second) = (first.unwrap(), second.unwrap());
+    let (written, rejected) = if first.status() == 201 {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(matches!(rejected.status().as_u16(), 409 | 500));
+    assert_eq!(written.status(), 201);
+    let acknowledgement: Value = written.json().await.unwrap();
+    assert_eq!(acknowledgement["id"], json!(entry_id));
+    assert_eq!(acknowledgement["previous_sha256"], latest.entry_sha256);
+    assert_eq!(acknowledgement["kind"], "terminal_outcome");
+    let entry: Value = client
+        .get(format!("{path}/entries/{}", entry_id))
+        .header("X-Tenant-Id", tenant)
+        .query(&[("tenant_id", tenant)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(entry["entry"], acknowledgement);
+    assert_eq!(post().send().await.unwrap().status(), 409);
+}
+
+#[tokio::test]
+async fn signed_receipt_export_reads_exact_execution_record_beyond_inventory() {
+    use orch8_engine::receipt_bundle::{BundleScope, verify_bundle};
+
+    let (storage, owner, _) = fixture(false).await;
+    let execution_id = owner.current_instance_id;
+    let receipt_id = EffectId::from_uuid(uuid::Uuid::from_u128(10_022));
+    let original = storage.get_instance(execution_id).await.unwrap().unwrap();
+    let sequence = storage
+        .get_sequence(original.sequence_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let other = InstanceBuilder::for_sequence(&sequence).build();
+    storage.create_instance(&other).await.unwrap();
+    let bounded = storage
+        .list_instance_effect_receipts(&owner.tenant_id, execution_id, 10_000)
+        .await
+        .unwrap();
+    assert_eq!(bounded.len(), 10_000);
+    assert!(!bounded.iter().any(|row| row.id == receipt_id));
+    let server = spawn_test_server_on(storage, None).await;
+    let client = reqwest::Client::new();
+    let tenant = owner.tenant_id.as_str();
+    let key: Value = client
+        .get(format!("{}/receipts/signing-key", server.v1_url()))
+        .header("X-Tenant-Id", tenant)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let get = |id, receipt, tenant: &str| {
+        client
+            .get(format!(
+                "{}/instances/{id}/receipts/{receipt}/export",
+                server.v1_url()
+            ))
+            .header("X-Tenant-Id", tenant)
+            .query(&[("tenant_id", tenant)])
+    };
+    let response = get(execution_id, receipt_id, tenant)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(response.headers()["content-type"], "application/x-ndjson");
+    let body = response.text().await.unwrap();
+    let report = verify_bundle(&body, key["public_key"].as_str()).unwrap();
+    assert!(report.key_pinned);
+    assert_eq!(report.records, 1);
+    assert_eq!(
+        report.scope,
+        BundleScope::Receipt {
+            execution_id,
+            receipt_id
+        }
+    );
+    assert_eq!(
+        get(execution_id, EffectId::new(), tenant)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        get(other.id, receipt_id, tenant)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let foreign = get(execution_id, receipt_id, "other").send().await.unwrap();
+    assert!(matches!(foreign.status().as_u16(), 403 | 404));
+}
+
 async fn resolve_unknowns(storage: &SqliteStorage, owner: &ContinuityExecution) {
     for ordinal in 10_000..10_021_u128 {
         let id = EffectId::from_uuid(uuid::Uuid::from_u128(ordinal + 1));

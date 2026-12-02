@@ -78,7 +78,7 @@ use orch8_types::continuity::{
 };
 use orch8_types::continuity_advanced::{
     AttentionTask, AttentionTaskId, BudgetReservation, EvaluationScore, FederationEnvelope,
-    InvariantResult, InvariantResultId, WorkflowInvariant,
+    InvariantId, InvariantResult, InvariantResultId, WorkflowInvariant,
 };
 use orch8_types::cron::CronSchedule;
 pub use orch8_types::dedupe::DedupeScope;
@@ -105,7 +105,7 @@ use orch8_types::worker::{WorkerClaim, WorkerTask, WorkerTaskAttemptEvent};
 pub const CRON_CLAIM_LEASE_SECS: i64 = 300;
 
 /// Latest durable schema migration compiled into this release.
-pub const STORAGE_SCHEMA_VERSION: u32 = 169;
+pub const STORAGE_SCHEMA_VERSION: u32 = 173;
 
 /// Keep interrupted migration uploads bounded per tenant, including encrypted framing.
 const MAX_MIGRATION_STAGING_BYTES: i64 = 512 * 1024 * 1024;
@@ -2842,7 +2842,9 @@ pub trait WorkerStore: Send + Sync + 'static {
         _delivery_id: Uuid,
         _limit: u32,
     ) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError> {
-        Err(StorageError::Unsupported("parked webhook delivery lookup".into()))
+        Err(StorageError::Unsupported(
+            "parked webhook delivery lookup".into(),
+        ))
     }
 
     /// Discard an outbox row only if it is still parked.
@@ -3341,6 +3343,31 @@ pub trait SchedulingStore: Send + Sync + 'static {
         &self,
         tenant_id: &TenantId,
     ) -> Result<Vec<orch8_types::placement::RateBudget>, StorageError>;
+
+    /// Read one tenant-local bucket without loading the registry.
+    async fn get_rate_budget(
+        &self,
+        tenant_id: &TenantId,
+        key: &str,
+    ) -> Result<Option<orch8_types::placement::RateBudget>, StorageError> {
+        let _ = (tenant_id, key);
+        Err(StorageError::Unsupported("exact rate budget lookup".into()))
+    }
+
+    /// Apply a rate budget change atomically with its settings comparison.
+    /// Returns the written or deleted row, or None when the comparison failed.
+    async fn change_rate_budget(
+        &self,
+        tenant_id: &TenantId,
+        key: &str,
+        change: orch8_types::placement::RateBudgetChange,
+        now: DateTime<Utc>,
+    ) -> Result<Option<orch8_types::placement::RateBudget>, StorageError> {
+        let _ = (tenant_id, key, change, now);
+        Err(StorageError::Unsupported(
+            "conditional rate budget change".into(),
+        ))
+    }
 
     /// `true` when a budget was deleted.
     async fn delete_rate_budget(
@@ -3863,7 +3890,9 @@ pub trait AdminStore: Send + Sync + 'static {
         _tenant_id: &TenantId,
         _id: &str,
     ) -> Result<bool, StorageError> {
-        Err(StorageError::Unsupported("tenant API key revocation".into()))
+        Err(StorageError::Unsupported(
+            "tenant API key revocation".into(),
+        ))
     }
 
     /// Revoke a key by id. Returns `true` if a key was revoked, `false` if no
@@ -4793,6 +4822,15 @@ pub trait ResourceStore: Send + Sync + 'static {
         &self,
         instance_id: InstanceId,
     ) -> Result<Option<orch8_types::checkpoint::Checkpoint>, StorageError>;
+
+    /// Read one checkpoint in the specified instance, regardless of its age.
+    async fn get_checkpoint(
+        &self,
+        _instance_id: InstanceId,
+        _checkpoint_id: Uuid,
+    ) -> Result<Option<orch8_types::checkpoint::Checkpoint>, StorageError> {
+        Err(StorageError::Unsupported("exact checkpoint lookup".into()))
+    }
 
     /// List checkpoints for an instance (most recent first).
     async fn list_checkpoints(
@@ -5877,6 +5915,19 @@ pub trait ContinuityStore: Send + Sync + 'static {
         continuity_id: ContinuityId,
     ) -> Result<Option<ProvenanceEntry>, StorageError>;
 
+    /// Read a stored entry by scope and ID without traversing the rooted chain.
+    async fn get_provenance_entry(
+        &self,
+        tenant_id: &TenantId,
+        continuity_id: ContinuityId,
+        entry_id: uuid::Uuid,
+    ) -> Result<Option<ProvenanceEntry>, StorageError> {
+        let _ = (tenant_id, continuity_id, entry_id);
+        Err(StorageError::Unsupported(
+            "exact provenance entry lookup".into(),
+        ))
+    }
+
     async fn list_provenance(
         &self,
         tenant_id: &TenantId,
@@ -6002,7 +6053,9 @@ pub trait ContinuityStore: Send + Sync + 'static {
         _after: Option<Uuid>,
         _limit: u32,
     ) -> Result<Vec<orch8_types::federation::FederationCallLocator>, StorageError> {
-        Err(StorageError::Unsupported("federation call lookup by execution".into()))
+        Err(StorageError::Unsupported(
+            "federation call lookup by execution".into(),
+        ))
     }
 
     /// Compare-and-swap on `version`: persists `next` (whose `version` must
@@ -6334,6 +6387,19 @@ pub trait InvariantStore: Send + Sync + 'static {
         limit: u32,
     ) -> Result<Vec<WorkflowInvariant>, StorageError>;
 
+    /// Read one enabled rule applicable to the specified tenant, sequence and version.
+    async fn get_enabled_workflow_invariant(
+        &self,
+        _tenant_id: &TenantId,
+        _sequence_id: SequenceId,
+        _sequence_version: i32,
+        _id: InvariantId,
+    ) -> Result<Option<WorkflowInvariant>, StorageError> {
+        Err(StorageError::Unsupported(
+            "exact workflow invariant lookup".into(),
+        ))
+    }
+
     /// Append a deduplicated result. Returns false when the same evidence was
     /// already evaluated for this tenant.
     async fn append_invariant_result(
@@ -6355,7 +6421,9 @@ pub trait InvariantStore: Send + Sync + 'static {
         _continuity_id: ContinuityId,
         _id: InvariantResultId,
     ) -> Result<Option<InvariantResult>, StorageError> {
-        Err(StorageError::Unsupported("exact invariant result lookup".into()))
+        Err(StorageError::Unsupported(
+            "exact invariant result lookup".into(),
+        ))
     }
 
     async fn save_what_if_run(

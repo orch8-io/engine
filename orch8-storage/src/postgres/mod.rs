@@ -2922,6 +2922,24 @@ impl crate::SchedulingStore for PostgresStorage {
         placement::list_budgets(self, tenant_id).await
     }
 
+    async fn get_rate_budget(
+        &self,
+        tenant_id: &TenantId,
+        key: &str,
+    ) -> Result<Option<orch8_types::placement::RateBudget>, StorageError> {
+        placement::get_budget(self, tenant_id, key).await
+    }
+
+    async fn change_rate_budget(
+        &self,
+        tenant_id: &TenantId,
+        key: &str,
+        change: orch8_types::placement::RateBudgetChange,
+        now: DateTime<Utc>,
+    ) -> Result<Option<orch8_types::placement::RateBudget>, StorageError> {
+        placement::change_budget(self, tenant_id, key, change, now).await
+    }
+
     async fn delete_rate_budget(
         &self,
         tenant_id: &TenantId,
@@ -4102,6 +4120,14 @@ impl crate::ResourceStore for PostgresStorage {
         instance_id: InstanceId,
     ) -> Result<Option<orch8_types::checkpoint::Checkpoint>, StorageError> {
         checkpoints::get_latest(self, instance_id).await
+    }
+
+    async fn get_checkpoint(
+        &self,
+        instance_id: InstanceId,
+        checkpoint_id: Uuid,
+    ) -> Result<Option<orch8_types::checkpoint::Checkpoint>, StorageError> {
+        checkpoints::get(self, instance_id, checkpoint_id).await
     }
 
     async fn list_checkpoints(

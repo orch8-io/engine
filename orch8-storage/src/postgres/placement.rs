@@ -7,7 +7,7 @@ use orch8_types::error::StorageError;
 use orch8_types::ids::TenantId;
 use orch8_types::instance::Priority;
 use orch8_types::placement::{
-    PlacementPolicies, QueueDepthRow, RateBudget, RateBudgetCheck, take_token,
+    PlacementPolicies, QueueDepthRow, RateBudget, RateBudgetChange, RateBudgetCheck, take_token,
 };
 
 use super::PostgresStorage;
@@ -106,6 +106,22 @@ pub(super) async fn list_budgets(
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
+pub(super) async fn get_budget(
+    storage: &PostgresStorage,
+    tenant_id: &TenantId,
+    key: &str,
+) -> Result<Option<RateBudget>, StorageError> {
+    let row = sqlx::query_as::<_, BudgetRow>(
+        "SELECT tenant_id, budget_key, capacity, refill_per_sec, tokens, updated_at \
+         FROM rate_budgets WHERE tenant_id = $1 AND budget_key = $2",
+    )
+    .bind(tenant_id.as_str())
+    .bind(key)
+    .fetch_optional(&storage.pool)
+    .await?;
+    Ok(row.map(Into::into))
+}
+
 pub(super) async fn delete_budget(
     store: &PostgresStorage,
     tenant_id: &TenantId,
@@ -117,6 +133,51 @@ pub(super) async fn delete_budget(
         .execute(&store.pool)
         .await?;
     Ok(result.rows_affected() > 0)
+}
+
+pub(super) async fn change_budget(
+    storage: &PostgresStorage,
+    tenant_id: &TenantId,
+    key: &str,
+    change: RateBudgetChange,
+    now: DateTime<Utc>,
+) -> Result<Option<RateBudget>, StorageError> {
+    let capacity = |value| i32::try_from(value).unwrap_or(i32::MAX);
+    let statement = match change {
+        RateBudgetChange::Create { settings } => sqlx::query_as::<_, BudgetRow>(
+            "INSERT INTO rate_budgets (tenant_id, budget_key, capacity, refill_per_sec, tokens, updated_at)
+             VALUES ($1, $2, $3, $4, $3, $5) ON CONFLICT (tenant_id, budget_key) DO NOTHING
+             RETURNING tenant_id, budget_key, capacity, refill_per_sec, tokens, updated_at",
+        )
+        .bind(tenant_id.as_str())
+        .bind(key)
+        .bind(capacity(settings.capacity))
+        .bind(settings.refill_per_sec)
+        .bind(now),
+        RateBudgetChange::Update { expected, settings } => sqlx::query_as::<_, BudgetRow>(
+            "UPDATE rate_budgets SET capacity = $5, refill_per_sec = $6,
+                                    tokens = LEAST(tokens, $5::integer::double precision)
+             WHERE tenant_id = $1 AND budget_key = $2 AND capacity = $3 AND refill_per_sec = $4
+             RETURNING tenant_id, budget_key, capacity, refill_per_sec, tokens, updated_at",
+        )
+        .bind(tenant_id.as_str())
+        .bind(key)
+        .bind(capacity(expected.capacity))
+        .bind(expected.refill_per_sec)
+        .bind(capacity(settings.capacity))
+        .bind(settings.refill_per_sec),
+        RateBudgetChange::Delete { expected } => sqlx::query_as::<_, BudgetRow>(
+            "DELETE FROM rate_budgets
+             WHERE tenant_id = $1 AND budget_key = $2 AND capacity = $3 AND refill_per_sec = $4
+             RETURNING tenant_id, budget_key, capacity, refill_per_sec, tokens, updated_at",
+        )
+        .bind(tenant_id.as_str())
+        .bind(key)
+        .bind(capacity(expected.capacity))
+        .bind(expected.refill_per_sec),
+    };
+    let row = statement.fetch_optional(&storage.pool).await?;
+    Ok(row.map(Into::into))
 }
 
 /// Take one token under a row lock so every engine node shares one bucket.

@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use orch8_engine::receipt_bundle::{BundleScope, build_bundle};
-use orch8_types::continuity::EffectReceipt;
+use orch8_types::continuity::{EffectId, EffectReceipt};
 use orch8_types::filter::{InstanceFilter, Pagination};
 use orch8_types::ids::{InstanceId, TenantId};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/instances/{id}/receipts/export",
             get(export_instance_receipts),
+        )
+        .route(
+            "/instances/{id}/receipts/{receipt_id}/export",
+            get(export_exact_receipt),
         )
         .route("/receipts/export", get(export_window_receipts))
         .route("/receipts/signing-key", get(signing_key))
@@ -118,19 +122,7 @@ pub async fn export_instance_receipts(
     Query(query): Query<TenantParam>,
 ) -> Result<Response, ApiError> {
     let crypto = crypto(&state)?;
-    let instance = state
-        .storage
-        .get_instance(id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "instance"))?
-        .ok_or_else(|| ApiError::NotFound(format!("instance {id}")))?;
-    crate::auth::enforce_tenant_access(&tenant_ctx, &instance.tenant_id, "instance")?;
-    let tenant_id = match query.tenant_id.as_deref().filter(|t| !t.is_empty()) {
-        Some(requested) if requested != instance.tenant_id.as_str() => {
-            return Err(ApiError::NotFound("instance".into()));
-        }
-        _ => instance.tenant_id.clone(),
-    };
+    let tenant_id = receipt_instance_tenant(&state, &tenant_ctx, id, query).await?;
     let receipts = state
         .storage
         .list_instance_effect_receipts(&tenant_id, id, RECEIPTS_PER_INSTANCE)
@@ -148,6 +140,76 @@ pub async fn export_instance_receipts(
     )
     .map_err(|error| ApiError::Internal(format!("serialize receipts: {error}")))?;
     Ok(bundle_response(body, &format!("receipts-{id}.jsonl")))
+}
+
+async fn receipt_instance_tenant(
+    state: &AppState,
+    tenant_ctx: &OptionalTenant,
+    id: InstanceId,
+    query: TenantParam,
+) -> Result<TenantId, ApiError> {
+    let instance = state
+        .storage
+        .get_instance(id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "instance"))?
+        .ok_or_else(|| ApiError::NotFound(format!("instance {id}")))?;
+    crate::auth::enforce_tenant_access(tenant_ctx, &instance.tenant_id, "instance")?;
+    if query
+        .tenant_id
+        .as_deref()
+        .is_some_and(|requested| !requested.is_empty() && requested != instance.tenant_id.as_str())
+    {
+        return Err(ApiError::NotFound("instance".into()));
+    }
+    Ok(instance.tenant_id)
+}
+
+/// Sign one exact stored receipt without scanning the execution ledger.
+#[utoipa::path(
+    get, path = "/instances/{id}/receipts/{receipt_id}/export", tag = "receipts",
+    params(
+        ("id" = InstanceId, Path, description = "Execution instance ID"),
+        ("receipt_id" = EffectId, Path, description = "Stored effect receipt ID"),
+        ("tenant_id" = Option<String>, Query, description = "Execution tenant"),
+    ),
+    responses(
+        (status = 200, description = "Signed JSONL bundle scoped to one effect receipt", content_type = "application/x-ndjson", body = String),
+        (status = 404, description = "Scoped execution or receipt not found"),
+        (status = 503, description = "Signing key not configured"),
+    )
+)]
+pub async fn export_exact_receipt(
+    State(state): State<AppState>,
+    tenant_ctx: OptionalTenant,
+    Path((id, receipt_id)): Path<(InstanceId, EffectId)>,
+    Query(query): Query<TenantParam>,
+) -> Result<Response, ApiError> {
+    let crypto = crypto(&state)?;
+    let tenant_id = receipt_instance_tenant(&state, &tenant_ctx, id, query).await?;
+    let receipt = state
+        .storage
+        .get_effect_receipt(&tenant_id, receipt_id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "effect receipt"))?
+        .filter(|row| row.tenant_id == tenant_id && row.instance_id == id && row.id == receipt_id)
+        .ok_or_else(|| ApiError::NotFound("effect receipt".into()))?;
+    let body = build_bundle(
+        tenant_id.as_str(),
+        BundleScope::Receipt {
+            execution_id: id,
+            receipt_id,
+        },
+        vec![receipt],
+        &crypto.signing_key,
+        &crypto.signing_key_id,
+        Utc::now(),
+    )
+    .map_err(|error| ApiError::Internal(format!("serialize receipt: {error}")))?;
+    Ok(bundle_response(
+        body,
+        &format!("receipt-{receipt_id}.jsonl"),
+    ))
 }
 
 /// Export every effect receipt created in `[from, to)` for a tenant.

@@ -351,6 +351,7 @@ async fn collect_context(state: &AppState, instance: TaskInstance) -> InstanceDi
                 handler_name: None,
                 worker_id: None,
                 queue_name: None,
+                default_queue: false,
                 instance_id: Some(instance_id),
             },
             &Pagination {

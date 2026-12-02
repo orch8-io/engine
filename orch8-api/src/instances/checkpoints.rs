@@ -95,18 +95,7 @@ pub async fn list_checkpoints(
     tenant_ctx: crate::auth::OptionalTenant,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
-    // Verify instance belongs to caller's tenant
-    let instance = state
-        .storage
-        .get_instance(InstanceId::from_uuid(id))
-        .await
-        .map_err(|e| ApiError::from_storage(e, "instance"))?
-        .ok_or_else(|| ApiError::NotFound(format!("instance {id}")))?;
-    crate::auth::enforce_tenant_access(
-        &tenant_ctx,
-        &instance.tenant_id,
-        &format!("instance {id}"),
-    )?;
+    verify_read_access(&state, &tenant_ctx, id).await?;
 
     let checkpoints = state
         .storage
@@ -129,18 +118,7 @@ pub async fn get_latest_checkpoint(
     tenant_ctx: crate::auth::OptionalTenant,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
-    // Verify instance belongs to caller's tenant
-    let instance = state
-        .storage
-        .get_instance(InstanceId::from_uuid(id))
-        .await
-        .map_err(|e| ApiError::from_storage(e, "instance"))?
-        .ok_or_else(|| ApiError::NotFound(format!("instance {id}")))?;
-    crate::auth::enforce_tenant_access(
-        &tenant_ctx,
-        &instance.tenant_id,
-        &format!("instance {id}"),
-    )?;
+    verify_read_access(&state, &tenant_ctx, id).await?;
 
     let checkpoint = state
         .storage
@@ -150,6 +128,44 @@ pub async fn get_latest_checkpoint(
         .ok_or_else(|| ApiError::NotFound(format!("checkpoint for instance {id}")))?;
 
     Ok(Json(checkpoint))
+}
+
+#[utoipa::path(get, path = "/instances/{id}/checkpoints/{checkpoint_id}", tag = "instances",
+    params(("id" = Uuid, Path, description = "Instance ID"), ("checkpoint_id" = Uuid, Path, description = "Checkpoint ID")),
+    responses(
+        (status = 200, description = "Exact checkpoint", body = orch8_types::checkpoint::Checkpoint),
+        (status = 404, description = "No checkpoint found for this instance"),
+    )
+)]
+pub async fn get_checkpoint(
+    State(state): State<AppState>,
+    tenant_ctx: crate::auth::OptionalTenant,
+    Path((id, checkpoint_id)): Path<(Uuid, Uuid)>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_read_access(&state, &tenant_ctx, id).await?;
+    let checkpoint = state
+        .storage
+        .get_checkpoint(InstanceId::from_uuid(id), checkpoint_id)
+        .await
+        .map_err(|e| ApiError::from_storage(e, "checkpoint"))?
+        .ok_or_else(|| {
+            ApiError::NotFound(format!("checkpoint {checkpoint_id} for instance {id}"))
+        })?;
+    Ok(Json(checkpoint))
+}
+
+async fn verify_read_access(
+    state: &AppState,
+    tenant_ctx: &crate::auth::OptionalTenant,
+    id: Uuid,
+) -> Result<(), ApiError> {
+    let instance = state
+        .storage
+        .get_instance(InstanceId::from_uuid(id))
+        .await
+        .map_err(|e| ApiError::from_storage(e, "instance"))?
+        .ok_or_else(|| ApiError::NotFound(format!("instance {id}")))?;
+    crate::auth::enforce_tenant_access(tenant_ctx, &instance.tenant_id, &format!("instance {id}"))
 }
 
 #[utoipa::path(post, path = "/instances/{id}/checkpoints/prune", tag = "instances",

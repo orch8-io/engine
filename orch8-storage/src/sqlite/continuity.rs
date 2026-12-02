@@ -1847,6 +1847,23 @@ impl crate::ContinuityStore for SqliteStorage {
         row.map(|row| decode(row.get("record"))).transpose()
     }
 
+    async fn get_provenance_entry(
+        &self,
+        tenant_id: &TenantId,
+        continuity_id: ContinuityId,
+        entry_id: uuid::Uuid,
+    ) -> Result<Option<ProvenanceEntry>, StorageError> {
+        let record = sqlx::query_scalar::<_, String>(
+            "SELECT record FROM provenance_entries WHERE tenant_id = ? AND continuity_id = ? AND id = ?",
+        )
+        .bind(tenant_id.as_str())
+        .bind(continuity_id.to_string())
+        .bind(entry_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        record.map(|record| decode(&record)).transpose()
+    }
+
     async fn list_provenance(
         &self,
         tenant_id: &TenantId,
@@ -2108,7 +2125,8 @@ impl crate::ContinuityStore for SqliteStorage {
         after: Option<uuid::Uuid>,
         limit: u32,
     ) -> Result<Vec<orch8_types::federation::FederationCallLocator>, StorageError> {
-        super::federation::list_call_locators(self, tenant_id, instance_id, block_id, after, limit).await
+        super::federation::list_call_locators(self, tenant_id, instance_id, block_id, after, limit)
+            .await
     }
 
     async fn cas_federation_call(
