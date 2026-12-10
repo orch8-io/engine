@@ -101,6 +101,32 @@ mod tests {
     }
 
     #[test]
+    fn weekend_skip_keeps_local_time_across_dst_change() {
+        // Sat 2026-10-31 10:00 New York (EDT). US clocks go back on Sun 2026-11-01,
+        // so the next business day at 10:00 local is Mon 2026-11-02 10:00 EST = 15:00 UTC.
+        let sat = chrono::NaiveDate::from_ymd_opt(2026, 10, 31)
+            .unwrap()
+            .and_hms_opt(14, 0, 0)
+            .unwrap()
+            .and_utc();
+        let delay = DelaySpec {
+            duration: StdDuration::from_secs(0),
+            business_days_only: true,
+            jitter: None,
+            holidays: vec![],
+            fire_at_local: None,
+            timezone: None,
+        };
+        let result = calculate_next_fire_at(sat, &delay, "America/New_York", None);
+        let expected = chrono::NaiveDate::from_ymd_opt(2026, 11, 2)
+            .unwrap()
+            .and_hms_opt(15, 0, 0)
+            .unwrap()
+            .and_utc();
+        assert_eq!(result, expected);
+    }
+
+    #[test]
     fn sunday_skips_to_monday() {
         // 2024-01-07 is a Sunday
         let sun = chrono::NaiveDate::from_ymd_opt(2024, 1, 7)

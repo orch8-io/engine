@@ -1,5 +1,7 @@
 //! Pure calendar arithmetic for durable scheduling and dry runs.
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Timelike, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike, Days, Duration, NaiveDate, NaiveDateTime, Timelike, Utc, Weekday,
+};
 use orch8_types::sequence::DelaySpec;
 
 /// Turn a resolved ASL wait parameter into an absolute scheduler deadline.
@@ -154,22 +156,28 @@ fn skip_non_business_days(
         tracing::warn!(timezone = %timezone, "invalid timezone, falling back to UTC");
         chrono_tz::UTC
     });
-    let mut current = dt;
+    let local = dt.with_timezone(&tz).naive_local();
+    let mut date = local.date();
 
     // Advance past weekends and holidays (max 30 days to avoid infinite loop).
+    // Step whole local calendar days, not 24 h blocks: across a DST change a
+    // 24 h block moves the local wall-clock time by an hour.
     for _ in 0..30 {
-        let local = current.with_timezone(&tz);
-        let weekday = local.weekday();
-        let local_date = local.date_naive();
-
-        if weekday == Weekday::Sat {
-            current = add_duration_clamped(current, std::time::Duration::from_secs(172_800));
-        } else if weekday == Weekday::Sun || holidays.contains(&local_date) {
-            current = add_duration_clamped(current, std::time::Duration::from_secs(86_400));
-        } else {
-            break;
-        }
+        let days = match date.weekday() {
+            Weekday::Sat => 2,
+            Weekday::Sun => 1,
+            _ if holidays.contains(&date) => 1,
+            _ => break,
+        };
+        let Some(next) = date.checked_add_days(Days::new(days)) else {
+            return DateTime::<Utc>::MAX_UTC;
+        };
+        date = next;
     }
 
-    current
+    if date == local.date() {
+        return dt;
+    }
+    crate::scheduling::send_window::resolve_local(tz, date.and_time(local.time()))
+        .with_timezone(&Utc)
 }

@@ -78,7 +78,7 @@ fn next_window_open(local: chrono::DateTime<chrono_tz::Tz>, window: &SendWindow)
 /// Map a local wall-clock time to an instant: the earlier instant when it is
 /// ambiguous (fall-back overlap), the first valid instant after the gap when
 /// it does not exist (spring-forward).
-fn resolve_local(
+pub(crate) fn resolve_local(
     tz: chrono_tz::Tz,
     naive: chrono::NaiveDateTime,
 ) -> chrono::DateTime<chrono_tz::Tz> {
