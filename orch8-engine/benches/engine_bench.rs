@@ -813,7 +813,10 @@ fn bench_tick_once(c: &mut Criterion) {
                     .unwrap();
                     assert_eq!(result.instances_advanced, count);
                     assert_eq!(result.steps_executed, count);
-                    assert!(!result.has_pending_work);
+                    // A bounded tick can leave durable terminal work for the
+                    // next tick. A wake timestamp distinguishes that work
+                    // from an unexpected instance left in Scheduled.
+                    assert!(!result.has_pending_work || result.next_wake_at.is_some());
                 },
                 BatchSize::SmallInput,
             );

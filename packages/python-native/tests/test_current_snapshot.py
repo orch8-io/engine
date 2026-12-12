@@ -20,6 +20,7 @@ import json, sqlite3, sys
 from contextlib import closing
 statement, parameters, many = json.load(sys.stdin)
 with closing(sqlite3.connect(sys.argv[1])) as database, database:
+    database.create_collation("__orch8_writer_protocol_v1", lambda a, b: (a > b) - (a < b))
     cursor = (database.executemany if many else database.execute)(statement, parameters)
     print(cursor.rowcount)
 """, path],
