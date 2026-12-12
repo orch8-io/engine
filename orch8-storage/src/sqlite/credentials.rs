@@ -129,12 +129,12 @@ pub(super) async fn inventory_page(
     limit: u32,
 ) -> Result<Vec<CredentialInventoryEntry>, StorageError> {
     let rows: Vec<CredentialInventoryRow> = sqlx::query_as(
-        r#"SELECT id, tenant_id, name, kind, enabled, expires_at, refresh_url,
+        r"SELECT id, tenant_id, name, kind, enabled, expires_at, refresh_url,
                   (refresh_token IS NOT NULL) AS has_refresh_token, description, created_at, updated_at
            FROM credentials WHERE (?1 IS NULL OR tenant_id = ?1 OR tenant_id = '')
                     AND id COLLATE BINARY >= COALESCE(?2, '')
                     AND (?2 IS NULL OR id COLLATE BINARY <> ?2)
-                  ORDER BY id COLLATE BINARY LIMIT ?3"#,
+                  ORDER BY id COLLATE BINARY LIMIT ?3",
     )
     .bind(tenant_id.map(TenantId::as_str))
     .bind(after)
