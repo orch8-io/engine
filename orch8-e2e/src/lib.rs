@@ -668,7 +668,7 @@ impl TlsFront {
                 .expect("server certificate");
         let key = PrivateKeyDer::from_pem_file(tls_fixture("server.key")).expect("server.key");
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .expect("tls versions")
@@ -805,7 +805,7 @@ impl RoutedFront {
                 .expect("server certificate");
         let key = PrivateKeyDer::from_pem_file(tls_fixture("server.key")).expect("server.key");
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .expect("tls versions")

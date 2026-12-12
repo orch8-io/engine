@@ -1178,10 +1178,10 @@ async fn observe_variant(
 }
 
 fn count_terminal_states(
-    states: impl IntoIterator<Item = InstanceState>,
+    observations: impl IntoIterator<Item = InstanceState>,
 ) -> Result<VariantStats, ApiError> {
     let mut stats = VariantStats::default();
-    for observed in states {
+    for observed in observations {
         match observed {
             InstanceState::Completed => stats.completed += 1,
             InstanceState::Failed => stats.failed += 1,

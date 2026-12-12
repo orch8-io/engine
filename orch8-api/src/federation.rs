@@ -366,7 +366,7 @@ pub(crate) async fn list_calls(
     tenant_ctx: OptionalTenant,
     Query(query): Query<FederationCallQuery>,
 ) -> Result<Json<FederationCallPage>, ApiError> {
-    const PAGE_SIZE: usize = 50;
+    const PAGE_SIZE: u32 = 50;
     let tenant_id = tenant_of(&tenant_ctx, &admin, query.tenant_id.as_deref())?;
     if query
         .block_id
@@ -384,12 +384,12 @@ pub(crate) async fn list_calls(
             instance_id,
             block_id.as_ref(),
             query.after,
-            PAGE_SIZE as u32 + 1,
+            PAGE_SIZE + 1,
         )
         .await
         .map_err(|error| ApiError::from_storage(error, "federation calls"))?;
-    let next_after = if items.len() > PAGE_SIZE {
-        items.truncate(PAGE_SIZE);
+    let next_after = if items.len() > PAGE_SIZE as usize {
+        items.truncate(PAGE_SIZE as usize);
         items.last().map(|call| call.call_id)
     } else {
         None
