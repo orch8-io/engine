@@ -259,21 +259,8 @@ fn build_approval_items(
         }
 
         if tree.is_empty() {
-            // Flat-path instances have no execution tree nodes. Determine
-            // the waiting step by finding the first step with `wait_for_input`
-            // that hasn't produced a block output yet.
             let completed = completed.get(&instance.id).map_or(&[][..], Vec::as_slice);
-            for block in &seq.blocks {
-                if let orch8_types::sequence::BlockDefinition::Step(step_def) = block {
-                    if completed.contains(&step_def.id) {
-                        continue;
-                    }
-                    if let Some(human_def) = &step_def.wait_for_input {
-                        items.push(build_item_from_step(&instance, step_def, human_def, seq));
-                        break; // flat path executes steps sequentially
-                    }
-                }
-            }
+            items.extend(flat_approval_item(&instance, seq, completed));
         } else {
             for node in &tree {
                 if let Some(item) = try_build_item(&instance, node, seq) {
@@ -299,8 +286,36 @@ fn default_yes_no_choices() -> Vec<HumanChoice> {
     ]
 }
 
-/// Build an `ApprovalItem` directly from a step definition (flat-path, no tree node).
-pub(crate) fn build_item_from_step(
+/// A flat run can wait on a worker before it reaches a later human gate.
+pub(crate) fn flat_approval_item(
+    instance: &TaskInstance,
+    sequence: &SequenceDefinition,
+    completed: &[BlockId],
+) -> Option<ApprovalItem> {
+    let current = instance.context.runtime.current_step.as_ref();
+    // A worker output can be durable while the instance still points at the
+    // worker step. Use that identity when available and retain the first
+    // unfinished step fallback for legacy snapshots.
+    let step = sequence
+        .blocks
+        .iter()
+        .map_while(|block| match block {
+            orch8_types::sequence::BlockDefinition::Step(step) => Some(step),
+            _ => None,
+        })
+        .find(|step| match current {
+            Some(current) => current == &step.id,
+            None => !completed.contains(&step.id),
+        })?;
+    if completed.contains(&step.id) {
+        return None;
+    }
+    step.wait_for_input
+        .as_ref()
+        .map(|human| build_item_from_step(instance, step, human, sequence))
+}
+
+fn build_item_from_step(
     instance: &orch8_types::instance::TaskInstance,
     step_def: &orch8_types::sequence::StepDef,
     human_def: &orch8_types::sequence::HumanInputDef,
@@ -591,6 +606,37 @@ mod tests {
             started_at: Some(Utc::now()),
             completed_at: None,
         }
+    }
+
+    #[test]
+    fn flat_approval_waits_for_the_scheduler_to_reach_the_gate() {
+        let human = HumanInputDef {
+            prompt: "approve?".into(),
+            timeout: None,
+            escalation_handler: None,
+            choices: None,
+            store_as: None,
+            allow_comment: false,
+            auto_decide: None,
+        };
+        let mut sequence = make_sequence(make_step("review", Some(human)));
+        sequence.blocks.insert(
+            0,
+            BlockDefinition::Step(Box::new(make_step("worker", None))),
+        );
+        let mut instance = make_instance(sequence.id);
+        let worker = BlockId::new("worker");
+        let review = BlockId::new("review");
+        assert!(flat_approval_item(&instance, &sequence, &[]).is_none());
+
+        instance.context.runtime.current_step = Some(worker.clone());
+        let completed = [worker];
+        assert!(flat_approval_item(&instance, &sequence, &completed).is_none());
+
+        instance.context.runtime.current_step = Some(review.clone());
+        let item = flat_approval_item(&instance, &sequence, &completed).unwrap();
+        assert_eq!(item.block_id, review);
+        assert!(flat_approval_item(&instance, &sequence, &[review]).is_none());
     }
 
     #[test]

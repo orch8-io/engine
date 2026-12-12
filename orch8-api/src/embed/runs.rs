@@ -582,27 +582,16 @@ async fn pending_for(
             .filter_map(|node| crate::approvals::try_build_item(instance, node, sequence))
             .collect());
     }
-    let completed: HashSet<BlockId> = state
+    let completed = state
         .storage
-        .get_all_outputs(instance.id)
+        .get_completed_block_ids(instance.id)
         .await
-        .map_err(|e| ApiError::from_storage(e, "block_outputs"))?
-        .into_iter()
-        .map(|o| o.block_id)
-        .collect();
-    for block in &sequence.blocks {
-        if let BlockDefinition::Step(step) = block {
-            if completed.contains(&step.id) {
-                continue;
-            }
-            if let Some(human) = &step.wait_for_input {
-                return Ok(vec![crate::approvals::build_item_from_step(
-                    instance, step, human, sequence,
-                )]);
-            }
-        }
-    }
-    Ok(Vec::new())
+        .map_err(|e| ApiError::from_storage(e, "block_outputs"))?;
+    Ok(
+        crate::approvals::flat_approval_item(instance, sequence, &completed)
+            .into_iter()
+            .collect(),
+    )
 }
 
 fn to_embed(item: crate::approvals::ApprovalItem) -> EmbedApproval {

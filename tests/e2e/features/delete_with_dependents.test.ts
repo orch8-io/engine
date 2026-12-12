@@ -5,8 +5,7 @@
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { setTimeout as delay } from "node:timers/promises";
-import { ApiError, Orch8Client, testSequence, step, uuid } from "../client.ts";
+import { Orch8Client, testSequence, step, uuid } from "../client.ts";
 import { startServer, stopServer } from "../harness.ts";
 import type { ServerHandle } from "../harness.ts";
 
@@ -68,23 +67,7 @@ describe("Delete with Dependents", () => {
     });
     await client.waitForState(id, "completed", { timeoutMs: 5_000 });
 
-    // Completion is observable before the scheduler acknowledges terminal
-    // policies. The delete must wait for that durable work to settle.
-    const deadline = Date.now() + 10_000;
-    for (;;) {
-      try {
-        await client.deleteSequence(seq.id);
-        break;
-      } catch (error) {
-        if (
-          !(error instanceof ApiError) ||
-          error.status !== 409 ||
-          !error.body.includes("retains pending") ||
-          Date.now() >= deadline
-        ) throw error;
-        await delay(50);
-      }
-    }
+    await client.deleteSettledSequence(seq.id);
 
     // Verify sequence is gone.
     try {

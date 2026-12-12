@@ -1150,6 +1150,25 @@ export class Orch8Client {
     return this.#delete(`/sequences/${id}`);
   }
 
+  /** Retry deletion while the runtime finishes durable terminal work. */
+  async deleteSettledSequence(id: string): Promise<void> {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      try {
+        await this.deleteSequence(id);
+        return;
+      } catch (error) {
+        if (
+          !(error instanceof ApiError) ||
+          error.status !== 409 ||
+          !error.body.includes("retains pending") ||
+          Date.now() >= deadline
+        ) throw error;
+        await delay(50);
+      }
+    }
+  }
+
   // --- Instances (additional) ---
 
   async injectBlocks(

@@ -79,7 +79,7 @@ describe("Principals — operator capability (default grant)", () => {
     const outputs = await operatorA.getOutputs(id);
     assert.ok(outputs.some((o) => o.block_id === "s1"));
 
-    await operatorA.deleteSequence(seq.id);
+    await operatorA.deleteSettledSequence(seq.id);
     await assert.rejects(operatorA.getSequence(seq.id), {
       status: 404,
     } as object);

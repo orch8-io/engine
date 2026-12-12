@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clearing the failed run's execution tree and provisional outputs.
 - Persist human-input awaits, scheduler deadlines, and terminal follow-up work
   across restarts. Use indexed deadline discovery and PostgreSQL notifications
-  to wake schedulers.
+  to wake schedulers. List flat-workflow approvals when their step is active.
 - Share completion and failure policy across HTTP and gRPC workers. Preserve
   checkpoint and receipt identity through retries and reject stale leases.
 - Add capability-specific storage interfaces and deprecate legacy gRPC
