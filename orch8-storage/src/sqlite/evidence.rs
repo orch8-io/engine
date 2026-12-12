@@ -6,7 +6,8 @@ use sqlx::Row;
 use orch8_types::continuity::ContinuityId;
 use orch8_types::continuity_advanced::{
     AttentionTask, AttentionTaskId, BudgetReservation, BudgetReservationId, EvaluationScore,
-    InvariantResult, InvariantResultId, ReservationState, WhatIfRunRecord, WorkflowInvariant,
+    InvariantId, InvariantResult, InvariantResultId, ReservationState, WhatIfRunRecord,
+    WorkflowInvariant,
 };
 use orch8_types::error::StorageError;
 use orch8_types::ids::{SequenceId, TenantId};
@@ -107,6 +108,28 @@ impl crate::InvariantStore for SqliteStorage {
         rows.into_iter()
             .map(|row| decode(&row.get::<String, _>("record")))
             .collect()
+    }
+
+    async fn get_enabled_workflow_invariant(
+        &self,
+        tenant_id: &TenantId,
+        sequence_id: SequenceId,
+        sequence_version: i32,
+        id: InvariantId,
+    ) -> Result<Option<WorkflowInvariant>, StorageError> {
+        let row = sqlx::query(
+            "SELECT record FROM workflow_invariants
+             WHERE id = ?1 AND tenant_id = ?2 AND sequence_id = ?3 AND enabled = 1
+               AND (sequence_version IS NULL OR sequence_version = ?4)",
+        )
+        .bind(id.to_string())
+        .bind(tenant_id.as_str())
+        .bind(sequence_id.to_string())
+        .bind(sequence_version)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| decode(&row.get::<String, _>("record")))
+            .transpose()
     }
 
     async fn append_invariant_result(

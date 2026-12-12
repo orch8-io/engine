@@ -570,6 +570,30 @@ pub struct RateBudget {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The operator-controlled settings of a rate budget.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RateBudgetSettings {
+    pub capacity: u32,
+    pub refill_per_sec: f64,
+}
+
+/// Change one budget only if the stored settings still match the review.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RateBudgetChange {
+    Create {
+        settings: RateBudgetSettings,
+    },
+    Update {
+        expected: RateBudgetSettings,
+        settings: RateBudgetSettings,
+    },
+    Delete {
+        expected: RateBudgetSettings,
+    },
+}
+
 /// Outcome of taking one token.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RateBudgetCheck {

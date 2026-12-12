@@ -56,6 +56,21 @@ pub(super) async fn get_latest_on(
     row.map(decode).transpose()
 }
 
+pub(super) async fn get(
+    store: &PostgresStorage,
+    instance_id: InstanceId,
+    checkpoint_id: Uuid,
+) -> Result<Option<orch8_types::checkpoint::Checkpoint>, StorageError> {
+    let row = sqlx::query_as::<_, CheckpointRow>(
+        "SELECT id, instance_id, checkpoint_data, created_at, data_encoding FROM checkpoints WHERE id = $1 AND instance_id = $2",
+    )
+    .bind(checkpoint_id)
+    .bind(instance_id.into_uuid())
+    .fetch_optional(&store.pool)
+    .await?;
+    row.map(decode).transpose()
+}
+
 pub(super) async fn list(
     store: &PostgresStorage,
     instance_id: InstanceId,

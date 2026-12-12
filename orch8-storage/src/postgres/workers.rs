@@ -1329,6 +1329,9 @@ fn apply_worker_task_filter(
     if let Some(ref queue) = filter.queue_name {
         qb.push(" AND queue_name = ").push_bind(queue);
     }
+    if filter.default_queue {
+        qb.push(" AND queue_name IS NULL");
+    }
     if let Some(instance_id) = filter.instance_id {
         qb.push(" AND instance_id = ")
             .push_bind(instance_id.into_uuid());

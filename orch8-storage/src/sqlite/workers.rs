@@ -1161,6 +1161,9 @@ pub(super) async fn list(
         qb.push(" AND queue_name=");
         qb.push_bind(queue);
     }
+    if filter.default_queue {
+        qb.push(" AND queue_name IS NULL");
+    }
     if let Some(instance_id) = filter.instance_id {
         qb.push(" AND instance_id=");
         qb.push_bind(instance_id.into_uuid().to_string());

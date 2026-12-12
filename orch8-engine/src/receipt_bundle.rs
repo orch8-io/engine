@@ -26,7 +26,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
-use orch8_types::continuity::{EffectReceipt, EffectState};
+use orch8_types::continuity::{EffectId, EffectReceipt, EffectState};
+use orch8_types::ids::InstanceId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -45,6 +46,10 @@ const TRAILER_KIND: &str = "orch8.effect_receipts.signature";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum BundleScope {
+    Receipt {
+        execution_id: InstanceId,
+        receipt_id: EffectId,
+    },
     Instance {
         instance_id: String,
     },
@@ -191,6 +196,8 @@ pub enum VerifyError {
     Key(String),
     #[error("receipt tenant `{0}` does not match the bundle tenant")]
     TenantMismatch(String),
+    #[error("the bundle does not contain exactly the receipt identified in its signed scope")]
+    ExactScopeMismatch,
 }
 
 fn decode_key(b64: &str) -> Result<VerifyingKey, VerifyError> {
@@ -229,26 +236,7 @@ pub fn verify_bundle(
         return Err(VerifyError::MissingTrailer);
     }
 
-    let mut signed_bytes = String::new();
-    for line in signed {
-        signed_bytes.push_str(line);
-        if !line.ends_with('\n') {
-            signed_bytes.push('\n');
-        }
-    }
-    if hex(&Sha256::digest(signed_bytes.as_bytes())) != trailer.sha256 {
-        return Err(VerifyError::Digest);
-    }
-    let key = decode_key(&header.public_key)?;
-    let signature_bytes = BASE64
-        .decode(trailer.signature.trim())
-        .map_err(|_| VerifyError::Signature)?;
-    let signature = Signature::from_slice(&signature_bytes).map_err(|_| VerifyError::Signature)?;
-    key.verify(
-        format!("{SIGNING_DOMAIN}{}", trailer.sha256).as_bytes(),
-        &signature,
-    )
-    .map_err(|_| VerifyError::Signature)?;
+    let key = verify_signature(signed, &trailer, &header.public_key)?;
     let key_pinned = if let Some(pinned) = pinned_public_key {
         if decode_key(pinned)? != key {
             return Err(VerifyError::UntrustedKey {
@@ -271,6 +259,14 @@ pub fn verify_bundle(
         if receipt.tenant_id.as_str() != header.tenant_id {
             return Err(VerifyError::TenantMismatch(receipt.tenant_id.to_string()));
         }
+        if let BundleScope::Receipt {
+            execution_id,
+            receipt_id,
+        } = &header.scope
+            && (&receipt.instance_id != execution_id || &receipt.id != receipt_id)
+        {
+            return Err(VerifyError::ExactScopeMismatch);
+        }
         let state = serde_json::to_value(receipt.state)
             .ok()
             .and_then(|v| v.as_str().map(ToOwned::to_owned))
@@ -292,6 +288,9 @@ pub fn verify_bundle(
             .or_default() += 1;
     }
     let records = (signed.len() - 1) as u64;
+    if matches!(header.scope, BundleScope::Receipt { .. }) && records != 1 {
+        return Err(VerifyError::ExactScopeMismatch);
+    }
     if records != trailer.records {
         return Err(VerifyError::Count {
             expected: trailer.records,
@@ -313,6 +312,34 @@ pub fn verify_bundle(
         unresolved,
         duplicate_attempts: attempts.values().filter(|n| **n > 1).map(|n| n - 1).sum(),
     })
+}
+
+fn verify_signature(
+    signed: &[&str],
+    trailer: &Trailer,
+    public_key: &str,
+) -> Result<VerifyingKey, VerifyError> {
+    let mut signed_bytes = String::new();
+    for line in signed {
+        signed_bytes.push_str(line);
+        if !line.ends_with('\n') {
+            signed_bytes.push('\n');
+        }
+    }
+    if hex(&Sha256::digest(signed_bytes.as_bytes())) != trailer.sha256 {
+        return Err(VerifyError::Digest);
+    }
+    let key = decode_key(public_key)?;
+    let signature_bytes = BASE64
+        .decode(trailer.signature.trim())
+        .map_err(|_| VerifyError::Signature)?;
+    let signature = Signature::from_slice(&signature_bytes).map_err(|_| VerifyError::Signature)?;
+    key.verify(
+        format!("{SIGNING_DOMAIN}{}", trailer.sha256).as_bytes(),
+        &signature,
+    )
+    .map_err(|_| VerifyError::Signature)?;
+    Ok(key)
 }
 
 /// Parse the header only (e.g. to display a bundle before verifying).
@@ -368,6 +395,31 @@ mod tests {
             Utc::now(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn verifies_exact_scope_and_rejects_signed_wrong_or_repeated_records() {
+        let row = receipt(EffectState::Unknown, 1);
+        let scope = BundleScope::Receipt {
+            execution_id: row.instance_id,
+            receipt_id: row.id,
+        };
+        let sign =
+            |rows| build_bundle("acme", scope.clone(), rows, &key(), "test", Utc::now()).unwrap();
+        assert_eq!(
+            verify_bundle(&sign(vec![row.clone()]), None).unwrap().scope,
+            scope
+        );
+        for rows in [
+            vec![],
+            vec![row.clone(), row.clone()],
+            vec![receipt(EffectState::Unknown, 1)],
+        ] {
+            assert_eq!(
+                verify_bundle(&sign(rows), None).unwrap_err(),
+                VerifyError::ExactScopeMismatch
+            );
+        }
     }
 
     #[test]

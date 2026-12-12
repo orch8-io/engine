@@ -33,9 +33,9 @@ pub(crate) use bulk::{
     batch_action, bulk_reschedule, bulk_update_state, list_dlq,
 };
 pub(crate) use checkpoints::{
-    __path_get_latest_checkpoint, __path_list_checkpoints, __path_prune_checkpoints,
-    __path_save_checkpoint, get_latest_checkpoint, list_checkpoints, prune_checkpoints,
-    save_checkpoint,
+    __path_get_checkpoint, __path_get_latest_checkpoint, __path_list_checkpoints,
+    __path_prune_checkpoints, __path_save_checkpoint, get_checkpoint, get_latest_checkpoint,
+    list_checkpoints, prune_checkpoints, save_checkpoint,
 };
 pub use checkpoints::{PruneCheckpointsRequest, SaveCheckpointRequest};
 pub(crate) use context_patch::{__path_patch_context_data, patch_context_data};
@@ -98,6 +98,10 @@ pub fn routes() -> Router<AppState> {
             get(get_latest_checkpoint),
         )
         .route("/instances/{id}/checkpoints/prune", post(prune_checkpoints))
+        .route(
+            "/instances/{id}/checkpoints/{checkpoint_id}",
+            get(get_checkpoint),
+        )
         .route("/instances/{id}/audit", get(list_audit_log))
         .route("/instances/{id}/inject-blocks", post(inject_blocks))
         .route(

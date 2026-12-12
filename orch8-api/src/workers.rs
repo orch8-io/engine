@@ -1865,6 +1865,8 @@ pub(crate) struct ListTasksQuery {
     handler_name: Option<String>,
     worker_id: Option<String>,
     queue_name: Option<String>,
+    #[serde(default)]
+    default_queue: bool,
     #[serde(default = "default_list_limit")]
     limit: u32,
     #[serde(default)]
@@ -2004,16 +2006,26 @@ mod tests {
         ("handler_name" = Option<String>, Query, description = "Filter by handler name"),
         ("worker_id" = Option<String>, Query, description = "Filter by claiming worker id"),
         ("queue_name" = Option<String>, Query, description = "Filter by queue name"),
+        ("default_queue" = Option<bool>, Query, description = "Restrict to tasks without a named queue. Mutually exclusive with queue_name when true."),
         ("limit" = u32, Query, description = "Max rows to return (≤ 1000)"),
         ("offset" = u32, Query, description = "Skip N rows"),
     ),
-    responses((status = 200, description = "Worker tasks", body = Vec<orch8_types::worker::WorkerTask>))
+    responses(
+        (status = 200, description = "Worker tasks", body = Vec<orch8_types::worker::WorkerTask>,
+            headers(("x-orch8-worker-task-queue-filter" = String, description = "Set to default when the default queue filter was applied."))),
+        (status = 400, description = "Invalid task filter")
+    )
 )]
 pub(crate) async fn list_tasks(
     State(state): State<AppState>,
     tenant_ctx: crate::auth::OptionalTenant,
     Query(query): Query<ListTasksQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    if query.default_queue && query.queue_name.is_some() {
+        return Err(ApiError::InvalidArgument(
+            "default_queue and queue_name cannot be combined".into(),
+        ));
+    }
     let states = query.state.as_deref().map(parse_states).transpose()?;
     let scoped_tenant = crate::auth::scoped_tenant_id(&tenant_ctx, query.tenant_id.as_deref());
 
@@ -2023,6 +2035,7 @@ pub(crate) async fn list_tasks(
         handler_name: query.handler_name,
         worker_id: query.worker_id,
         queue_name: query.queue_name,
+        default_queue: query.default_queue,
         instance_id: None,
     };
 
@@ -2038,7 +2051,14 @@ pub(crate) async fn list_tasks(
         .await
         .map_err(|e| ApiError::from_storage(e, "worker_task"))?;
 
-    Ok(Json(tasks))
+    let mut response = Json(tasks).into_response();
+    if query.default_queue {
+        response.headers_mut().insert(
+            "x-orch8-worker-task-queue-filter",
+            header::HeaderValue::from_static("default"),
+        );
+    }
+    Ok(response)
 }
 
 /// Longest accepted `window_secs` for `/workers/tasks/stats` (7 days).

@@ -47,6 +47,9 @@ pub enum ApiError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("The rate budget changed after it was reviewed.")]
+    RateBudgetChanged,
+
     /// The release changed before the routing state could be written.
     #[error("The release changed before the routing update. Refresh and review it.")]
     ReleaseRolloutChanged,
@@ -103,6 +106,7 @@ impl ApiError {
             Self::InvalidArgument(_) | Self::Validation { .. } => "invalid_argument",
             Self::AlreadyExists(_) => "already_exists",
             Self::Conflict(_) => "conflict",
+            Self::RateBudgetChanged => "rate_budget_not_applied",
             Self::ReleaseRolloutChanged => "release_rollout_not_applied",
             Self::ReleaseTargetChanged => "release_target_not_applied",
             Self::ReleaseValidationChanged => "release_validation_not_applied",
@@ -178,6 +182,7 @@ impl IntoResponse for ApiError {
             Self::InvalidArgument(_) | Self::Validation { .. } => StatusCode::BAD_REQUEST,
             Self::AlreadyExists(_)
             | Self::Conflict(_)
+            | Self::RateBudgetChanged
             | Self::ReleaseRolloutChanged
             | Self::ReleaseTargetChanged
             | Self::ReleaseValidationChanged
