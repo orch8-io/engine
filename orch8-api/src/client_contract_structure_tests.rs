@@ -2,7 +2,7 @@
 //! validated `OpenAPI` document and the exact scaffolding both client
 //! generators emit around the required operations.
 //!
-//! Count contract: 28 independently named unit tests.
+//! Count contract: 29 independently named unit tests.
 
 use super::*;
 
@@ -286,5 +286,23 @@ fn escaped_path_with_tilde_resolves_as_one_pointer_segment() {
     assert!(
         document.pointer(&pointer).is_some(),
         "pointer {pointer} must resolve the `/a~b/{{id}}` path item"
+    );
+}
+
+#[test]
+fn instance_events_document_json_and_resumable_sse() {
+    let document = contract();
+    let operation = &document["paths"]["/instances/{id}/events"]["get"];
+    let content = &operation["responses"]["200"]["content"];
+    assert!(content.get("application/json").is_some());
+    assert!(content.get("text/event-stream").is_some());
+    assert!(
+        operation["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|parameter| {
+                parameter["name"] == "Last-Event-ID" && parameter["in"] == "header"
+            })
     );
 }

@@ -871,6 +871,8 @@ async fn delete_sequence_refuses_live_instances() {
     s.update_instance_state(live.id, InstanceState::Cancelled, None)
         .await
         .unwrap();
+    // Isolate live-instance sequence deletion from durable terminal delivery.
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(&s).await;
     s.delete_sequence(seq.id).await.unwrap();
     assert!(s.get_instance(live.id).await.unwrap().is_none());
     assert!(s.get_instance(done.id).await.unwrap().is_none());

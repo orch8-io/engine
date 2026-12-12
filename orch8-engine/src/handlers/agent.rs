@@ -1978,11 +1978,15 @@ mod net_tests {
         assert_eq!(models.load(Ordering::SeqCst), 1);
         assert_eq!(tools.load(Ordering::SeqCst), 0);
         assert!(
-            storage
-                .get_instance_kv(id, "__agent__:b")
-                .await
-                .unwrap()
-                .is_none()
+            async {
+                storage
+                    .resources()?
+                    .get_instance_kv(id, "__agent__:b")
+                    .await
+            }
+            .await
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -2048,7 +2052,14 @@ mod net_tests {
         // cleared once the agent completes, so a later invocation over the
         // same block id (e.g. the next pass of an enclosing Loop) does not
         // resume this finished pass's exhausted state.
-        let cp = storage.get_instance_kv(iid, "__agent__:b").await.unwrap();
+        let cp = async {
+            storage
+                .resources()?
+                .get_instance_kv(iid, "__agent__:b")
+                .await
+        }
+        .await
+        .unwrap();
         assert!(
             cp.is_none(),
             "checkpoint must be cleared after completion, got: {cp:?}"
@@ -2120,14 +2131,18 @@ mod net_tests {
         }))
         .await;
         // Pre-store a memory whose embedding matches the query embedding.
-        storage
-            .set_instance_kv(
-                iid,
-                "__mem__:sky",
-                &json!({ "text": "the sky is blue", "embedding": [1.0, 0.0], "metadata": {} }),
-            )
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .set_instance_kv(
+                    iid,
+                    "__mem__:sky",
+                    &json!({ "text": "the sky is blue", "embedding": [1.0, 0.0], "metadata": {} }),
+                )
+                .await
+        }
+        .await
+        .unwrap();
 
         let params = handle_recall(&ctx).await;
         let messages = params.get("messages").and_then(Value::as_array).unwrap();
@@ -2164,7 +2179,9 @@ mod net_tests {
         let outcome = json!({ "final": "the answer is 42" });
         maybe_store_memory(&ctx, &ctx.params, &outcome).await;
 
-        let kv = storage.get_all_instance_kv(iid).await.unwrap();
+        let kv = async { storage.resources()?.get_all_instance_kv(iid).await }
+            .await
+            .unwrap();
         let mem = kv.keys().find(|k| k.starts_with("__mem__:"));
         assert!(mem.is_some(), "a memory should have been stored");
     }
@@ -2176,7 +2193,9 @@ mod net_tests {
         }))
         .await;
         maybe_store_memory(&ctx, &ctx.params, &json!({ "final": "x" })).await;
-        let kv = storage.get_all_instance_kv(iid).await.unwrap();
+        let kv = async { storage.resources()?.get_all_instance_kv(iid).await }
+            .await
+            .unwrap();
         assert!(kv.keys().all(|k| !k.starts_with("__mem__:")));
     }
 }

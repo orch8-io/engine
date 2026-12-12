@@ -115,12 +115,15 @@ pub(super) async fn verify_response(
         DefinitionGraphLimits,
         wire::{DefinitionReadScope, DefinitionWireEnvelope},
     };
-    let expected = b
-        .storage
-        .get_published_delegation_definition(&f.owner.tenant_id, task)
-        .await
-        .unwrap()
-        .unwrap();
+    let expected = async {
+        b.storage
+            .continuity()?
+            .get_published_delegation_definition(&f.owner.tenant_id, task)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let scope = DefinitionReadScope {
         tenant_id: f.owner.tenant_id.clone(),
         task_id: task,
@@ -167,12 +170,15 @@ async fn reader_fences(b: TestBackend) {
             reqwest::StatusCode::CONFLICT
         );
     }
-    let current = b
-        .storage
-        .get_continuity_execution_by_instance(&f.owner.tenant_id, f.anchor())
-        .await
-        .unwrap()
-        .unwrap();
+    let current = async {
+        b.storage
+            .continuity()?
+            .get_continuity_execution_by_instance(&f.owner.tenant_id, f.anchor())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let moved = ContinuityExecution {
         epoch: current.epoch.checked_next().unwrap(),
         owner_runtime_id: RuntimeId::new(),
@@ -180,16 +186,20 @@ async fn reader_fences(b: TestBackend) {
         ..current.clone()
     };
     assert!(
-        b.storage
-            .cas_continuity_owner(
-                &current.tenant_id,
-                current.continuity_id,
-                current.epoch,
-                current.owner_runtime_id,
-                &moved
-            )
-            .await
-            .unwrap()
+        async {
+            b.storage
+                .continuity()?
+                .cas_continuity_owner(
+                    &current.tenant_id,
+                    current.continuity_id,
+                    current.epoch,
+                    current.owner_runtime_id,
+                    &moved,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     assert_eq!(
         read(&server, task, &claim, ROOT).await.status(),
@@ -245,9 +255,9 @@ orch8_storage::backend_test!(async fn frozen_definition_survives_catalog_gc_but_
 
 async fn snapshot_is_immutable(b: TestBackend) {
     let server = spawn_test_server_on(b.storage.clone(), Some(ROOT)).await;
+    let continuity = b.storage.continuity().unwrap();
     let (f, task, _) = super::outcome::held_mailbox(&b, &server, Mode::Remote).await;
-    let frozen = b
-        .storage
+    let frozen = continuity
         .get_published_delegation_definition(&f.owner.tenant_id, task)
         .await
         .unwrap()
@@ -317,7 +327,7 @@ async fn snapshot_is_immutable(b: TestBackend) {
         }
     }
     assert_eq!(
-        b.storage
+        continuity
             .get_published_delegation_definition(&f.owner.tenant_id, task)
             .await
             .unwrap()
@@ -326,10 +336,10 @@ async fn snapshot_is_immutable(b: TestBackend) {
         frozen.sequence_sha256
     );
     assert!(
-        b.storage
+        continuity
             .get_published_delegation_definition(
                 &orch8_types::ids::TenantId::new("foreign").unwrap(),
-                task
+                task,
             )
             .await
             .unwrap()
@@ -360,12 +370,15 @@ async fn key_lease(
     b.storage.create_api_key(&key.record).await.unwrap();
     let runtime: RuntimeId =
         serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone()).unwrap();
-    let caps = b
-        .storage
-        .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
-        .await
-        .unwrap()
-        .unwrap();
+    let caps = async {
+        b.storage
+            .continuity()?
+            .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let response = reqwest::Client::new()
         .post(format!("{}/workers/tasks/poll", server.v1_url()))
         .header("x-api-key", &key.secret)
@@ -634,15 +647,18 @@ async fn shared_definition_ignores_task_inputs(b: TestBackend) {
         first["mailbox_task_id"].clone(),
         second["mailbox_task_id"].clone(),
     ] {
-        let frozen = b
-            .storage
-            .get_published_delegation_definition(
-                &f.owner.tenant_id,
-                serde_json::from_value(task).unwrap(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+        let frozen = async {
+            b.storage
+                .continuity()?
+                .get_published_delegation_definition(
+                    &f.owner.tenant_id,
+                    serde_json::from_value(task).unwrap(),
+                )
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         let text = serde_json::to_string(&frozen).unwrap();
         assert!(!text.contains("TASK_INPUT_CANARY") && !text.contains("DELEGATION_INPUT_CANARY"));
         let payload = std::str::from_utf8(frozen.wire().payload()).unwrap();
@@ -732,12 +748,15 @@ async fn published_debug_omits_static_private_values(b: TestBackend) {
         .unwrap();
     let published = accepted(&server, &f.request).await;
     let task: Uuid = serde_json::from_value(published["mailbox_task_id"].clone()).unwrap();
-    let retained = b
-        .storage
-        .get_published_delegation_definition(&f.owner.tenant_id, task)
-        .await
-        .unwrap()
-        .unwrap();
+    let retained = async {
+        b.storage
+            .continuity()?
+            .get_published_delegation_definition(&f.owner.tenant_id, task)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert!(
         std::str::from_utf8(retained.wire().payload())
             .unwrap()

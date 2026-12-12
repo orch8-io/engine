@@ -499,10 +499,14 @@ async fn demand_finds_the_session_runtime_even_among_thousands_of_newer_phones()
             observed_at: now + chrono::Duration::seconds(1),
             expires_at: now + chrono::Duration::minutes(5),
         };
-        storage
-            .upsert_runtime_capabilities(&tenant, &phone)
-            .await
-            .unwrap();
+        async {
+            storage
+                .continuity()?
+                .upsert_runtime_capabilities(&tenant, &phone)
+                .await
+        }
+        .await
+        .unwrap();
     }
 
     // A placed task only this runtime's advertisement (region) satisfies.

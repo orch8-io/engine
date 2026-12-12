@@ -1,4 +1,5 @@
 //! Capsule quarantine publication includes all recovery evidence atomically.
+
 use chrono::Utc;
 use orch8_storage::testing::{
     backends::RawPool,
@@ -36,17 +37,17 @@ orch8_storage::backend_test!(async fn capsule_output_import_is_atomic_and_idempo
             sqlx::query("CREATE TRIGGER reject_capsule_output BEFORE INSERT ON block_outputs FOR EACH ROW EXECUTE FUNCTION reject_capsule_output()").execute(pool).await.unwrap();
         }
     }
-    assert!(b.storage.import_capsule_instance_with_outputs(capsule, runtime, &instance, &checkpoint, &outputs).await.is_err());
+    assert!(async { b.storage.continuity()?.import_capsule_instance_with_outputs(capsule, runtime, &instance, &checkpoint, &outputs).await }.await.is_err());
     assert!(b.storage.get_instance(instance.id).await.unwrap().is_none());
-    assert!(b.storage.get_latest_checkpoint(instance.id).await.unwrap().is_none());
+    assert!(async { b.storage.resources()?.get_latest_checkpoint(instance.id).await }.await.unwrap().is_none());
     assert!(b.storage.get_all_outputs(instance.id).await.unwrap().is_empty());
-    assert!(!b.storage.is_capsule_import_instance(&instance.tenant_id, capsule, runtime, instance.id).await.unwrap());
+    assert!(!async { b.storage.continuity()?.is_capsule_import_instance(&instance.tenant_id, capsule, runtime, instance.id).await }.await.unwrap());
     match &b.raw {
         RawPool::Sqlite(pool) => { sqlx::query("DROP TRIGGER reject_capsule_output").execute(pool).await.unwrap(); }
         #[cfg(feature = "postgres")]
         RawPool::Postgres(pool) => { sqlx::query("DROP TRIGGER reject_capsule_output ON block_outputs").execute(pool).await.unwrap(); }
     }
-    assert_eq!(b.storage.import_capsule_instance_with_outputs(capsule, runtime, &instance, &checkpoint, &outputs).await.unwrap(), instance.id);
+    assert_eq!(async { b.storage.continuity()?.import_capsule_instance_with_outputs(capsule, runtime, &instance, &checkpoint, &outputs).await }.await.unwrap(), instance.id);
     let restored = b.storage.get_all_outputs(instance.id).await.unwrap();
     assert_eq!(restored.len(),2);
     let stored_output: serde_json::Value = match &b.raw {
@@ -60,7 +61,7 @@ orch8_storage::backend_test!(async fn capsule_output_import_is_atomic_and_idempo
     assert_eq!(orch8_types::encryption::FieldEncryptor::is_encrypted(&stored_output), b.kind.is_encrypted(), "import must preserve encryption at rest");
 
     assert!(restored.iter().all(|row| row.output == outputs[0].output));
-    assert_eq!(b.storage.get_latest_checkpoint(instance.id).await.unwrap().unwrap().checkpoint_data, checkpoint.checkpoint_data);
+    assert_eq!(async { b.storage.resources()?.get_latest_checkpoint(instance.id).await }.await.unwrap().unwrap().checkpoint_data, checkpoint.checkpoint_data);
     // A retry after destination work must not overwrite or append evidence.
     let extra = make("destination-work");
     b.storage.save_block_output(&extra).await.unwrap();
@@ -68,7 +69,7 @@ orch8_storage::backend_test!(async fn capsule_output_import_is_atomic_and_idempo
     retry.id = orch8_types::ids::InstanceId::new();
     let mut retry_checkpoint = checkpoint.clone();
     retry_checkpoint.instance_id = retry.id;
-    assert_eq!(b.storage.import_capsule_instance_with_outputs(capsule, runtime, &retry, &retry_checkpoint, &[]).await.unwrap(), instance.id);
+    assert_eq!(async { b.storage.continuity()?.import_capsule_instance_with_outputs(capsule, runtime, &retry, &retry_checkpoint, &[]).await }.await.unwrap(), instance.id);
     assert!(b.storage.get_instance(retry.id).await.unwrap().is_none());
     assert_eq!(b.storage.get_all_outputs(instance.id).await.unwrap().len(),3);
 });
@@ -82,7 +83,7 @@ orch8_storage::backend_test!(async fn capsule_output_import_rejects_foreign_and_
     let mut foreign = output.clone();
     foreign.instance_id = orch8_types::ids::InstanceId::new();
     for outputs in [vec![foreign],vec![output.clone(),output]] {
-        assert!(b.storage.import_capsule_instance_with_outputs(CapsuleId::new(), RuntimeId::new(), &instance, &checkpoint, &outputs).await.is_err());
+        assert!(async { b.storage.continuity()?.import_capsule_instance_with_outputs(CapsuleId::new(), RuntimeId::new(), &instance, &checkpoint, &outputs).await }.await.is_err());
         assert!(b.storage.get_instance(instance.id).await.unwrap().is_none());
     }
 });

@@ -56,7 +56,11 @@ pub fn routes() -> Router<AppState> {
 )]
 pub async fn capabilities(State(state): State<AppState>) -> Json<MigrationCapabilities> {
     let mut manifest = MigrationCapabilities::current();
-    if !state.storage.artifacts_enabled() {
+    if !state
+        .storage
+        .resources()
+        .is_ok_and(orch8_storage::ResourceStore::artifacts_enabled)
+    {
         manifest
             .domains
             .remove(orch8_types::migration::MIGRATION_ARTIFACTS_DOMAIN);
@@ -441,8 +445,7 @@ async fn install_migrated_artifacts(
     let id = migrated.instance.id;
     for artifact in &migrated.artifacts {
         let key = format!("{id}/{}", artifact.artifact_id);
-        if let Some(bytes) = storage
-            .get_artifact(&key)
+        if let Some(bytes) = async { storage.resources()?.get_artifact(&key).await }
             .await
             .map_err(|error| storage_error(error, "artifact"))?
         {
@@ -460,10 +463,14 @@ async fn install_migrated_artifacts(
             artifact,
         )
         .await?;
-        storage
-            .put_artifact_with_id(id, artifact.artifact_id, "application/octet-stream", bytes)
-            .await
-            .map_err(|error| storage_error(error, "artifact"))?;
+        async {
+            storage
+                .resources()?
+                .put_artifact_with_id(id, artifact.artifact_id, "application/octet-stream", bytes)
+                .await
+        }
+        .await
+        .map_err(|error| storage_error(error, "artifact"))?;
     }
     Ok(())
 }
@@ -529,10 +536,14 @@ async fn verify_imported_domains(
     let mut receipts = Vec::new();
     let mut cursor = None;
     loop {
-        let page = storage
-            .page_effect_receipts(&owner.tenant_id, owner.continuity_id, cursor.as_ref(), 500)
-            .await
-            .map_err(|error| storage_error(error, "effect receipts"))?;
+        let page = async {
+            storage
+                .continuity()?
+                .page_effect_receipts(&owner.tenant_id, owner.continuity_id, cursor.as_ref(), 500)
+                .await
+        }
+        .await
+        .map_err(|error| storage_error(error, "effect receipts"))?;
         receipts.extend(page.receipts);
         let Some(next) = page.next else {
             break;
@@ -664,10 +675,14 @@ async fn import_instance(
         state: OwnershipState::Transferring,
         updated_at: Utc::now(),
     };
-    let owner = storage
-        .ensure_continuity_execution(&staged_owner)
-        .await
-        .map_err(|e| storage_error(e, "ownership"))?;
+    let owner = async {
+        storage
+            .continuity()?
+            .ensure_continuity_execution(&staged_owner)
+            .await
+    }
+    .await
+    .map_err(|e| storage_error(e, "ownership"))?;
     if owner.continuity_id != staged_owner.continuity_id
         || owner.current_instance_id != id
         || owner.owner_runtime_id != staged_owner.owner_runtime_id
@@ -683,8 +698,7 @@ async fn import_instance(
     }
 
     for entry in &migrated.externalized_payloads {
-        storage
-            .restore_externalized_entry(entry)
+        async { storage.resources()?.restore_externalized_entry(entry).await }
             .await
             .map_err(|error| storage_error(error, "externalized payload"))?;
     }
@@ -717,8 +731,7 @@ async fn import_instance(
             .map_err(|e| storage_error(e, "block output"))?;
     }
     for receipt in &migrated.effect_receipts {
-        let stored = storage
-            .ensure_effect_receipt(receipt)
+        let stored = async { storage.continuity()?.ensure_effect_receipt(receipt).await }
             .await
             .map_err(|e| storage_error(e, "effect receipt"))?;
         if stored != *receipt {
@@ -749,10 +762,14 @@ async fn import_instance(
         }})).await.map_err(|error| storage_error(error, "instance metadata"))?;
     }
     if owner.state == OwnershipState::Transferring
-        && !storage
-            .release_migrated_instance(&owner, &migrated.durable_state)
-            .await
-            .map_err(|e| storage_error(e, "ownership"))?
+        && !async {
+            storage
+                .continuity()?
+                .release_migrated_instance(&owner, &migrated.durable_state)
+                .await
+        }
+        .await
+        .map_err(|e| storage_error(e, "ownership"))?
     {
         return Err(ApiError::Conflict(format!(
             "instance {id} changed ownership during migration"
@@ -766,10 +783,15 @@ async fn import_instance(
     } else {
         source.next_fire_at
     };
-    storage
-        .update_instance_state(id, state_after, fire_at)
+    if !storage
+        .conditional_update_instance_state(id, InstanceState::Paused, state_after, fire_at)
         .await
-        .map_err(|e| storage_error(e, "instance state"))?;
+        .map_err(|e| storage_error(e, "instance state"))?
+    {
+        return Err(ApiError::Conflict(
+            "instance changed during migration release".into(),
+        ));
+    }
     mark_imported(state, id, request, digests).await?;
     Ok(ImportedInstance {
         instance_id: id,

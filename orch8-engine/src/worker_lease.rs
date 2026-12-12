@@ -180,9 +180,13 @@ async fn finalize_stranded_dispatch(
     let Some(source) = source else {
         return Ok(false);
     };
-    let owner = storage
-        .get_continuity_execution_touching_instance(&instance.tenant_id, instance.id)
-        .await?;
+    let owner = async {
+        storage
+            .continuity()?
+            .get_continuity_execution_touching_instance(&instance.tenant_id, instance.id)
+            .await
+    }
+    .await?;
     if !source.matches_native_scope(&instance, owner.as_ref())
         || source.block_id != task.block_id
         || source.handler_name != task.handler_name
@@ -471,6 +475,47 @@ pub async fn fail_worker_task_with_error(
     retryable: bool,
     error_code: Option<&str>,
 ) -> Result<bool, EngineError> {
+    fail_worker_task_report_inner(
+        storage, instance, task, claim, message, retryable, error_code, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn fail_worker_task_with_report(
+    storage: &dyn StorageBackend,
+    instance: &TaskInstance,
+    task: &WorkerTask,
+    claim: &WorkerClaim,
+    message: &str,
+    retryable: bool,
+    error_code: Option<&str>,
+    report: orch8_storage::worker_report::WorkerReportSubmission,
+) -> Result<bool, EngineError> {
+    fail_worker_task_report_inner(
+        storage,
+        instance,
+        task,
+        claim,
+        message,
+        retryable,
+        error_code,
+        Some(report),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fail_worker_task_report_inner(
+    storage: &dyn StorageBackend,
+    instance: &TaskInstance,
+    task: &WorkerTask,
+    claim: &WorkerClaim,
+    message: &str,
+    retryable: bool,
+    error_code: Option<&str>,
+    report: Option<orch8_storage::worker_report::WorkerReportSubmission>,
+) -> Result<bool, EngineError> {
     if task.state != WorkerTaskState::Claimed
         || task.claim_epoch != claim.claim_epoch
         || task.worker_id.as_deref() != Some(claim.worker_id.as_str())
@@ -497,7 +542,17 @@ pub async fn fail_worker_task_with_error(
     );
     resolution.effect_resolution = WorkerTaskEffectResolution::Unknown;
     resolution.error_code = error_code.map(str::to_owned);
-    let applied = storage.resolve_worker_task(&resolution).await?;
+    let applied = if let Some(report) = report {
+        let evidence = orch8_storage::worker_resolution::WorkerResolutionEvidence::reported(
+            &resolution,
+            report,
+        );
+        storage
+            .resolve_reported_worker_task(&resolution, &evidence)
+            .await?
+    } else {
+        storage.resolve_worker_task(&resolution).await?
+    };
     if applied && delegation {
         crate::delegation::integrate_delegation_outcome(storage, task, Err(message)).await?;
     }

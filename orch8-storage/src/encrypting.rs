@@ -3,6 +3,8 @@
 //! Wraps any `StorageBackend` and transparently encrypts sensitive fields on
 //! write and decrypts on read using AES-256-GCM via [`FieldEncryptor`].
 
+mod flat_step;
+
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -13,7 +15,7 @@ use uuid::Uuid;
 use orch8_types::context::ExecutionContext;
 use orch8_types::encryption::FieldEncryptor;
 use orch8_types::error::StorageError;
-use orch8_types::ids::{InstanceId, TenantId};
+use orch8_types::ids::{BlockId, InstanceId, TenantId};
 use orch8_types::instance::TaskInstance;
 
 use crate::StorageBackend;
@@ -89,7 +91,7 @@ macro_rules! passthrough_impl {
     // Pass-through: bare signature terminated by `;`.
     (@munch [$trait_name:ident] [$($methods:tt)*] async fn $name:ident(&self $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty ; $($rest:tt)*) => {
         passthrough_impl!(@munch [$trait_name] [$($methods)* async fn $name(&self, $($arg: $ty),*) -> $ret {
-            self.inner.$name($($arg),*).await
+            crate::capabilities::domain_target!(&self.inner, $trait_name).$name($($arg),*).await
         }] $($rest)*);
     };
 
@@ -118,6 +120,12 @@ macro_rules! passthrough_impl {
         passthrough_impl!(@munch [$trait_name] [$($methods)* fn $name(&$self_tok, $($arg: $ty),*) -> $ret { $($fn_body)* }] $($rest)*);
     };
 }
+
+mod continuity;
+mod evaluation;
+mod invariant;
+mod mobile_sync;
+mod resource;
 
 /// Wraps an inner `StorageBackend` and encrypts/decrypts `context.data` transparently.
 /// Top-level key of a BYOK vault reference stored in `externalized_state`
@@ -248,6 +256,48 @@ impl EncryptingStorage {
         }
     }
 
+    /// Prepare a single already-leased policy outside the native transaction.
+    async fn prepare_terminal_claim(
+        &self,
+        claim: &mut orch8_types::terminal::TerminalClaim,
+    ) -> Result<(), StorageError> {
+        self.decrypt_instance(&mut claim.snapshot.instance)?;
+        for output in &mut claim.snapshot.outputs {
+            self.decrypt_block_output(output)?;
+        }
+        if matches!(
+            claim.policy,
+            orch8_types::terminal::TerminalPolicy::Cleanup
+                | orch8_types::terminal::TerminalPolicy::Compensation
+        ) {
+            crate::terminal_externalized::retain_latest_outputs(&mut claim.snapshot);
+            let required = crate::terminal_externalized::referenced_keys(&claim.snapshot);
+            // Context references become visible only after decryption. Read
+            // exactly those immutable rows, never mutable externalized_state.
+            if claim.snapshot.evidence_rows {
+                claim.snapshot.externalized = self
+                    .inner
+                    .load_encoded_terminal_payloads(
+                        claim,
+                        &required.iter().cloned().collect::<Vec<_>>(),
+                    )
+                    .await?;
+            }
+            for evidence in &mut claim.snapshot.externalized {
+                if required.contains(&evidence.ref_key) {
+                    let stored = crate::terminal_externalized::decode_evidence(evidence)?;
+                    evidence.payload = self
+                        .open_externalized(claim.instance_id, &evidence.ref_key, &stored)
+                        .await?;
+                    evidence.payload_hex = None;
+                    evidence.payload_bytes = None;
+                    evidence.compression = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Associated data binding a `context.data` ciphertext to the instance it
     /// belongs to: the raw 16 UUID bytes of its `InstanceId`. Passed as AAD
     /// to AES-GCM so a ciphertext copied to a different row (or a different
@@ -279,6 +329,62 @@ impl EncryptingStorage {
         FieldEncryptor::is_encrypted(value) && self.encryptor.decrypt_value(value).is_ok()
     }
 
+    fn seal_audit(
+        &self,
+        entry: &orch8_types::audit::AuditLogEntry,
+    ) -> Result<orch8_types::audit::AuditLogEntry, StorageError> {
+        let mut encoded = entry.clone();
+        let aad = format!(
+            "audit:{}:{}:{}",
+            entry.tenant_id, entry.instance_id, entry.id
+        );
+        encoded.details = self
+            .encryptor
+            .encrypt_value_with_aad(&entry.details, aad.as_bytes())
+            .map_err(|error| StorageError::Encryption(error.to_string()))?;
+        Ok(encoded)
+    }
+    fn open_audit(
+        &self,
+        mut entry: orch8_types::audit::AuditLogEntry,
+    ) -> Result<orch8_types::audit::AuditLogEntry, StorageError> {
+        if FieldEncryptor::is_encrypted(&entry.details) {
+            let aad = format!(
+                "audit:{}:{}:{}",
+                entry.tenant_id, entry.instance_id, entry.id
+            );
+            entry.details = self
+                .encryptor
+                .decrypt_value_with_aad(&entry.details, aad.as_bytes())
+                .map_err(|error| StorageError::Encryption(error.to_string()))?;
+        }
+        Ok(entry)
+    }
+    fn seal_webhook(
+        &self,
+        entry: &orch8_types::webhook_outbox::WebhookOutboxEntry,
+    ) -> Result<orch8_types::webhook_outbox::WebhookOutboxEntry, StorageError> {
+        let mut encoded = entry.clone();
+        let aad = format!("webhook:{}:{}", entry.id, entry.url);
+        encoded.payload = self
+            .encryptor
+            .encrypt_value_with_aad(&entry.payload, aad.as_bytes())
+            .map_err(|error| StorageError::Encryption(error.to_string()))?;
+        Ok(encoded)
+    }
+    fn open_webhook(
+        &self,
+        mut entry: orch8_types::webhook_outbox::WebhookOutboxEntry,
+    ) -> Result<orch8_types::webhook_outbox::WebhookOutboxEntry, StorageError> {
+        if FieldEncryptor::is_encrypted(&entry.payload) {
+            let aad = format!("webhook:{}:{}", entry.id, entry.url);
+            entry.payload = self
+                .encryptor
+                .decrypt_value_with_aad(&entry.payload, aad.as_bytes())
+                .map_err(|error| StorageError::Encryption(error.to_string()))?;
+        }
+        Ok(entry)
+    }
     /// Encrypt `context.data` on a `TaskInstance`, returning a `Cow` so callers
     /// can pass the result straight through when encryption is unnecessary.
     ///
@@ -855,398 +961,11 @@ passthrough_impl! {
     }
 }
 
-passthrough_impl! {
-    impl crate::ContinuityStore for EncryptingStorage {
-    async fn is_delegation_proxy_quarantined(&self, instance_id: orch8_types::ids::InstanceId) -> Result<bool, StorageError>;
-    async fn get_published_delegation_input(&self,tenant:&orch8_types::ids::TenantId,task:uuid::Uuid)->Result<Option<crate::delegation_input::PublishedDelegationInput>,StorageError>{
-        let Some(mut input)=self.inner.get_published_delegation_input(tenant,task).await? else {return Ok(None)};
-        input.stored_input=self.decrypt_json_value(&input.stored_input).map_err(|_| crate::delegation_input::invalid())?;
-        Ok(Some(input))
-    }
-    async fn get_published_delegation_definition(&self,tenant:&orch8_types::ids::TenantId,task:uuid::Uuid)->Result<Option<crate::delegation_definition::PublishedDelegationDefinition>,StorageError>;
-    async fn get_delegation_publication(&self,tenant:&orch8_types::ids::TenantId,id:uuid::Uuid)->Result<Option<crate::delegation_publication::DelegationPublication>,StorageError>;
-    async fn publish_delegation(&self,intent:&crate::delegation_publication::DelegationPublishIntent)->Result<crate::delegation_publication::DelegationPublishResult,StorageError>{
-        let task=self.encrypt_worker_task(&intent.task)?.into_owned();
-        let parent=self.encrypt_instance(&intent.parent)?.into_owned();
-        let input=self.encrypt_json_value(&intent.stored_input)?;
-        self.inner.publish_delegation(&intent.clone().sealed(task,parent,input)?).await
-    }
+// ContinuityStore implementation is in encrypting/continuity.rs
 
-        async fn is_physical_instance_retired(&self, instance_id: orch8_types::ids::InstanceId) -> Result<bool, StorageError>;
-        async fn create_continuity_execution(&self, execution: &orch8_types::continuity::ContinuityExecution) -> Result<(), StorageError>;
-        async fn get_continuity_execution(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity::ContinuityId) -> Result<Option<orch8_types::continuity::ContinuityExecution>, StorageError>;
-        async fn get_continuity_execution_by_instance(&self, tenant_id: &orch8_types::ids::TenantId, instance_id: orch8_types::ids::InstanceId) -> Result<Option<orch8_types::continuity::ContinuityExecution>, StorageError>;
-        async fn get_continuity_execution_touching_instance(&self, tenant_id: &orch8_types::ids::TenantId, instance_id: orch8_types::ids::InstanceId) -> Result<Option<orch8_types::continuity::ContinuityExecution>, StorageError>;
-        async fn list_continuity_locations(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, limit: u32) -> Result<Vec<orch8_types::continuity::ContinuityLocation>, StorageError>;
-        async fn cas_continuity_owner(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity::ContinuityId, expected_epoch: orch8_types::continuity::ExecutionEpoch, expected_owner: orch8_types::continuity::RuntimeId, next: &orch8_types::continuity::ContinuityExecution) -> Result<bool, StorageError>;
-        async fn release_migrated_instance(&self, staged: &orch8_types::continuity::ContinuityExecution, state: &orch8_types::migration::MigratedInstanceState) -> Result<bool, StorageError> {
-            let mut state = state.clone();
-            for key in &mut state.instance_kv {
-                key.value = self.encrypt_json_value(&key.value)?;
-            }
-            for checkpoint in &mut state.checkpoints {
-                checkpoint.checkpoint_data = self.encrypt_json_value(&checkpoint.checkpoint_data)?;
-            }
-            self.inner.release_migrated_instance(staged, &state).await
-        }
-        async fn create_handoff(&self, handoff: &orch8_types::continuity::ExecutionHandoff) -> Result<(), StorageError>;
-        async fn get_handoff(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity::HandoffId) -> Result<Option<orch8_types::continuity::ExecutionHandoff>, StorageError>;
-        async fn list_handoffs(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, before: Option<orch8_types::continuity::HandoffId>, limit: u32) -> Result<Vec<orch8_types::continuity::HandoffSummary>, StorageError>;
-        async fn cas_handoff(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity::HandoffId, expected_state: orch8_types::continuity::HandoffState, expected_version: u64, next: &orch8_types::continuity::ExecutionHandoff) -> Result<bool, StorageError>;
-        async fn accept_handoff(&self, tenant_id: &orch8_types::ids::TenantId, expected_handoff: &orch8_types::continuity::ExecutionHandoff, accepted_handoff: &orch8_types::continuity::ExecutionHandoff, expected_execution: &orch8_types::continuity::ContinuityExecution, accepted_execution: &orch8_types::continuity::ContinuityExecution) -> Result<bool, StorageError>;
-        async fn commit_handoff_export(&self, tenant_id: &orch8_types::ids::TenantId, expected_handoff: &orch8_types::continuity::ExecutionHandoff, exported_handoff: &orch8_types::continuity::ExecutionHandoff, expected_execution: &orch8_types::continuity::ContinuityExecution, transferring_execution: &orch8_types::continuity::ContinuityExecution) -> Result<bool, StorageError>;
-        async fn commit_handoff_export_with_provenance(&self, tenant_id: &orch8_types::ids::TenantId, expected_handoff: &orch8_types::continuity::ExecutionHandoff, exported_handoff: &orch8_types::continuity::ExecutionHandoff, expected_execution: &orch8_types::continuity::ContinuityExecution, transferring_execution: &orch8_types::continuity::ContinuityExecution, provenance: &orch8_types::continuity::ProvenanceEntry) -> Result<bool, StorageError>;
-        async fn resume_handoff(&self, tenant_id: &orch8_types::ids::TenantId, expected_handoff: &orch8_types::continuity::ExecutionHandoff, resumed_handoff: &orch8_types::continuity::ExecutionHandoff, destination_instance_id: orch8_types::ids::InstanceId) -> Result<bool, StorageError>;
-        async fn save_capsule_manifest(&self, manifest: &orch8_types::continuity::CapsuleManifest) -> Result<(), StorageError>;
-        async fn get_capsule_manifest(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity::CapsuleId) -> Result<Option<orch8_types::continuity::CapsuleManifest>, StorageError>;
-        async fn import_capsule_instance(&self, capsule_id: orch8_types::continuity::CapsuleId, destination_runtime_id: orch8_types::continuity::RuntimeId, instance: &orch8_types::instance::TaskInstance, checkpoint: &orch8_types::checkpoint::Checkpoint) -> Result<orch8_types::ids::InstanceId, StorageError> {
-            let encrypted_instance = self.encrypt_instance(instance)?;
-            let mut encrypted_checkpoint = checkpoint.clone();
-            if !FieldEncryptor::is_encrypted(&encrypted_checkpoint.checkpoint_data) {
-                encrypted_checkpoint.checkpoint_data = self.encrypt_json_value(&encrypted_checkpoint.checkpoint_data)?;
-            }
-            self.inner.import_capsule_instance(capsule_id, destination_runtime_id, encrypted_instance.as_ref(), &encrypted_checkpoint).await
-        }
-        async fn import_capsule_instance_with_outputs(&self, capsule_id: orch8_types::continuity::CapsuleId, destination_runtime_id: orch8_types::continuity::RuntimeId, instance: &orch8_types::instance::TaskInstance, checkpoint: &orch8_types::checkpoint::Checkpoint, outputs: &[orch8_types::output::BlockOutput]) -> Result<orch8_types::ids::InstanceId, StorageError> {
-            crate::restore::validate_capsule_output_import(instance, checkpoint, outputs)?;
-            let encrypted_instance = self.encrypt_instance(instance)?;
-            let mut encrypted_checkpoint = checkpoint.clone();
-            if !FieldEncryptor::is_encrypted(&encrypted_checkpoint.checkpoint_data) {
-                encrypted_checkpoint.checkpoint_data = self.encrypt_json_value(&encrypted_checkpoint.checkpoint_data)?;
-            }
-            let encrypted_outputs = outputs.iter().map(|output| self.encrypt_block_output(output).map(std::borrow::Cow::into_owned)).collect::<Result<Vec<_>, _>>()?;
-            self.inner.import_capsule_instance_with_outputs(capsule_id, destination_runtime_id, encrypted_instance.as_ref(), &encrypted_checkpoint, &encrypted_outputs).await
-        }
-        async fn import_capsule_snapshot(&self, capsule_id: orch8_types::continuity::CapsuleId, destination_runtime_id: orch8_types::continuity::RuntimeId, snapshot: &crate::restore::InstanceSnapshot, checkpoint: &orch8_types::checkpoint::Checkpoint) -> Result<InstanceId, StorageError> {
-            snapshot.checked_nodes()?;
-            crate::restore::validate_capsule_output_import(&snapshot.instance, checkpoint, &snapshot.outputs)?;
-            let sealed = self.encrypt_snapshot(snapshot).await?;
-            let mut checkpoint = checkpoint.clone();
-            if !FieldEncryptor::is_encrypted(&checkpoint.checkpoint_data) {
-                checkpoint.checkpoint_data = self.encrypt_json_value(&checkpoint.checkpoint_data)?;
-            }
-            self.inner.import_capsule_snapshot(capsule_id, destination_runtime_id, &sealed, &checkpoint).await
-        }
-        async fn import_capsule_recovery(&self, capsule_id: orch8_types::continuity::CapsuleId, destination_runtime_id: orch8_types::continuity::RuntimeId, snapshot: &crate::restore::InstanceSnapshot, checkpoint: &orch8_types::checkpoint::Checkpoint, effects: Option<&crate::portable_effects::CapsuleEffectImport>) -> Result<InstanceId, StorageError> {
-            snapshot.checked_nodes()?;
-            crate::restore::validate_capsule_output_import(&snapshot.instance, checkpoint, &snapshot.outputs)?;
-            let sealed = self.encrypt_snapshot(snapshot).await?;
-            let mut checkpoint = checkpoint.clone();
-            if !FieldEncryptor::is_encrypted(&checkpoint.checkpoint_data) {
-                checkpoint.checkpoint_data = self.encrypt_json_value(&checkpoint.checkpoint_data)?;
-            }
-            self.inner.import_capsule_recovery(capsule_id, destination_runtime_id, &sealed, &checkpoint, effects).await
-        }
-        async fn prepare_local_migration_snapshot(&self, request: &crate::local_migration::LocalMigrationSnapshotRequest) -> Result<crate::local_migration::LocalMigrationSnapshotCapture,StorageError> {
-            let mut captured=self.inner.prepare_local_migration_snapshot(request).await?;
-            if let crate::local_migration::LocalMigrationSnapshotCapture::Ready(snapshot)=&mut captured {
-                self.open_source_snapshot(&mut snapshot.source).await?;
-                snapshot.record=self.decrypt_live_migration(snapshot.record.clone())?;
-            }
-            Ok(captured)
-        }
-        async fn capture_capsule_cut(&self, request: &crate::capsule_export::CapsuleCutRequest) -> Result<crate::capsule_export::CapsuleCutCapture, StorageError> {
-            let mut captured = self.inner.capture_capsule_cut(request).await?;
-            if let crate::capsule_export::CapsuleCutCapture::Ready(cut) = &mut captured
-                && let Some(snapshot) = &mut cut.snapshot {
-                    let opened=self.open_source_snapshot(snapshot).await;
-                    if let Err(error) = opened {
-                        self.inner.abort_preparing_capsule_cut(&request.owner.tenant_id, cut.id).await?;
-                        return Err(error);
-                    }
-            }
-            Ok(captured)
-        }
-        async fn seal_capsule_cut(&self, tenant: &TenantId, id: orch8_types::continuity::CapsuleId, manifest: &orch8_types::continuity::CapsuleManifest, sealed: &[u8]) -> Result<crate::capsule_export::CapsuleSourceCut, StorageError>;
-        async fn abort_preparing_capsule_cut(&self, tenant: &TenantId, id: orch8_types::continuity::CapsuleId) -> Result<bool, StorageError>;
-        async fn acknowledge_capsule_cut(&self, tenant: &TenantId, id: orch8_types::continuity::CapsuleId, accepted: &orch8_types::continuity::ContinuityExecution) -> Result<crate::capsule_export::CapsuleCutReceipt, StorageError>;
-        async fn capsule_cut_publishable(&self, tenant: &TenantId, id: orch8_types::continuity::CapsuleId) -> Result<bool, StorageError>;
-        async fn claim_retired_capsule_artifacts(&self, now: DateTime<Utc>, retry_at: DateTime<Utc>, limit: u32) -> Result<Vec<String>, StorageError>;
-        async fn activate_capsule_import(&self, tenant: &TenantId, capsule: orch8_types::continuity::CapsuleId, runtime: orch8_types::continuity::RuntimeId, instance: InstanceId, now: DateTime<Utc>) -> Result<(), StorageError>;
-        async fn record_external_capsule_import(&self, tenant_id: &orch8_types::ids::TenantId, capsule_id: orch8_types::continuity::CapsuleId, destination_runtime_id: orch8_types::continuity::RuntimeId, instance_id: orch8_types::ids::InstanceId, imported_at: chrono::DateTime<chrono::Utc>) -> Result<orch8_types::ids::InstanceId, StorageError>;
-        async fn is_capsule_import_instance(&self, tenant_id: &orch8_types::ids::TenantId, capsule_id: orch8_types::continuity::CapsuleId, destination_runtime_id: orch8_types::continuity::RuntimeId, instance_id: orch8_types::ids::InstanceId) -> Result<bool, StorageError>;
-        async fn upsert_runtime_capabilities(&self, tenant_id: &orch8_types::ids::TenantId, capabilities: &orch8_types::continuity::RuntimeCapabilities) -> Result<(), StorageError>;
-        async fn list_runtime_capabilities(&self, tenant_id: &orch8_types::ids::TenantId, observed_after: chrono::DateTime<chrono::Utc>, limit: u32) -> Result<Vec<orch8_types::continuity::RuntimeCapabilities>, StorageError>;
-        async fn get_runtime_capability(&self, tenant_id: &orch8_types::ids::TenantId, runtime_id: orch8_types::continuity::RuntimeId, observed_after: chrono::DateTime<chrono::Utc>) -> Result<Option<orch8_types::continuity::RuntimeCapabilities>, StorageError>;
-        async fn list_runtime_capabilities_by_kind(&self, tenant_id: &orch8_types::ids::TenantId, observed_after: chrono::DateTime<chrono::Utc>, kinds: &[orch8_types::continuity::RuntimeKind], per_kind_limit: u32) -> Result<Vec<orch8_types::continuity::RuntimeCapabilities>, StorageError>;
-        async fn prune_expired_runtime_capabilities(&self, expired_before: chrono::DateTime<chrono::Utc>, limit: u32) -> Result<u64, StorageError>;
-        async fn create_effect_receipt(&self, receipt: &orch8_types::continuity::EffectReceipt) -> Result<(), StorageError>;
-        async fn ensure_effect_receipt(&self, receipt: &orch8_types::continuity::EffectReceipt) -> Result<orch8_types::continuity::EffectReceipt, StorageError>;
-        async fn ensure_effect_attempt(&self, candidate: &orch8_types::continuity::EffectReceipt, legacy_id: orch8_types::continuity::EffectId) -> Result<orch8_types::continuity::EffectReceipt, StorageError>;
-        async fn find_unresolved_effect_receipt(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, instance_id: orch8_types::ids::InstanceId, block_id: &orch8_types::ids::BlockId, attempt: u32) -> Result<Option<orch8_types::continuity::EffectReceipt>, StorageError>;
-    async fn delete_effect_receipts_for_blocks_claimed(&self, tenant_id: &orch8_types::ids::TenantId, instance_id: InstanceId, block_ids: &[orch8_types::ids::BlockId], claim_token: DateTime<Utc>) -> Result<Option<u64>, StorageError>;
-    async fn retire_effect_attempts_for_blocks_claimed(&self, tenant_id: &orch8_types::ids::TenantId, instance_id: InstanceId, block_ids: &[orch8_types::ids::BlockId], claim_token: DateTime<Utc>) -> Result<Option<u64>, StorageError>;
-    async fn retire_composite_retry_effects(&self, tenant_id: &orch8_types::ids::TenantId, instance_id: InstanceId, block_ids: &[orch8_types::ids::BlockId], claim_token: DateTime<Utc>) -> Result<crate::ClaimedRead<Option<orch8_types::continuity::EffectReceipt>>, StorageError>;
+// InvariantStore implementation is in encrypting/invariant.rs
 
-        async fn delete_effect_receipts_for_blocks(&self, tenant_id: &orch8_types::ids::TenantId, instance_id: orch8_types::ids::InstanceId, block_ids: &[orch8_types::ids::BlockId]) -> Result<u64, StorageError>;
-        async fn retire_effect_attempts_for_blocks(&self, tenant_id: &orch8_types::ids::TenantId, instance_id: orch8_types::ids::InstanceId, block_ids: &[orch8_types::ids::BlockId]) -> Result<u64, StorageError>;
-        async fn get_effect_receipt(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity::EffectId) -> Result<Option<orch8_types::continuity::EffectReceipt>, StorageError>;
-        async fn cas_effect_receipt(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity::EffectId, expected_state: orch8_types::continuity::EffectState, next: &orch8_types::continuity::EffectReceipt) -> Result<bool, StorageError>;
-        async fn resolve_effect_with_provenance(&self, expected: &orch8_types::continuity::EffectReceipt, next: &orch8_types::continuity::EffectReceipt, entry: &orch8_types::continuity::ProvenanceEntry) -> Result<crate::effect_resolution::EffectResolutionCommit, StorageError>;
-        async fn dispatch_effect_receipt_owned(&self, tenant_id: &orch8_types::ids::TenantId, next: &orch8_types::continuity::EffectReceipt, fence: &crate::EffectDispatchFence, at_most_once: bool) -> Result<orch8_types::continuity::EffectDispatchOutcome, StorageError>;
-        async fn dispatch_effect_receipt_at_most_once(&self, tenant_id: &orch8_types::ids::TenantId, next: &orch8_types::continuity::EffectReceipt) -> Result<orch8_types::continuity::EffectDispatchOutcome, StorageError>;
-        async fn list_effect_receipts(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, limit: u32) -> Result<Vec<orch8_types::continuity::EffectReceipt>, StorageError>;
-        async fn list_unknown_effect_receipts(&self, tenant_id: &orch8_types::ids::TenantId, limit: u32, after: Option<(chrono::DateTime<chrono::Utc>, orch8_types::continuity::EffectId)>) -> Result<Vec<orch8_types::continuity::EffectReceipt>, StorageError>;
-        async fn collect_compensation_effects(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId) -> Result<Vec<crate::CompensationEffect>, StorageError>;
-        async fn summarize_effect_receipts(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId) -> Result<crate::EffectLedgerStatus, StorageError>;
-        async fn audit_effect_at_most_once(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, kind: orch8_types::continuity::EffectKind, candidate: Option<&orch8_types::continuity::EffectReceipt>) -> Result<crate::EffectAtMostOnceAudit, StorageError>;
-        async fn page_effect_receipts(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, after: Option<&crate::EffectReceiptCursor>, limit: u32) -> Result<crate::EffectReceiptPage, StorageError>;
-        async fn export_effect_attempts(&self, owner: &orch8_types::continuity::ContinuityExecution) -> Result<(Vec<orch8_types::continuity::CapsuleEffectBinding>, Vec<orch8_types::ids::BlockId>), StorageError>;
-        async fn load_effect_guards(&self, tenant: &orch8_types::ids::TenantId, continuity: orch8_types::continuity::ContinuityId, sequence: orch8_types::ids::SequenceId, version: i32, kind: Option<orch8_types::continuity::EffectKind>) -> Result<Vec<orch8_types::continuity_advanced::WorkflowInvariant>, StorageError>;
-        async fn append_provenance(&self, entry: &orch8_types::continuity::ProvenanceEntry) -> Result<(), StorageError>;
-        async fn commit_residency_evaluation(&self, record: &orch8_types::continuity_advanced::RecordedResidencyEvaluation) -> Result<bool, StorageError>;
-        async fn get_residency_evaluation(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, evaluation_id: uuid::Uuid) -> Result<Option<orch8_types::continuity_advanced::RecordedResidencyEvaluation>, StorageError>;
-        async fn list_residency_evaluations(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, before: Option<uuid::Uuid>, limit: u32) -> Result<Vec<orch8_types::continuity_advanced::ResidencyEvaluationSummary>, StorageError>;
-        async fn get_provenance_head(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId) -> Result<Option<orch8_types::continuity::ProvenanceEntry>, StorageError>;
-        async fn get_provenance_entry(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, entry_id: uuid::Uuid) -> Result<Option<orch8_types::continuity::ProvenanceEntry>, StorageError>;
-        async fn list_provenance(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, limit: u32) -> Result<Vec<orch8_types::continuity::ProvenanceEntry>, StorageError>;
-        async fn commit_federation_signature(&self, record: &orch8_types::continuity_advanced::RecordedFederationSignature) -> Result<bool, StorageError>;
-        async fn get_federation_signature(&self, tenant_id: &TenantId, continuity_id: orch8_types::continuity::ContinuityId, receipt_id: uuid::Uuid) -> Result<Option<orch8_types::continuity_advanced::RecordedFederationSignature>, StorageError>;
-        async fn commit_federation_acceptance(&self, record: &orch8_types::continuity_advanced::RecordedFederationAcceptance, replay_until: chrono::DateTime<chrono::Utc>) -> Result<bool, StorageError>;
-        async fn get_federation_acceptance(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, receipt_id: uuid::Uuid) -> Result<Option<orch8_types::continuity_advanced::RecordedFederationAcceptance>, StorageError>;
-        async fn accept_federation_message(&self, envelope: &orch8_types::continuity_advanced::FederationEnvelope, envelope_sha256: &str, accepted_at: chrono::DateTime<chrono::Utc>) -> Result<bool, StorageError>;
-        async fn upsert_federation_peer(&self, peer: &orch8_types::federation::FederationPeerRecord) -> Result<(), StorageError>;
-        async fn get_federation_peer(&self, tenant_id: &orch8_types::ids::TenantId, peer_id: orch8_types::continuity_advanced::FederationPeerId) -> Result<Option<orch8_types::federation::FederationPeerRecord>, StorageError>;
-        async fn list_federation_peers(&self, tenant_id: &orch8_types::ids::TenantId) -> Result<Vec<orch8_types::federation::FederationPeerRecord>, StorageError>;
-        async fn delete_federation_peer(&self, tenant_id: &orch8_types::ids::TenantId, peer_id: orch8_types::continuity_advanced::FederationPeerId) -> Result<bool, StorageError>;
-        // Call records carry the disclosed input and the remote result: both
-        // get the same at-rest protection as `context.data`.
-        async fn create_federation_call(&self, call: &orch8_types::federation::FederationCall) -> Result<bool, StorageError> {
-            let sealed = self.seal_federation_call(call)?;
-            self.inner.create_federation_call(&sealed).await
-        }
-        async fn create_federation_call_claimed(&self, call: &orch8_types::federation::FederationCall, claim_token: chrono::DateTime<chrono::Utc>) -> Result<Option<bool>, StorageError> {
-            let sealed = self.seal_federation_call(call)?;
-            self.inner.create_federation_call_claimed(&sealed, claim_token).await
-        }
-        async fn get_federation_call(&self, tenant_id: &orch8_types::ids::TenantId, call_id: Uuid) -> Result<Option<orch8_types::federation::FederationCall>, StorageError> {
-            match self.inner.get_federation_call(tenant_id, call_id).await? {
-                Some(call) => Ok(Some(self.open_federation_call(call)?)),
-                None => Ok(None),
-            }
-        }
-        async fn list_federation_call_locators(&self, tenant_id: &orch8_types::ids::TenantId, instance_id: orch8_types::ids::InstanceId, block_id: Option<&orch8_types::ids::BlockId>, after: Option<Uuid>, limit: u32) -> Result<Vec<orch8_types::federation::FederationCallLocator>, StorageError>;
-        async fn cas_federation_call(&self, expected_version: u64, next: &orch8_types::federation::FederationCall) -> Result<bool, StorageError> {
-            let sealed = self.seal_federation_call(next)?;
-            self.inner.cas_federation_call(expected_version, &sealed).await
-        }
-        async fn list_due_federation_calls(&self, now: DateTime<Utc>, limit: u32) -> Result<Vec<orch8_types::federation::FederationCall>, StorageError> {
-            self.inner
-                .list_due_federation_calls(now, limit)
-                .await?
-                .into_iter()
-                .map(|call| self.open_federation_call(call))
-                .collect()
-        }
-        async fn get_region_fence(&self) -> Result<Option<orch8_types::federation::RegionFence>, StorageError>;
-        async fn advance_region_fence(&self, expected_epoch: Option<u64>, next: &orch8_types::federation::RegionFence) -> Result<bool, StorageError>;
-        async fn save_incident_reproduction(&self, reproduction: &orch8_types::dlq::DlqIncidentReproduction) -> Result<(), StorageError>;
-        async fn list_incident_reproductions(&self, tenant_id: &orch8_types::ids::TenantId, fingerprint: &str, limit: u32) -> Result<Vec<orch8_types::dlq::DlqIncidentReproduction>, StorageError>;
-        async fn list_incident_reproductions_after(&self, tenant_id: &orch8_types::ids::TenantId, fingerprint: &str, after: orch8_types::continuity_advanced::IncidentCaseId, limit: u32) -> Result<Vec<orch8_types::dlq::DlqIncidentReproduction>, StorageError>;
-        async fn get_incident_reproduction(&self, tenant_id: &orch8_types::ids::TenantId, fingerprint: &str, id: orch8_types::continuity_advanced::IncidentCaseId) -> Result<Option<orch8_types::dlq::DlqIncidentReproduction>, StorageError>;
-        async fn create_continuation_grant(&self, grant: &orch8_types::continuity::ContinuationGrant) -> Result<(), StorageError>;
-        async fn get_continuation_grant(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity::ContinuationGrantId) -> Result<Option<orch8_types::continuity::ContinuationGrant>, StorageError>;
-        async fn consume_continuation_grant(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity::ContinuationGrantId, nonce_sha256: &str, now: chrono::DateTime<chrono::Utc>) -> Result<bool, StorageError>;
-        async fn cas_continuation_grant_state(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity::ContinuationGrantId, expected: orch8_types::continuity::ContinuationGrantState, next: &orch8_types::continuity::ContinuationGrant) -> Result<bool, StorageError>;
-        async fn save_placement_decision(&self, decision: &orch8_types::continuity::PlacementDecision) -> Result<(), StorageError>;
-        async fn get_placement_decision(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity::PlacementDecisionId) -> Result<Option<orch8_types::continuity::PlacementDecision>, StorageError>;
-        async fn create_continuity_stream(&self, stream: &orch8_types::continuity::ContinuityStream) -> Result<(), StorageError>;
-        async fn get_continuity_stream(&self, tenant_id: &orch8_types::ids::TenantId, stream_id: orch8_types::continuity::StreamId) -> Result<Option<orch8_types::continuity::ContinuityStream>, StorageError>;
-        async fn append_stream_frame(&self, frame: &orch8_types::continuity::StreamFrame) -> Result<bool, StorageError>;
-        async fn list_stream_frames(&self, tenant_id: &orch8_types::ids::TenantId, stream_id: orch8_types::continuity::StreamId, after_sequence: Option<u64>, now: chrono::DateTime<chrono::Utc>, limit: u32) -> Result<Vec<orch8_types::continuity::StreamFrame>, StorageError>;
-        async fn retract_stream_frames(&self, tenant_id: &orch8_types::ids::TenantId, stream_id: orch8_types::continuity::StreamId, epoch: orch8_types::continuity::ExecutionEpoch, after_sequence: u64) -> Result<u64, StorageError>;
-        async fn stage_migration_chunk(&self, tenant: &TenantId, digest: &str, index: u32, payload: &[u8]) -> Result<bool, StorageError> {
-            let sealed = self.encryptor.encrypt_bytes(payload).map_err(|error| StorageError::Encryption(error.to_string()))?;
-            self.inner.stage_migration_chunk(tenant, digest, index, &sealed).await
-        }
-        async fn read_migration_chunk(&self, tenant: &TenantId, digest: &str, index: u32) -> Result<Option<Vec<u8>>, StorageError> {
-            self.inner.read_migration_chunk(tenant, digest, index).await?.map(|sealed| {
-                self.encryptor.decrypt_bytes(&sealed).map_err(|error| StorageError::Encryption(error.to_string()))
-            }).transpose()
-        }
-        async fn clear_migration_chunks(&self, tenant: &TenantId, digest: &str) -> Result<(), StorageError>;
-        async fn complete_migration_upload(&self, receipt: &orch8_types::migration::StagedMigrationImportReceipt) -> Result<(), StorageError>;
-        async fn get_migration_upload_receipt(&self, tenant: &TenantId, digest: &str) -> Result<Option<orch8_types::migration::StagedMigrationImportReceipt>, StorageError>;
-        async fn save_live_migration(&self, record: &orch8_types::continuity_advanced::LiveMigrationRecord) -> Result<(), StorageError> {
-            let encrypted = self.encrypt_live_migration(record)?;
-            self.inner.save_live_migration(&encrypted).await
-        }
-        async fn get_live_migration(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity_advanced::MigrationPlanId) -> Result<Option<orch8_types::continuity_advanced::LiveMigrationRecord>, StorageError> {
-            self.inner
-                .get_live_migration(tenant_id, id)
-                .await?
-                .map(|record| self.decrypt_live_migration(record))
-                .transpose()
-        }
-        async fn list_live_migrations(&self, tenant_id: &TenantId, continuity_id: orch8_types::continuity::ContinuityId, before: Option<orch8_types::continuity_advanced::MigrationPlanId>, limit: u32) -> Result<Vec<orch8_types::continuity_advanced::LiveMigrationSummary>, StorageError>;
-        async fn cas_live_migration(&self, tenant_id: &orch8_types::ids::TenantId, expected: &orch8_types::continuity_advanced::LiveMigrationRecord, next: &orch8_types::continuity_advanced::LiveMigrationRecord) -> Result<bool, StorageError> {
-            let encrypted_expected = self.encrypt_live_migration(expected)?;
-            let encrypted_next = self.encrypt_live_migration(next)?;
-            self.inner
-                .cas_live_migration(tenant_id, &encrypted_expected, &encrypted_next)
-                .await
-        }
-        async fn commit_live_migration_transition(&self, transition: crate::LiveMigrationTransition<'_>) -> Result<bool, StorageError> {
-            let encrypted_expected = self.encrypt_live_migration(transition.expected_record)?;
-            let encrypted_next = self.encrypt_live_migration(transition.next_record)?;
-            let encrypted_context = self.encrypt_context(transition.checkpoint.instance_id, transition.next_context)?;
-            let mut encrypted_checkpoint = transition.checkpoint.clone();
-            encrypted_checkpoint.checkpoint_data =
-                self.encrypt_json_value(&transition.checkpoint.checkpoint_data)?;
-            self.inner
-                .commit_live_migration_transition(crate::LiveMigrationTransition {
-                    tenant_id: transition.tenant_id,
-                    expected_record: &encrypted_expected,
-                    next_record: &encrypted_next,
-                    expected_execution: transition.expected_execution,
-                    next_execution: transition.next_execution,
-                    expected_instance_state: transition.expected_instance_state,
-                    expected_instance_updated_at: transition.expected_instance_updated_at,
-                    expected_checkpoint_id: transition.expected_checkpoint_id,
-                    expected_source_fingerprint: transition.expected_source_fingerprint,
-                    expected_target_sequence: transition.expected_target_sequence,
-                    next_instance_state: transition.next_instance_state,
-                    next_fire_at: transition.next_fire_at,
-                    next_sequence_id: transition.next_sequence_id,
-                    next_context: encrypted_context.as_ref(),
-                    checkpoint: &encrypted_checkpoint,
-                    forbid_effects_epoch: transition.forbid_effects_epoch,
-                })
-                .await
-        }
-        async fn begin_compensation_run(&self, start: crate::CompensationStart<'_>) -> Result<bool, StorageError> {
-            let encrypted = self.encrypt_compensation_run(start.run)?;
-            self.inner.begin_compensation_run(crate::CompensationStart { run: &encrypted, ..start }).await
-        }
-        async fn create_compensation_run(&self, run: &orch8_types::continuity_advanced::CompensationRunRecord) -> Result<bool, StorageError> {
-            let encrypted = self.encrypt_compensation_run(run)?;
-            self.inner.create_compensation_run(&encrypted).await
-        }
-        async fn get_active_compensation_run(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId) -> Result<Option<orch8_types::continuity_advanced::CompensationRunRecord>, StorageError> {
-            self.inner.get_active_compensation_run(tenant_id, continuity_id).await?
-                .map(|run| self.decrypt_compensation_run(run)).transpose()
-        }
-        async fn get_compensation_run(&self, tenant_id: &orch8_types::ids::TenantId, id: orch8_types::continuity_advanced::CompensationRunId) -> Result<Option<orch8_types::continuity_advanced::CompensationRunRecord>, StorageError> {
-            self.inner
-                .get_compensation_run(tenant_id, id)
-                .await?
-                .map(|run| self.decrypt_compensation_run(run))
-                .transpose()
-        }
-        async fn cas_compensation_run(&self, tenant_id: &orch8_types::ids::TenantId, expected_version: u64, next: &orch8_types::continuity_advanced::CompensationRunRecord) -> Result<bool, StorageError> {
-            let encrypted = self.encrypt_compensation_run(next)?;
-            self.inner
-                .cas_compensation_run(tenant_id, expected_version, &encrypted)
-                .await
-        }
-    }
-}
-
-#[async_trait]
-impl crate::InvariantStore for EncryptingStorage {
-    async fn create_workflow_invariant(
-        &self,
-        invariant: &orch8_types::continuity_advanced::WorkflowInvariant,
-    ) -> Result<(), StorageError> {
-        self.inner.create_workflow_invariant(invariant).await
-    }
-
-    async fn list_effect_commit_guards(
-        &self,
-        tenant_id: &TenantId,
-        sequence_id: orch8_types::ids::SequenceId,
-        sequence_version: i32,
-        kind: orch8_types::continuity::EffectKind,
-        limit: u32,
-    ) -> Result<Vec<orch8_types::continuity_advanced::WorkflowInvariant>, StorageError> {
-        self.inner
-            .list_effect_commit_guards(tenant_id, sequence_id, sequence_version, kind, limit)
-            .await
-    }
-
-    async fn list_workflow_invariants(
-        &self,
-        tenant_id: &orch8_types::ids::TenantId,
-        sequence_id: orch8_types::ids::SequenceId,
-        sequence_version: i32,
-        limit: u32,
-    ) -> Result<Vec<orch8_types::continuity_advanced::WorkflowInvariant>, StorageError> {
-        self.inner
-            .list_workflow_invariants(tenant_id, sequence_id, sequence_version, limit)
-            .await
-    }
-
-    async fn get_enabled_workflow_invariant(
-        &self,
-        tenant_id: &orch8_types::ids::TenantId,
-        sequence_id: orch8_types::ids::SequenceId,
-        sequence_version: i32,
-        id: orch8_types::continuity_advanced::InvariantId,
-    ) -> Result<Option<orch8_types::continuity_advanced::WorkflowInvariant>, StorageError> {
-        self.inner
-            .get_enabled_workflow_invariant(tenant_id, sequence_id, sequence_version, id)
-            .await
-    }
-
-    async fn append_invariant_result(
-        &self,
-        tenant_id: &orch8_types::ids::TenantId,
-        result: &orch8_types::continuity_advanced::InvariantResult,
-    ) -> Result<bool, StorageError> {
-        self.inner.append_invariant_result(tenant_id, result).await
-    }
-
-    async fn list_invariant_results(
-        &self,
-        tenant_id: &orch8_types::ids::TenantId,
-        continuity_id: orch8_types::continuity::ContinuityId,
-        limit: u32,
-    ) -> Result<Vec<orch8_types::continuity_advanced::InvariantResult>, StorageError> {
-        self.inner
-            .list_invariant_results(tenant_id, continuity_id, limit)
-            .await
-    }
-
-    async fn get_invariant_result(
-        &self,
-        tenant_id: &orch8_types::ids::TenantId,
-        continuity_id: orch8_types::continuity::ContinuityId,
-        id: orch8_types::continuity_advanced::InvariantResultId,
-    ) -> Result<Option<orch8_types::continuity_advanced::InvariantResult>, StorageError> {
-        self.inner
-            .get_invariant_result(tenant_id, continuity_id, id)
-            .await
-    }
-
-    async fn save_what_if_run(
-        &self,
-        run: &orch8_types::continuity_advanced::WhatIfRunRecord,
-    ) -> Result<(), StorageError> {
-        let encrypted = self.encrypt_what_if_run(run)?;
-        self.inner.save_what_if_run(&encrypted).await
-    }
-
-    async fn list_what_if_runs(
-        &self,
-        tenant_id: &orch8_types::ids::TenantId,
-        continuity_id: orch8_types::continuity::ContinuityId,
-        limit: u32,
-    ) -> Result<Vec<orch8_types::continuity_advanced::WhatIfRunRecord>, StorageError> {
-        self.inner
-            .list_what_if_runs(tenant_id, continuity_id, limit)
-            .await?
-            .into_iter()
-            .map(|run| self.decrypt_what_if_run(run))
-            .collect()
-    }
-}
-
-passthrough_impl! {
-    impl crate::EvaluationStore for EncryptingStorage {
-        async fn append_evaluation_score(&self, score: &orch8_types::continuity_advanced::EvaluationScore) -> Result<bool, StorageError>;
-        async fn list_evaluation_scores(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, limit: u32) -> Result<Vec<orch8_types::continuity_advanced::EvaluationScore>, StorageError>;
-    }
-}
+// EvaluationStore implementation is in encrypting/evaluation.rs
 
 passthrough_impl! {
     impl crate::AttentionStore for EncryptingStorage {
@@ -1387,6 +1106,83 @@ passthrough_impl! {
 
 passthrough_impl! {
     impl crate::InstanceStore for EncryptingStorage {
+    async fn begin_flat_run(&self) -> Result<Option<Box<dyn crate::flat_step::FlatRun>>, StorageError> {
+        flat_step::begin(self).await
+    }
+
+    async fn next_scheduler_deadline(&self, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, StorageError> {
+        self.inner.next_scheduler_deadline(now).await
+    }
+
+    async fn require_release_activation(&self) -> Result<(), StorageError> { self.inner.require_release_activation().await }
+    async fn activate_release(&self) -> Result<(), StorageError> { self.inner.activate_release().await }
+
+    async fn get_current_await(
+        &self, tenant: &TenantId, instance: InstanceId, block: &BlockId,
+    ) -> Result<Option<orch8_types::await_record::AwaitRecord>, StorageError> {
+        self.inner.get_current_await(tenant, instance, block).await
+    }
+
+    async fn subscribe_scheduler_wakes(
+        &self,
+    ) -> Result<Option<Box<dyn crate::scheduler_wake::SchedulerWakeSubscription>>, StorageError> {
+        self.inner.subscribe_scheduler_wakes().await
+    }
+
+    async fn apply_instance_tx(&self, command: &orch8_types::instance_tx::InstanceTx) -> Result<orch8_types::instance_tx::InstanceTxResult, StorageError> {
+        use orch8_types::instance_tx::InstanceChange;
+        let fingerprint = crate::instance_tx::fingerprint(command)?;
+        let mut encoded = command.clone();
+        // A sealed context cannot be merged inside raw SQL. Transform key merges
+        // into one guarded encrypted context replacement, never an unguarded RMW.
+        if command.changes.iter().any(|change| matches!(change, InstanceChange::MergeContextData { .. })) {
+            let snapshot = self.get_instance(command.instance_id).await?.ok_or_else(|| StorageError::NotFound { entity: "instance", id: command.instance_id.to_string() })?;
+            encoded.expected_updated_at = command.expected_updated_at.or(Some(snapshot.updated_at));
+            let mut context = snapshot.context;
+            for change in &mut encoded.changes {
+                match change {
+                    InstanceChange::Context(value) | InstanceChange::Resume { context: value, .. } => { context = value.clone(); }
+                    InstanceChange::MergeContextData { key, value } => {
+                        if !context.data.is_object() { context.data = serde_json::json!({}); }
+                        context.data[key.as_str()] = value.clone();
+                        *change = InstanceChange::Context(context.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for change in &mut encoded.changes {
+            match change {
+                InstanceChange::Context(context) => self.encrypt_context_mut(command.instance_id, context)?,
+                InstanceChange::Output(output) => *output = self.encrypt_block_output(output)?.into_owned(),
+                InstanceChange::Resume { context, signals, .. } => {
+                    self.encrypt_context_mut(command.instance_id, context)?;
+                    for signal in signals { *signal = self.encrypt_signal(signal)?.into_owned(); }
+                }
+                InstanceChange::Audit(entry) => *entry = self.seal_audit(entry)?,
+                InstanceChange::Webhooks(entries) => { for entry in entries { *entry = self.seal_webhook(entry)?; } },
+                InstanceChange::State { .. } | InstanceChange::Deadlines(_) | InstanceChange::Await(_) | InstanceChange::CompleteNode(_) | InstanceChange::RetryFailed { .. } => {},
+                InstanceChange::MergeContextData { .. } => return Err(StorageError::Constraint("unprepared encrypted context merge".into())),
+            }
+        }
+        let aad = format!("instance-events:{}:{}:{}", command.tenant_id, command.instance_id, command.operation_id);
+        for (_, payload) in &mut encoded.events {
+            *payload = self.encryptor.encrypt_value_with_aad(payload, aad.as_bytes()).map_err(|error| StorageError::Encryption(error.to_string()))?;
+        }
+        self.inner.apply_encoded_instance_tx(&encoded, &fingerprint).await
+    }
+    async fn list_instance_events(&self, tenant: &TenantId, id: InstanceId, after: u64, limit: u32) -> Result<Vec<orch8_types::instance_tx::InstanceEvent>, StorageError> {
+        let mut events = self.inner.list_instance_events(tenant, id, after, limit).await?;
+        for event in &mut events {
+            let aad = format!("instance-events:{}:{}:{}", event.tenant_id, event.instance_id, event.operation_id);
+            // Compatibility bridge events contain routing metadata only; logical
+            // application payloads emitted by InstanceTx remain authenticated ciphertext.
+            if FieldEncryptor::is_encrypted(&event.payload) {
+                event.payload = self.encryptor.decrypt_value_with_aad(&event.payload, aad.as_bytes()).map_err(|error| StorageError::Encryption(error.to_string()))?;
+            }
+        }
+        Ok(events)
+    }
     async fn restore_instance_snapshot(&self, snapshot: &crate::restore::InstanceSnapshot) -> Result<bool, StorageError> {
         snapshot.checked_nodes()?;
         self.inner.restore_instance_snapshot(&self.encrypt_snapshot(snapshot).await?).await
@@ -1627,6 +1423,54 @@ passthrough_impl! {
 
     async fn merge_instance_metadata(&self, id: InstanceId, patch: &serde_json::Value) -> Result<(), StorageError>;
 
+    async fn next_recoverable_work_at(&self, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, StorageError> { self.inner.next_recoverable_work_at(now).await }
+    async fn claim_terminal_intents(&self, now: DateTime<Utc>, lease_until: DateTime<Utc>, limit: u32) -> Result<Vec<orch8_types::terminal::TerminalClaim>, StorageError> {
+        let claims = self.inner.claim_terminal_intents(now, lease_until, limit).await?;
+        let mut prepared = Vec::with_capacity(claims.len());
+        for mut claim in claims {
+            match self.prepare_terminal_claim(&mut claim).await {
+                Ok(()) => prepared.push(claim),
+                Err(error) => {
+                    let retryable = error.is_transient();
+                    let retry_at = retryable.then(|| now + chrono::Duration::seconds(30));
+                    // Native leases already committed. Settle only this failed
+                    // policy and always return unrelated healthy claims.
+                    if self.inner.settle_terminal_intent(&claim, !retryable, retry_at).await.is_err() {
+                        tracing::warn!(instance_id=%claim.instance_id, policy=claim.policy.as_str(), "failed terminal preparation could not be settled; original bounded lease retained");
+                    }
+                    tracing::warn!(instance_id=%claim.instance_id, policy=claim.policy.as_str(), retryable, "terminal preparation isolated an unusable frozen payload");
+                }
+            }
+        }
+        Ok(prepared)
+    }
+
+    async fn load_encoded_terminal_payloads(&self, claim: &orch8_types::terminal::TerminalClaim, ref_keys: &[String]) -> Result<Vec<orch8_types::terminal::TerminalExternalizedPayload>, StorageError> {
+        self.inner.load_encoded_terminal_payloads(claim, ref_keys).await
+    }
+    async fn reconcile_terminal_claim(&self, claim: &orch8_types::terminal::TerminalClaim, retry_at: DateTime<Utc>) -> Result<bool, StorageError> {
+        self.inner.reconcile_terminal_claim(claim, retry_at).await
+    }
+    async fn terminal_claim_is_current(&self, claim: &orch8_types::terminal::TerminalClaim) -> Result<bool, StorageError> { self.inner.terminal_claim_is_current(claim).await }
+    async fn begin_terminal_dispatch(&self, claim: &orch8_types::terminal::TerminalClaim, step: &str) -> Result<orch8_types::terminal::TerminalDispatch, StorageError> { self.inner.begin_terminal_dispatch(claim, step).await }
+    async fn complete_terminal_dispatch(&self, claim: &orch8_types::terminal::TerminalClaim, step: &str, output: Option<&orch8_types::output::BlockOutput>) -> Result<bool, StorageError> {
+        let encoded = output.map(|value| self.encrypt_block_output(value)).transpose()?;
+        self.inner.complete_terminal_dispatch(claim, step, encoded.as_deref()).await
+    }
+    async fn enqueue_terminal_webhooks(&self, claim: &orch8_types::terminal::TerminalClaim, entries: &[orch8_types::webhook_outbox::WebhookOutboxEntry]) -> Result<bool, StorageError> {
+        let encoded = entries.iter().map(|entry| self.seal_webhook(entry)).collect::<Result<Vec<_>,_>>()?;
+        self.inner.enqueue_terminal_webhooks(claim, &encoded).await
+    }
+    async fn settle_terminal_intent(&self, claim: &orch8_types::terminal::TerminalClaim, ambiguous: bool, retry_at: Option<DateTime<Utc>>) -> Result<bool, StorageError> { self.inner.settle_terminal_intent(claim, ambiguous, retry_at).await }
+    async fn list_due_waiting_deadlines(&self, now: DateTime<Utc>, after: Option<&orch8_types::deadline::DeadlineCursor>, limit: u32) -> Result<Vec<orch8_types::deadline::DueDeadline>, StorageError> {
+        let mut due = self.inner.list_due_waiting_deadlines(now, after, limit).await?;
+        for item in &mut due { self.decrypt_instance(&mut item.instance)?; }
+        Ok(due)
+    }
+    async fn replace_waiting_deadlines(&self, id: InstanceId, tenant: &TenantId, expected_updated_at: DateTime<Utc>, registrations: &[orch8_types::deadline::DeadlineRegistration]) -> Result<bool, StorageError> {
+        self.inner.replace_waiting_deadlines(id, tenant, expected_updated_at, registrations).await
+    }
+
     async fn list_instances(
         &self,
         filter: &orch8_types::filter::InstanceFilter,
@@ -1785,9 +1629,18 @@ passthrough_impl! {
     async fn batch_reschedule_instances(&self, ids: &[InstanceId], fire_at: DateTime<Utc>) -> Result<(), StorageError>;
     async fn conditional_update_instance_state(&self, id: InstanceId, expected_state: orch8_types::instance::InstanceState, new_state: orch8_types::instance::InstanceState, next_fire_at: Option<DateTime<Utc>>) -> Result<bool, StorageError>;
     async fn conditional_update_claimed_instance_state(&self, id: InstanceId, claimed_at: DateTime<Utc>, expected_state: orch8_types::instance::InstanceState, new_state: orch8_types::instance::InstanceState, next_fire_at: Option<DateTime<Utc>>) -> Result<bool, StorageError>;
-    async fn commit_lifecycle_transition(&self, transition: crate::LifecycleTransition<'_>) -> Result<bool, StorageError>;
-    async fn conditional_update_instance_state_with_outbox(&self, id: InstanceId, expected_state: orch8_types::instance::InstanceState, new_state: orch8_types::instance::InstanceState, next_fire_at: Option<DateTime<Utc>>, entries: &[orch8_types::webhook_outbox::WebhookOutboxEntry]) -> Result<bool, StorageError>;
-    async fn conditional_update_claimed_instance_state_with_outbox(&self, id: InstanceId, claimed_at: DateTime<Utc>, expected_state: orch8_types::instance::InstanceState, new_state: orch8_types::instance::InstanceState, next_fire_at: Option<DateTime<Utc>>, entries: &[orch8_types::webhook_outbox::WebhookOutboxEntry]) -> Result<bool, StorageError>;
+    async fn commit_lifecycle_transition(&self, transition: crate::LifecycleTransition<'_>) -> Result<bool, StorageError> {
+        let entries = transition.webhooks.iter().map(|entry| self.seal_webhook(entry)).collect::<Result<Vec<_>, _>>()?;
+        self.inner.commit_lifecycle_transition(crate::LifecycleTransition { webhooks: &entries, ..transition }).await
+    }
+    async fn conditional_update_instance_state_with_outbox(&self, id: InstanceId, expected_state: orch8_types::instance::InstanceState, new_state: orch8_types::instance::InstanceState, next_fire_at: Option<DateTime<Utc>>, entries: &[orch8_types::webhook_outbox::WebhookOutboxEntry]) -> Result<bool, StorageError> {
+        let encoded = entries.iter().map(|entry| self.seal_webhook(entry)).collect::<Result<Vec<_>, _>>()?;
+        self.inner.conditional_update_instance_state_with_outbox(id, expected_state, new_state, next_fire_at, &encoded).await
+    }
+    async fn conditional_update_claimed_instance_state_with_outbox(&self, id: InstanceId, claimed_at: DateTime<Utc>, expected_state: orch8_types::instance::InstanceState, new_state: orch8_types::instance::InstanceState, next_fire_at: Option<DateTime<Utc>>, entries: &[orch8_types::webhook_outbox::WebhookOutboxEntry]) -> Result<bool, StorageError> {
+        let encoded = entries.iter().map(|entry| self.seal_webhook(entry)).collect::<Result<Vec<_>, _>>()?;
+        self.inner.conditional_update_claimed_instance_state_with_outbox(id, claimed_at, expected_state, new_state, next_fire_at, &encoded).await
+    }
     async fn update_instance_sequence(&self, id: InstanceId, new_sequence_id: orch8_types::ids::SequenceId) -> Result<(), StorageError>;
     async fn count_instances(&self, filter: &orch8_types::filter::InstanceFilter) -> Result<u64, StorageError>;
     async fn any_instance_in_state(&self, state: orch8_types::instance::InstanceState) -> Result<bool, StorageError>;
@@ -1800,6 +1653,7 @@ passthrough_impl! {
     // Pass-through: the counter lives in `context.runtime`, which is never
     // encrypted (only `context.data` is), so the inner backend's atomic
     // increment is correct as-is.
+    async fn increment_total_steps_claimed(&self, tenant_id: &TenantId, id: InstanceId, claim_token: DateTime<Utc>) -> Result<Option<u32>, StorageError>;
     async fn increment_total_steps(&self, id: InstanceId) -> Result<u32, StorageError>;
     async fn update_instance_current_step_started_at(&self, id: InstanceId, ts: DateTime<Utc>) -> Result<(), StorageError>;
     async fn count_running_by_concurrency_key(&self, tenant_id: &str, concurrency_key: &str) -> Result<i64, StorageError>;
@@ -2207,6 +2061,24 @@ passthrough_impl! {
 // Sub-trait 6: WorkerStore -- pure pass-through
 // ============================================================================
 
+impl EncryptingStorage {
+    async fn forward_worker_resolution(
+        &self,
+        resolution: &orch8_types::worker::WorkerTaskResolution,
+        evidence: &crate::worker_resolution::WorkerResolutionEvidence,
+    ) -> Result<bool, StorageError> {
+        if evidence.report.is_some() {
+            self.inner
+                .resolve_reported_worker_task(resolution, evidence)
+                .await
+        } else {
+            self.inner
+                .resolve_worker_task_with_evidence(resolution, evidence)
+                .await
+        }
+    }
+}
+
 passthrough_impl! {
     impl crate::WorkerStore for EncryptingStorage {
     async fn claim_worker_tasks_with_transport(&self,request:&crate::worker_claim::WorkerClaimRequest)->Result<crate::worker_claim::WorkerClaimBatch,StorageError> {
@@ -2355,6 +2227,30 @@ passthrough_impl! {
             .map_err(|error| StorageError::Encryption(error.to_string()))?;
         self.inner.apply_worker_outcome_integration(&sealed).await
     }
+    async fn accept_reported_worker_completion(&self,task_id:Uuid,claim:&orch8_types::worker::WorkerClaim,completion:&crate::worker_outcome::WorkerCompletion)->Result<bool,StorageError>{
+        if completion.report.is_none(){return Err(crate::worker_report::invalid());}
+        self.accept_worker_completion(task_id,claim,completion).await
+    }
+    async fn resolve_reported_worker_task(&self,resolution:&orch8_types::worker::WorkerTaskResolution,evidence:&crate::worker_resolution::WorkerResolutionEvidence)->Result<bool,StorageError>{
+        if evidence.report.is_none(){return Err(crate::worker_report::invalid());}
+        self.resolve_worker_task_with_evidence(resolution,evidence).await
+    }
+    async fn claim_worker_reports(&self,now:DateTime<Utc>,lease_until:DateTime<Utc>,task:Option<Uuid>,limit:u32)->Result<Vec<crate::worker_report::WorkerReportClaim>,StorageError>{
+        let mut claims=self.inner.claim_worker_reports(now,lease_until,task,limit).await?;
+        for claim in &mut claims{claim.report.payload=self.decrypt_json_value(&claim.report.payload)?;}
+        Ok(claims)
+    }
+    async fn apply_worker_report(&self,application:&crate::worker_report::WorkerReportApplication)->Result<bool,StorageError>{
+        application.validate()?;
+        let mut sealed=application.clone();
+        for log in &mut sealed.logs{log.message=self.encrypt_string_field(&log.message)?;}
+        if let Some(audit)=&mut sealed.audit{audit.details=self.encrypt_json_value(&audit.details)?;}
+        self.inner.apply_worker_report(&sealed).await
+    }
+    async fn worker_report_current(&self,claim:&crate::worker_report::WorkerReportClaim)->Result<bool,StorageError>;
+    async fn worker_report_accounted(&self,claim:&crate::worker_report::WorkerReportClaim)->Result<bool,StorageError>;
+    async fn commit_worker_report_accounting(&self,claim:&crate::worker_report::WorkerReportClaim,change:Option<&crate::worker_report::WorkerBreakerChange>)->Result<bool,StorageError>;
+    async fn ack_worker_report(&self,claim:&crate::worker_report::WorkerReportClaim)->Result<bool,StorageError>;
     async fn accept_worker_completion(
         &self, task_id: Uuid, claim: &orch8_types::worker::WorkerClaim,
         completion: &crate::worker_outcome::WorkerCompletion,
@@ -2370,6 +2266,10 @@ passthrough_impl! {
                 .map_err(|error|StorageError::Encryption(error.to_string()))?
         };
         let mut sealed=completion.with_stored_output(output);
+        if let Some(report) = &mut sealed.report {
+            report.payload = self.encryptor.encrypt_value(&report.payload).map_err(|error|StorageError::Encryption(error.to_string()))?;
+        }
+
         if let Some(delegation) = &completion.delegation {
             let body = if completion.stored_sealed {
                 self.encrypt_json_value(&delegation.body)?
@@ -2379,7 +2279,11 @@ passthrough_impl! {
             };
             sealed.delegation = Some(delegation.with_stored_body(body));
         }
-        self.inner.accept_worker_completion(task_id, claim, &sealed).await
+        if sealed.report.is_some() {
+            self.inner.accept_reported_worker_completion(task_id, claim, &sealed).await
+        } else {
+            self.inner.accept_worker_completion(task_id, claim, &sealed).await
+        }
     }
     async fn fail_worker_task(&self, task_id: Uuid, claim: &orch8_types::worker::WorkerClaim, message: &str, retryable: bool) -> Result<bool, StorageError>;
     async fn heartbeat_worker_task(&self, task_id: Uuid, claim: &orch8_types::worker::WorkerClaim) -> Result<bool, StorageError>;
@@ -2507,7 +2411,11 @@ passthrough_impl! {
         let body=if evidence.sealed {self.encrypt_json_value(&evidence.reason)?} else {
             self.encryptor.encrypt_value(&evidence.reason).map_err(|e|StorageError::Encryption(e.to_string()))?
         };
-        let evidence=evidence.with_stored_reason(body);
+        let mut evidence=evidence.with_stored_reason(body);
+        if let Some(report) = &mut evidence.report {
+            report.payload=self.encryptor.encrypt_value(&report.payload).map_err(|error|StorageError::Encryption(error.to_string()))?;
+        }
+
 
         if let Action::Retry {
             retry_task,
@@ -2524,7 +2432,7 @@ passthrough_impl! {
                 node_id: *node_id,
                 fire_at: *fire_at,
             };
-            return self.inner.resolve_worker_task_with_evidence(&sealed,&evidence).await;
+            return self.forward_worker_resolution(&sealed,&evidence).await;
         }
         if let Action::FailNode { failure_output: Some(output), node_id, fire_at } = &resolution.action {
             let mut sealed = resolution.clone();
@@ -2533,9 +2441,9 @@ passthrough_impl! {
                 node_id: *node_id,
                 fire_at: *fire_at,
             };
-            return self.inner.resolve_worker_task_with_evidence(&sealed,&evidence).await;
+            return self.forward_worker_resolution(&sealed,&evidence).await;
         }
-        self.inner.resolve_worker_task_with_evidence(resolution,&evidence).await
+        self.forward_worker_resolution(resolution,&evidence).await
     }
     async fn cancel_worker_tasks_for_blocks_claimed(&self, instance_id: InstanceId, block_ids: &[String], claim_token: DateTime<Utc>) -> Result<Option<u64>, StorageError>;
 
@@ -2621,14 +2529,24 @@ passthrough_impl! {
     async fn upsert_worker_registration(&self, registration: &orch8_types::worker::WorkerRegistration) -> Result<(), StorageError>;
     async fn list_worker_registrations(&self, seen_within_secs: Option<i64>) -> Result<Vec<orch8_types::worker::WorkerRegistration>, StorageError>;
     async fn claimed_task_counts_by_worker(&self, tenant_id: Option<&orch8_types::TenantId>) -> Result<Vec<(String, i64)>, StorageError>;
-    async fn park_webhook(&self, entry: &orch8_types::webhook_outbox::WebhookOutboxEntry) -> Result<(), StorageError>;
-    async fn list_webhook_outbox(&self, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError>;
-    async fn get_webhook_outbox(&self, id: Uuid) -> Result<Option<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError>;
+    async fn park_webhook(&self, entry: &orch8_types::webhook_outbox::WebhookOutboxEntry) -> Result<(), StorageError> {
+        let encoded = self.seal_webhook(entry)?; self.inner.park_webhook(&encoded).await
+    }
+    async fn list_webhook_outbox(&self, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError> {
+        self.inner.list_webhook_outbox(limit).await?.into_iter().map(|entry| self.open_webhook(entry)).collect()
+    }
+    async fn get_webhook_outbox(&self, id: Uuid) -> Result<Option<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError> {
+        self.inner.get_webhook_outbox(id).await?.map(|entry| self.open_webhook(entry)).transpose()
+    }
     async fn parked_webhook_inventory_page(&self, after: Option<Uuid>, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::ParkedWebhookSummary>, StorageError>;
-    async fn list_parked_webhooks_for_delivery(&self, delivery_id: Uuid, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError>;
+    async fn list_parked_webhooks_for_delivery(&self, delivery_id: Uuid, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError> {
+        self.inner.list_parked_webhooks_for_delivery(delivery_id, limit).await?.into_iter().map(|entry| self.open_webhook(entry)).collect()
+    }
     async fn discard_parked_webhook_outbox(&self, id: Uuid) -> Result<bool, StorageError>;
     async fn delete_webhook_outbox(&self, id: Uuid) -> Result<(), StorageError>;
-    async fn claim_due_webhook_outbox(&self, now: DateTime<Utc>, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError>;
+    async fn claim_due_webhook_outbox(&self, now: DateTime<Utc>, limit: u32) -> Result<Vec<orch8_types::webhook_outbox::WebhookOutboxEntry>, StorageError> {
+        self.inner.claim_due_webhook_outbox(now, limit).await?.into_iter().map(|entry| self.open_webhook(entry)).collect()
+    }
     async fn claim_webhook_outbox_row(&self, id: Uuid, claimed_at: DateTime<Utc>) -> Result<bool, StorageError>;
     async fn fail_webhook_outbox_attempt(&self, id: Uuid, last_error: &str, next_attempt_at: Option<DateTime<Utc>>) -> Result<(), StorageError>;
     async fn fail_webhook_outbox_attempt_fenced(&self, id: Uuid, claimed_at: DateTime<Utc>, last_error: &str, next_attempt_at: Option<DateTime<Utc>>) -> Result<bool, StorageError>;
@@ -3021,11 +2939,19 @@ passthrough_impl! {
     async fn delete_circuit_breaker(&self, tenant_id: &orch8_types::ids::TenantId, handler: &str) -> Result<(), StorageError>;
 
     // --- Audit Log (pass-through) ---
-    async fn append_audit_log(&self, entry: &orch8_types::audit::AuditLogEntry) -> Result<(), StorageError>;
+    async fn append_audit_log(&self, entry: &orch8_types::audit::AuditLogEntry) -> Result<(), StorageError> {
+        let encoded = self.seal_audit(entry)?; self.inner.append_audit_log(&encoded).await
+    }
     async fn get_bounded_workbench_events(&self, instance: InstanceId, tenant: &orch8_types::ids::TenantId, after: Option<crate::workbench::EventKey>, limit: u32) -> Result<Option<Vec<crate::workbench::EventRow>>, StorageError>;
-    async fn list_audit_log(&self, instance_id: InstanceId, limit: u32) -> Result<Vec<orch8_types::audit::AuditLogEntry>, StorageError>;
-    async fn list_audit_log_by_tenant(&self, tenant_id: &orch8_types::ids::TenantId, limit: u32) -> Result<Vec<orch8_types::audit::AuditLogEntry>, StorageError>;
-    async fn list_tenant_changes(&self, tenant_id: &orch8_types::ids::TenantId, after: Option<orch8_types::audit::ChangeCursor>, limit: u32) -> Result<Vec<orch8_types::audit::AuditLogEntry>, StorageError>;
+    async fn list_audit_log(&self, instance_id: InstanceId, limit: u32) -> Result<Vec<orch8_types::audit::AuditLogEntry>, StorageError> {
+        self.inner.list_audit_log(instance_id, limit).await?.into_iter().map(|entry| self.open_audit(entry)).collect()
+    }
+    async fn list_audit_log_by_tenant(&self, tenant_id: &orch8_types::ids::TenantId, limit: u32) -> Result<Vec<orch8_types::audit::AuditLogEntry>, StorageError> {
+        self.inner.list_audit_log_by_tenant(tenant_id, limit).await?.into_iter().map(|entry| self.open_audit(entry)).collect()
+    }
+    async fn list_tenant_changes(&self, tenant_id: &orch8_types::ids::TenantId, after: Option<orch8_types::audit::ChangeCursor>, limit: u32) -> Result<Vec<orch8_types::audit::AuditLogEntry>, StorageError> {
+        self.inner.list_tenant_changes(tenant_id, after, limit).await?.into_iter().map(|entry| self.open_audit(entry)).collect()
+    }
 
     // --- Rollback policies (pass-through) ---
     async fn create_rollback_policy(&self, tenant_id: &str, sequence_name: &str, error_rate_threshold: f64, time_window_secs: i32, cooldown_secs: Option<i32>, confirmation_window_secs: Option<i32>, webhook_url: Option<&str>) -> Result<(), StorageError>;
@@ -3069,507 +2995,9 @@ passthrough_impl! {
 // Sub-trait 10: ResourceStore -- pure pass-through
 // ============================================================================
 
-passthrough_impl! {
-    impl crate::ResourceStore for EncryptingStorage {
-    // --- Artifacts ---
-    // Artifact bytes are encrypted at rest (AES-256-GCM) in this wrapper before
-    // they reach the object store, so blobs get the same protection as context
-    // and credentials — independent of bucket-level SSE (which may be off, or
-    // absent entirely on the local-filesystem backend).
-    //
-    // Encrypted blobs are framed with [`ARTIFACT_ENC_MAGIC`] so reads are
-    // self-describing: a blob written *before* encryption was enabled (no magic)
-    // is returned as-is rather than failing to decrypt. This makes turning the
-    // encryption key on non-destructive for any pre-existing plaintext blobs.
-    fn artifacts_enabled(&self) -> bool {
-        self.inner.artifacts_enabled()
-    }
+// ResourceStore implementation is in encrypting/resource.rs
 
-    async fn put_artifact(
-        &self,
-        instance_id: InstanceId,
-        content_type: &str,
-        bytes: bytes::Bytes,
-    ) -> Result<orch8_types::artifact::ArtifactRef, StorageError> {
-        let plaintext_len = bytes.len() as u64;
-        let ciphertext = self
-            .encryptor
-            .encrypt_bytes(&bytes)
-            .map_err(|e| StorageError::Backend(format!("artifact encrypt: {e}")))?;
-        let mut framed = Vec::with_capacity(ARTIFACT_ENC_MAGIC.len() + ciphertext.len());
-        framed.extend_from_slice(ARTIFACT_ENC_MAGIC);
-        framed.extend_from_slice(&ciphertext);
-        let mut aref = self
-            .inner
-            .put_artifact(instance_id, content_type, bytes::Bytes::from(framed))
-            .await?;
-        // Report the *plaintext* size, not the on-disk ciphertext size, so the
-        // ref the caller sees matches the bytes they put in.
-        aref.size = plaintext_len;
-        Ok(aref)
-    }
-    async fn put_artifact_with_id(
-        &self,
-        instance_id: InstanceId,
-        artifact_id: Uuid,
-        content_type: &str,
-        bytes: bytes::Bytes,
-    ) -> Result<orch8_types::artifact::ArtifactRef, StorageError> {
-        let key = format!("{instance_id}/{artifact_id}");
-        if let Some(existing) = self.get_artifact(&key).await? {
-            if existing != bytes {
-                return Err(StorageError::Conflict(format!(
-                    "artifact upload id {artifact_id} already contains different bytes"
-                )));
-            }
-            return Ok(orch8_types::artifact::ArtifactRef {
-                id: artifact_id.to_string(),
-                instance_id: instance_id.to_string(),
-                key: key.clone(),
-                content_type: content_type.to_string(),
-                size: bytes.len() as u64,
-                uri: format!("artifact://{key}"),
-            });
-        }
-        let plaintext_len = bytes.len() as u64;
-        let ciphertext = self
-            .encryptor
-            .encrypt_bytes(&bytes)
-            .map_err(|e| StorageError::Backend(format!("artifact encrypt: {e}")))?;
-        let mut framed = Vec::with_capacity(ARTIFACT_ENC_MAGIC.len() + ciphertext.len());
-        framed.extend_from_slice(ARTIFACT_ENC_MAGIC);
-        framed.extend_from_slice(&ciphertext);
-        match self
-            .inner
-            .put_artifact_with_id(
-                instance_id,
-                artifact_id,
-                content_type,
-                bytes::Bytes::from(framed),
-            )
-            .await
-        {
-            Ok(mut artifact) => {
-                artifact.size = plaintext_len;
-                Ok(artifact)
-            }
-            Err(StorageError::Conflict(_)) => {
-                let existing = self.get_artifact(&key).await?.ok_or_else(|| {
-                    StorageError::Conflict(format!("artifact upload id {artifact_id} raced"))
-                })?;
-                if existing != bytes {
-                    return Err(StorageError::Conflict(format!(
-                        "artifact upload id {artifact_id} already contains different bytes"
-                    )));
-                }
-                Ok(orch8_types::artifact::ArtifactRef {
-                    id: artifact_id.to_string(),
-                    instance_id: instance_id.to_string(),
-                    key: key.clone(),
-                    content_type: content_type.to_string(),
-                    size: plaintext_len,
-                    uri: format!("artifact://{key}"),
-                })
-            }
-            Err(error) => Err(error),
-        }
-    }
-    async fn get_artifact(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
-        match self.inner.get_artifact(key).await? {
-            Some(blob) => match blob.strip_prefix(ARTIFACT_ENC_MAGIC) {
-                // Encrypted by this wrapper → decrypt.
-                Some(ciphertext) => {
-                    let plain = self
-                        .encryptor
-                        .decrypt_bytes(ciphertext)
-                        .map_err(|e| StorageError::Backend(format!("artifact decrypt: {e}")))?;
-                    Ok(Some(plain))
-                }
-                // No magic → stored before encryption was enabled; return as-is.
-                None => Ok(Some(blob)),
-            },
-            None => Ok(None),
-        }
-    }
-
-    // Module objects carry an externally verifiable content address over the
-    // binary itself, independently of the framing used for run attachments.
-    async fn put_shared_wasm_module(&self, tenant: &str, digest: &orch8_types::plugin::WasmArtifactDigest, bytes: bytes::Bytes) -> Result<(), StorageError>;
-    async fn get_shared_wasm_module(&self, tenant: &str, digest: &orch8_types::plugin::WasmArtifactDigest, limit: u64) -> Result<Option<bytes::Bytes>, StorageError>;
-    async fn collect_unused_wasm_modules(&self, tenant: &orch8_types::ids::TenantId, before: chrono::DateTime<chrono::Utc>, limit: u32, apply: bool) -> Result<Vec<String>, StorageError>;
-    async fn delete_artifact(&self, key: &str) -> Result<(), StorageError>;
-    async fn list_artifacts(&self, instance_id: InstanceId) -> Result<Vec<orch8_types::artifact::ArtifactMeta>, StorageError>;
-    // Artifact deletion needs no crypto (delete-by-key is opaque), so delegate
-    // straight to the inner backend. Explicit override rather than inheriting
-    // the trait's provided method, to keep decorator coverage exhaustive.
-    async fn delete_instance_artifacts(&self, instance_id: InstanceId) -> Result<u64, StorageError>;
-    async fn list_artifact_gc_candidates(&self, cutoff: chrono::DateTime<chrono::Utc>, limit: u32) -> Result<Vec<InstanceId>, StorageError>;
-    async fn mark_artifacts_gced(&self, instance_id: InstanceId) -> Result<(), StorageError>;
-    // No field on `TaskInstance`/`StepLog`/`AuditLogEntry` survives outside
-    // `context.data` (already handled elsewhere) once the row is deleted, so
-    // this is a pure pass-through -- nothing here to encrypt or decrypt.
-    async fn delete_terminal_instances(&self, cutoff: chrono::DateTime<chrono::Utc>, limit: u32) -> Result<u64, StorageError>;
-    async fn list_instance_gc_candidates(&self, cutoff: chrono::DateTime<chrono::Utc>, limit: u32) -> Result<Vec<InstanceId>, StorageError>;
-    async fn purge_terminal_instances(&self, ids: &[InstanceId]) -> Result<u64, StorageError>;
-    async fn delete_expired_auxiliary(&self, retention: &crate::AuxiliaryRetention, limit: u32) -> Result<u64, StorageError>;
-    async fn compact_storage(&self) -> Result<(), StorageError>;
-
-    // --- Instance KV State ---
-    // Holds step-handler-defined state, including the agent step's
-    // `__agent__:{block_id}` conversation-history checkpoint -- same data
-    // class as `context.data`.
-    async fn list_instance_kv_page(&self, instance: InstanceId, after: Option<&str>, limit: u32) -> Result<Vec<crate::restore::InstanceKvEntry>, StorageError> {
-        let mut entries = self.inner.list_instance_kv_page(instance, after, limit).await?;
-        for entry in &mut entries {
-            entry.value = self.decrypt_json_value(&entry.value)?;
-        }
-        Ok(entries)
-    }
-
-    async fn set_instance_kv_expiring(&self, instance: InstanceId, key: &str, value: &serde_json::Value, expires_at: DateTime<Utc>) -> Result<(), StorageError> {
-        let value = self.encrypt_json_value(value)?;
-        self.inner.set_instance_kv_expiring(instance, key, &value, expires_at).await
-    }
-
-    async fn set_instance_kv(
-        &self,
-        instance_id: InstanceId,
-        key: &str,
-        value: &serde_json::Value,
-    ) -> Result<(), StorageError> {
-        let encrypted = self.encrypt_json_value(value)?;
-        self.inner
-            .set_instance_kv(instance_id, key, &encrypted)
-            .await
-    }
-    async fn set_instance_kv_claimed(&self, instance_id: InstanceId, key: &str, value: &serde_json::Value, claim_token: chrono::DateTime<chrono::Utc>) -> Result<bool, StorageError> {
-        let encrypted = self.encrypt_json_value(value)?;
-        self.inner.set_instance_kv_claimed(instance_id, key, &encrypted, claim_token).await
-    }
-    async fn get_instance_kv_claimed(&self, instance_id: InstanceId, tenant: &TenantId, key: &str, claim_token: DateTime<Utc>) -> Result<crate::ClaimedRead<Option<serde_json::Value>>, StorageError> {
-        match self.inner.get_instance_kv_claimed(instance_id, tenant, key, claim_token).await? {
-            crate::ClaimedRead::Value(Some(value)) => Ok(crate::ClaimedRead::Value(Some(self.decrypt_json_value(&value)?))),
-            other => Ok(other),
-        }
-    }
-    async fn get_instance_kv(
-        &self,
-        instance_id: InstanceId,
-        key: &str,
-    ) -> Result<Option<serde_json::Value>, StorageError> {
-        match self.inner.get_instance_kv(instance_id, key).await? {
-            Some(v) => Ok(Some(self.decrypt_json_value(&v)?)),
-            None => Ok(None),
-        }
-    }
-    async fn get_all_instance_kv(
-        &self,
-        instance_id: InstanceId,
-    ) -> Result<std::collections::HashMap<String, serde_json::Value>, StorageError> {
-        let raw = self.inner.get_all_instance_kv(instance_id).await?;
-        raw.into_iter()
-            .map(|(k, v)| self.decrypt_json_value(&v).map(|dv| (k, dv)))
-            .collect()
-    }
-    async fn delete_instance_kv_claimed(&self, instance_id: InstanceId, key: &str, claim_token: chrono::DateTime<chrono::Utc>) -> Result<bool, StorageError>;
-    async fn delete_instance_kv(&self, instance_id: InstanceId, key: &str) -> Result<(), StorageError>;
-    async fn delete_instance_kv_batch(&self, instance_id: InstanceId, keys: &[String]) -> Result<(), StorageError>;
-
-    async fn set_shared_knowledge(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        key: &str,
-        value: &serde_json::Value,
-    ) -> Result<(), StorageError> {
-        let encrypted = self.encrypt_json_value(value)?;
-        self.inner
-            .set_shared_knowledge(tenant_id, namespace, key, &encrypted)
-            .await
-    }
-    async fn list_shared_knowledge(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        limit: u32,
-    ) -> Result<std::collections::HashMap<String, serde_json::Value>, StorageError> {
-        let raw = self
-            .inner
-            .list_shared_knowledge(tenant_id, namespace, limit)
-            .await?;
-        raw.into_iter()
-            .map(|(key, value)| self.decrypt_json_value(&value).map(|value| (key, value)))
-            .collect()
-    }
-    async fn get_shared_knowledge(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        key: &str,
-    ) -> Result<Option<serde_json::Value>, StorageError> {
-        match self
-            .inner
-            .get_shared_knowledge(tenant_id, namespace, key)
-            .await?
-        {
-            Some(value) => Ok(Some(self.decrypt_json_value(&value)?)),
-            None => Ok(None),
-        }
-    }
-    async fn delete_shared_knowledge(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        key: &str,
-    ) -> Result<(), StorageError>;
-    async fn delete_shared_knowledge_batch(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        keys: &[String],
-    ) -> Result<(), StorageError>;
-
-    // --- Externalized State ---
-    // Payloads pulled out of `context.data` by the externalization path carry
-    // the same data class as inline context, so they get the same at-rest
-    // protection here rather than landing in `externalized_state` as
-    // plaintext.
-    async fn save_externalized_state(
-        &self,
-        instance_id: InstanceId,
-        ref_key: &str,
-        payload: &serde_json::Value,
-    ) -> Result<(), StorageError> {
-        let encrypted = self.seal_externalized(instance_id, ref_key, payload).await?;
-        self.inner
-            .save_externalized_state(instance_id, ref_key, &encrypted)
-            .await
-    }
-    async fn save_externalized_state_claimed(&self, instance_id: InstanceId, ref_key: &str, payload: &serde_json::Value, claim_token: chrono::DateTime<chrono::Utc>) -> Result<bool, StorageError> {
-        let encrypted = self.seal_externalized(instance_id, ref_key, payload).await?;
-        self.inner.save_externalized_state_claimed(instance_id, ref_key, &encrypted, claim_token).await
-    }
-    async fn list_externalized_entries(&self, instance_id: InstanceId, after: Option<&str>, limit: u32)
-        -> Result<Vec<crate::externalizing::ExternalizedEntry>, StorageError> {
-        let mut entries = self.inner.list_externalized_entries(instance_id, after, limit).await?;
-        for entry in &mut entries {
-            entry.payload = self.open_externalized(instance_id, &entry.ref_key, &entry.payload).await?;
-        }
-        Ok(entries)
-    }
-    async fn restore_externalized_entry(&self, entry: &crate::externalizing::ExternalizedEntry) -> Result<(), StorageError> {
-        let mut sealed = entry.clone();
-        sealed.payload = self.seal_externalized(entry.instance_id, &entry.ref_key, &entry.payload).await?;
-        self.inner.restore_externalized_entry(&sealed).await
-    }
-    async fn get_externalized_state(
-        &self,
-        instance_id: InstanceId,
-        ref_key: &str,
-    ) -> Result<Option<serde_json::Value>, StorageError> {
-        match self.inner.get_externalized_state(instance_id, ref_key).await? {
-            Some(v) => Ok(Some(self.open_externalized(instance_id, ref_key, &v).await?)),
-            None => Ok(None),
-        }
-    }
-    async fn delete_externalized_state(&self, ref_key: &str) -> Result<(), StorageError>;
-
-    async fn batch_save_externalized_state(
-        &self,
-        instance_id: InstanceId,
-        entries: &[(String, serde_json::Value)],
-    ) -> Result<(), StorageError> {
-        let mut encrypted: Vec<(String, serde_json::Value)> = Vec::with_capacity(entries.len());
-        for (k, v) in entries {
-            encrypted.push((k.clone(), self.seal_externalized(instance_id, k, v).await?));
-        }
-        crate::ResourceStore::batch_save_externalized_state(&*self.inner, instance_id, &encrypted)
-            .await
-    }
-    async fn batch_get_externalized_state(
-        &self,
-        refs: &[(InstanceId, String)],
-    ) -> Result<std::collections::HashMap<(InstanceId, String), serde_json::Value>, StorageError>
-    {
-        let raw = self.inner.batch_get_externalized_state(refs).await?;
-        let mut out = std::collections::HashMap::with_capacity(raw.len());
-        for ((instance_id, ref_key), stored) in raw {
-            let value = self.open_externalized(instance_id, &ref_key, &stored).await?;
-            out.insert((instance_id, ref_key), value);
-        }
-        Ok(out)
-    }
-    async fn delete_expired_externalized_state(&self, limit: u32) -> Result<u64, StorageError>;
-
-    // --- Resource Pools (pass-through) ---
-    async fn create_resource_pool(&self, pool: &orch8_types::pool::ResourcePool) -> Result<(), StorageError>;
-    async fn get_resource_pool(&self, id: Uuid) -> Result<Option<orch8_types::pool::ResourcePool>, StorageError>;
-    async fn list_resource_pools(&self, tenant_id: &orch8_types::ids::TenantId) -> Result<Vec<orch8_types::pool::ResourcePool>, StorageError>;
-    async fn update_pool_round_robin_index(&self, pool_id: Uuid, index: u32) -> Result<(), StorageError>;
-    async fn delete_resource_pool(&self, id: Uuid) -> Result<(), StorageError>;
-    async fn add_pool_resource(&self, resource: &orch8_types::pool::PoolResource) -> Result<(), StorageError>;
-    async fn list_pool_resources(&self, pool_id: Uuid) -> Result<Vec<orch8_types::pool::PoolResource>, StorageError>;
-    async fn update_pool_resource(&self, resource: &orch8_types::pool::PoolResource) -> Result<(), StorageError>;
-    async fn delete_pool_resource(&self, id: Uuid) -> Result<(), StorageError>;
-    async fn increment_resource_usage(&self, resource_id: Uuid, today: chrono::NaiveDate) -> Result<(), StorageError>;
-
-    // --- Checkpoints ---
-    // `checkpoint_data` holds a snapshot of execution state including agent
-    // message history -- the same data class as `context.data`.
-    async fn save_checkpoint(
-        &self,
-        checkpoint: &orch8_types::checkpoint::Checkpoint,
-    ) -> Result<(), StorageError> {
-        if FieldEncryptor::is_encrypted(&checkpoint.checkpoint_data) {
-            return self.inner.save_checkpoint(checkpoint).await;
-        }
-        let mut cp = checkpoint.clone();
-        cp.checkpoint_data = self.encrypt_json_value(&cp.checkpoint_data)?;
-        self.inner.save_checkpoint(&cp).await
-    }
-    async fn save_checkpoint_at_epoch(&self, tenant: &TenantId, expected_epoch: u64, checkpoint: &orch8_types::checkpoint::Checkpoint) -> Result<bool, StorageError> {
-        let mut cp = checkpoint.clone();
-        cp.checkpoint_data = self.encrypt_json_value(&cp.checkpoint_data)?;
-        self.inner.save_checkpoint_at_epoch(tenant, expected_epoch, &cp).await
-    }
-    async fn prune_checkpoints_at_epoch(&self, tenant: &TenantId, instance_id: InstanceId, expected_epoch: u64, keep: u32) -> Result<Option<u64>, StorageError>;
-    async fn get_latest_checkpoint(
-        &self,
-        instance_id: InstanceId,
-    ) -> Result<Option<orch8_types::checkpoint::Checkpoint>, StorageError> {
-        let mut cp = self.inner.get_latest_checkpoint(instance_id).await?;
-        if let Some(ref mut c) = cp {
-            c.checkpoint_data = self.decrypt_json_value(&c.checkpoint_data)?;
-        }
-        Ok(cp)
-    }
-    async fn get_checkpoint(
-        &self,
-        instance_id: InstanceId,
-        checkpoint_id: Uuid,
-    ) -> Result<Option<orch8_types::checkpoint::Checkpoint>, StorageError> {
-        let mut checkpoint = self.inner.get_checkpoint(instance_id, checkpoint_id).await?;
-        if let Some(row) = &mut checkpoint {
-            row.checkpoint_data = self.decrypt_json_value(&row.checkpoint_data)?;
-        }
-        Ok(checkpoint)
-    }
-    async fn list_checkpoints(
-        &self,
-        instance_id: InstanceId,
-        limit: u32,
-    ) -> Result<Vec<orch8_types::checkpoint::Checkpoint>, StorageError> {
-        let mut cps = self.inner.list_checkpoints(instance_id, limit).await?;
-        for c in &mut cps {
-            c.checkpoint_data = self.decrypt_json_value(&c.checkpoint_data)?;
-        }
-        Ok(cps)
-    }
-    async fn list_checkpoint_page(
-        &self,
-        instance_id: InstanceId,
-        after: Option<Uuid>,
-        limit: u32,
-    ) -> Result<Vec<orch8_types::checkpoint::Checkpoint>, StorageError> {
-        let mut checkpoints = self.inner.list_checkpoint_page(instance_id, after, limit).await?;
-        for checkpoint in &mut checkpoints {
-            checkpoint.checkpoint_data = self.decrypt_json_value(&checkpoint.checkpoint_data)?;
-        }
-        Ok(checkpoints)
-    }
-
-    async fn prune_checkpoints(&self, instance_id: InstanceId, keep: u32) -> Result<u64, StorageError>;
-    }
-}
-
-passthrough_impl! {
-    impl crate::MobileSyncStore for EncryptingStorage {
-    // Device/status/approval methods are pass-through (no secret-bearing
-    // columns). Only command payloads can carry resolved credentials, so those
-    // are encrypted at rest and decrypted on the way out to the device (which
-    // receives plaintext over TLS).
-
-    async fn register_mobile_device(&self, device: &crate::MobileDevice) -> Result<(), StorageError>;
-    async fn get_mobile_device(&self, device_id: &str) -> Result<Option<crate::MobileDevice>, StorageError>;
-    async fn update_device_last_sync(&self, device_id: &str) -> Result<(), StorageError>;
-    async fn list_mobile_devices(&self, tenant_id: Option<&str>, limit: u32) -> Result<Vec<crate::MobileDevice>, StorageError>;
-    async fn mark_stale_devices_inactive(&self, stale_after_secs: i64) -> Result<u64, StorageError>;
-    async fn upsert_mobile_instance_status(&self, status: &crate::MobileInstanceStatus) -> Result<(), StorageError>;
-    async fn upsert_mobile_instance_status_batch(&self, statuses: &[crate::MobileInstanceStatus]) -> Result<(), StorageError>;
-    async fn list_mobile_instance_status(&self, tenant_id: Option<&str>, device_id: Option<&str>, limit: u32) -> Result<Vec<crate::MobileInstanceStatus>, StorageError>;
-    async fn insert_mobile_approval(&self, approval: &crate::MobileApprovalRequest) -> Result<bool, StorageError>;
-    async fn get_mobile_approval(&self, id: &str) -> Result<Option<crate::MobileApprovalRequest>, StorageError>;
-    async fn resolve_mobile_approval(&self, id: &str, resolution: &str) -> Result<Option<crate::MobileApprovalRequest>, StorageError>;
-    async fn list_mobile_approvals(&self, tenant_id: Option<&str>, state: Option<&str>, limit: u32) -> Result<Vec<crate::MobileApprovalRequest>, StorageError>;
-    async fn list_mobile_approvals_page(&self, tenant_id: Option<&str>, state: Option<&str>, limit: u32, offset: u64) -> Result<Vec<crate::MobileApprovalRequest>, StorageError>;
-    async fn insert_mobile_approvals_batch(&self, approvals: &[crate::MobileApprovalRequest]) -> Result<u64, StorageError>;
-    async fn expire_mobile_approvals(&self) -> Result<u64, StorageError>;
-
-    async fn create_mobile_command_if_absent(
-        &self,
-        command: &crate::MobileCommand,
-    ) -> Result<bool, StorageError> {
-        let mut encrypted = command.clone();
-        encrypted.payload = self.encrypt_string_field(&command.payload)?;
-        self.inner.create_mobile_command_if_absent(&encrypted).await
-    }
-
-    async fn create_mobile_command(
-        &self,
-        command: &crate::MobileCommand,
-    ) -> Result<(), StorageError> {
-        // Encrypt the payload at rest — it can contain resolved credentials
-        // (a step delegation's params). The plaintext only ever lives in the
-        // HTTPS sync response after fetch_pending_commands decrypts it.
-        let mut encrypted = command.clone();
-        encrypted.payload = self.encrypt_string_field(&command.payload)?;
-        self.inner.create_mobile_command(&encrypted).await
-    }
-
-    async fn create_mobile_command_with_wake(
-        &self,
-        command: &crate::MobileCommand,
-        tenant_id: &str,
-        created_at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<uuid::Uuid, StorageError> {
-        let mut encrypted = command.clone();
-        encrypted.payload = self.encrypt_string_field(&command.payload)?;
-        self.inner
-            .create_mobile_command_with_wake(&encrypted, tenant_id, created_at)
-            .await
-    }
-
-    async fn fetch_pending_commands(
-        &self,
-        device_id: &str,
-        limit: u32,
-    ) -> Result<Vec<crate::MobileCommand>, StorageError> {
-        let mut commands = self.inner.fetch_pending_commands(device_id, limit).await?;
-        for cmd in &mut commands {
-            // One undecryptable row (rotated-away key, truncated ciphertext)
-            // must not fail the listing and wedge every sync of the device
-            // until the row ages out: substitute a marker the caller skips.
-            match self.decrypt_string_field(&cmd.payload) {
-                Ok(plain) => cmd.payload = plain,
-                Err(error) => {
-                    tracing::error!(
-                        command_id = %cmd.id,
-                        device_id = %cmd.device_id,
-                        %error,
-                        "mobile command payload failed to decrypt; skipping it"
-                    );
-                    crate::UNREADABLE_COMMAND_PAYLOAD.clone_into(&mut cmd.payload);
-                }
-            }
-        }
-        Ok(commands)
-    }
-
-    async fn ack_mobile_commands(&self, device_id: &str, command_ids: &[String]) -> Result<u64, StorageError>;
-    async fn cleanup_acked_commands(&self, older_than_secs: i64) -> Result<u64, StorageError>;
-    async fn cleanup_expired_commands(&self, ttl_secs: i64) -> Result<u64, StorageError>;
-    }
-}
+// MobileSyncStore implementation is in encrypting/mobile_sync.rs
 
 #[async_trait::async_trait]
 impl orch8_push::PushOutboxStore for EncryptingStorage {
@@ -3707,6 +3135,29 @@ impl EncryptingStorage {
         Err(StorageError::Query(format!(
             "merge_context_data: CAS contention exceeded retries ({MAX_ATTEMPTS}) for instance {id}"
         )))
+    }
+}
+
+impl crate::OptionalCapabilities for EncryptingStorage {
+    fn resources(&self) -> Result<&dyn crate::ResourceStore, StorageError> {
+        self.inner.resources()?;
+        Ok(self)
+    }
+    fn mobile_sync(&self) -> Result<&dyn crate::MobileSyncStore, StorageError> {
+        self.inner.mobile_sync()?;
+        Ok(self)
+    }
+    fn continuity(&self) -> Result<&dyn crate::ContinuityStore, StorageError> {
+        self.inner.continuity()?;
+        Ok(self)
+    }
+    fn invariants(&self) -> Result<&dyn crate::InvariantStore, StorageError> {
+        self.inner.invariants()?;
+        Ok(self)
+    }
+    fn evaluation(&self) -> Result<&dyn crate::EvaluationStore, StorageError> {
+        self.inner.evaluation()?;
+        Ok(self)
     }
 }
 
@@ -4005,7 +3456,13 @@ mod tests {
         // The ref reports the PLAINTEXT size, not the ciphertext size (B2).
         assert_eq!(aref.size, plain.len() as u64);
         // The underlying store holds magic-framed ciphertext, NOT plaintext.
-        let at_rest = inner.get_artifact(&aref.key).await.unwrap().unwrap();
+        let at_rest = inner
+            .resources()
+            .unwrap()
+            .get_artifact(&aref.key)
+            .await
+            .unwrap()
+            .unwrap();
         assert_ne!(at_rest, plain, "artifact must not be stored in plaintext");
         assert!(
             at_rest.starts_with(ARTIFACT_ENC_MAGIC),
@@ -4030,6 +3487,8 @@ mod tests {
         );
         // Write WITHOUT the encrypting wrapper (simulates a pre-encryption blob).
         let aref = inner
+            .resources()
+            .unwrap()
             .put_artifact(
                 InstanceId::new(),
                 "text/plain",
@@ -4060,7 +3519,7 @@ mod tests {
                 .unwrap()
                 .with_artifact_store(Arc::new(ObjectArtifactStore::memory())),
         );
-        assert!(with_backend.artifacts_enabled());
+        assert!(with_backend.resources().unwrap().artifacts_enabled());
         let enc = EncryptingStorage::new(with_backend, test_encryptor());
         assert!(enc.artifacts_enabled(), "wrapper must delegate to inner");
     }

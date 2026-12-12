@@ -160,15 +160,23 @@ async fn scheduler_contract(tree: bool, global: bool, fault: bool) {
                 "admission must not use the growing infrastructure-fault backoff"
             );
         }
-        let ledger = backend
-            .get_continuity_execution_by_instance(&instance.tenant_id, run.id)
-            .await
-            .unwrap()
-            .unwrap();
-        let rows = backend
-            .list_effect_receipts(&instance.tenant_id, ledger.continuity_id, 10)
-            .await
-            .unwrap();
+        let ledger = async {
+            backend
+                .continuity()?
+                .get_continuity_execution_by_instance(&instance.tenant_id, run.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
+        let rows = async {
+            backend
+                .continuity()?
+                .list_effect_receipts(&instance.tenant_id, ledger.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].state,
@@ -203,15 +211,23 @@ async fn scheduler_contract(tree: bool, global: bool, fault: bool) {
         .unwrap()
         .unwrap()
         .tenant_id;
-    let ledger = backend
-        .get_continuity_execution_by_instance(&tenant, run.id)
-        .await
-        .unwrap()
-        .unwrap();
-    let rows = backend
-        .list_effect_receipts(&tenant, ledger.continuity_id, 10)
-        .await
-        .unwrap();
+    let ledger = async {
+        backend
+            .continuity()?
+            .get_continuity_execution_by_instance(&tenant, run.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
+    let rows = async {
+        backend
+            .continuity()?
+            .list_effect_receipts(&tenant, ledger.continuity_id, 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(Some(rows[0].id), receipt);
     assert_eq!(

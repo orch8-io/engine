@@ -143,13 +143,24 @@ async fn fixture_shape(
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    storage.create_continuity_execution(&owner).await.unwrap();
-    storage.save_checkpoint(&Checkpoint {id:uuid::Uuid::new_v4(),instance_id:instance.id,checkpoint_data:json!({"context_snapshot":instance.context.data,"replacement":{"version":"new","secret":"private-local-recovery"}}),created_at:Utc::now()}).await.unwrap();
-    let checkpoint = storage
-        .get_latest_checkpoint(instance.id)
-        .await
-        .unwrap()
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
+    async { storage.resources()?.save_checkpoint(&Checkpoint {id:uuid::Uuid::new_v4(),instance_id:instance.id,checkpoint_data:json!({"context_snapshot":instance.context.data,"replacement":{"version":"new","secret":"private-local-recovery"}}),created_at:Utc::now()}).await }.await.unwrap();
+    let checkpoint = async {
+        storage
+            .resources()?
+            .get_latest_checkpoint(instance.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let record = LiveMigrationRecord {
         plan: LiveMigrationPlan {
             id: MigrationPlanId::new(),
@@ -181,7 +192,9 @@ async fn fixture_shape(
         applied_at: None,
         rolled_back_at: None,
     };
-    storage.save_live_migration(&record).await.unwrap();
+    async { storage.continuity()?.save_live_migration(&record).await }
+        .await
+        .unwrap();
     (record, owner)
 }
 fn url(base: &str, id: MigrationPlanId, action: &str) -> String {
@@ -210,11 +223,11 @@ orch8_storage::backend_test!(artifacts = true, async fn signed_local_recovery_re
     let server=spawn_test_server_on(storage.clone(),None).await;let base=server.v1_url();let client=reqwest::Client::new();
     let applied=apply(&client,&base,&record).await;
     assert_eq!(applied.state,LiveMigrationState::Applied);
-    let current=storage.get_continuity_execution(&owner.tenant_id,owner.continuity_id).await.unwrap().unwrap();
+    let current=async { storage.continuity()?.get_continuity_execution(&owner.tenant_id,owner.continuity_id).await }.await.unwrap().unwrap();
     assert_eq!(current.state,OwnershipState::Owned);assert_eq!(current.current_instance_id,before.id);assert_eq!(current.epoch,owner.epoch.checked_next().unwrap());
-    assert!(!storage.is_physical_instance_retired(before.id).await.unwrap());assert_eq!(b.raw.count("capsule_source_cuts","source_instance_id",&before.id.to_string()).await,0);
+    assert!(!async { storage.continuity()?.is_physical_instance_retired(before.id).await }.await.unwrap());assert_eq!(b.raw.count("capsule_source_cuts","source_instance_id",&before.id.to_string()).await,0);
     let paused=storage.get_instance(before.id).await.unwrap().unwrap();assert_eq!(paused.state,InstanceState::Paused);assert!(paused.next_fire_at.is_none());assert_eq!(paused.context.data["version"],"new");
-    let backup=applied.rollback_capsule.as_ref().unwrap();let bytes=storage.get_artifact(&backup.payload_artifact.key).await.unwrap().unwrap();let envelope:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
+    let backup=applied.rollback_capsule.as_ref().unwrap();let bytes=async { storage.resources()?.get_artifact(&backup.payload_artifact.key).await }.await.unwrap().unwrap();let envelope:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
     assert_eq!(envelope["manifest"]["identity"]["purpose"],"orch8.local-migration-recovery/v1");
     assert!(!std::str::from_utf8(&bytes).unwrap().contains("private-local-recovery"));
     assert!(serde_json::from_slice::<orch8_publisher::capsule::SignedCapsuleManifest>(&bytes).is_err(),"local recovery cannot be a portable ownership grant");
@@ -230,22 +243,22 @@ orch8_storage::backend_test!(artifacts = true, async fn local_apply_rejects_chan
     let mut changed=storage.get_instance(owner.current_instance_id).await.unwrap().unwrap().context;changed.data["version"]=json!("newer-owner-data");storage.update_instance_context(owner.current_instance_id,&changed).await.unwrap();
     let server=spawn_test_server_on(storage.clone(),None).await;let response=reqwest::Client::new().post(url(&server.v1_url(),record.plan.id,"apply")).json(&json!({"tenant_id":owner.tenant_id,"approved":true})).send().await.unwrap();
     assert_eq!(response.status(),StatusCode::CONFLICT);assert_eq!(storage.get_instance(owner.current_instance_id).await.unwrap().unwrap().context.data,changed.data);
-    assert_eq!(storage.get_continuity_execution(&owner.tenant_id,owner.continuity_id).await.unwrap().unwrap().epoch,owner.epoch);assert!(!storage.is_physical_instance_retired(owner.current_instance_id).await.unwrap());
+    assert_eq!(async { storage.continuity()?.get_continuity_execution(&owner.tenant_id,owner.continuity_id).await }.await.unwrap().unwrap().epoch,owner.epoch);assert!(!async { storage.continuity()?.is_physical_instance_retired(owner.current_instance_id).await }.await.unwrap());
 });
 
 orch8_storage::backend_test!(artifacts = true, async fn local_rollback_rejects_newer_paused_target_context(b) {
     let storage=b.storage.clone();let (record,owner)=fixture(storage.as_ref()).await;let server=spawn_test_server_on(storage.clone(),None).await;let base=server.v1_url();let client=reqwest::Client::new();let applied=apply(&client,&base,&record).await;
     let mut changed=storage.get_instance(owner.current_instance_id).await.unwrap().unwrap().context;changed.data["after_apply"]=json!("retain me");storage.update_instance_context(owner.current_instance_id,&changed).await.unwrap();
     let response=client.post(url(&base,record.plan.id,"rollback")).json(&json!({"tenant_id":owner.tenant_id})).send().await.unwrap();assert_eq!(response.status(),StatusCode::CONFLICT);
-    assert_eq!(storage.get_instance(owner.current_instance_id).await.unwrap().unwrap().context.data,changed.data);assert_eq!(storage.get_live_migration(&owner.tenant_id,record.plan.id).await.unwrap().unwrap().state,LiveMigrationState::Applied);assert_eq!(storage.get_continuity_execution(&owner.tenant_id,owner.continuity_id).await.unwrap().unwrap().epoch,applied.applied_epoch.unwrap());
+    assert_eq!(storage.get_instance(owner.current_instance_id).await.unwrap().unwrap().context.data,changed.data);assert_eq!(async { storage.continuity()?.get_live_migration(&owner.tenant_id,record.plan.id).await }.await.unwrap().unwrap().state,LiveMigrationState::Applied);assert_eq!(async { storage.continuity()?.get_continuity_execution(&owner.tenant_id,owner.continuity_id).await }.await.unwrap().unwrap().epoch,applied.applied_epoch.unwrap());
 });
 
 orch8_storage::backend_test!(artifacts = true, async fn local_rollback_does_not_trust_modified_signature_metadata(b) {
     let storage=b.storage.clone();let (record,owner)=fixture(storage.as_ref()).await;let server=spawn_test_server_on(storage.clone(),None).await;let base=server.v1_url();let client=reqwest::Client::new();let applied=apply(&client,&base,&record).await;
-    let mut forged=applied.clone();forged.rollback_capsule.as_mut().unwrap().signature="A".repeat(88);assert!(storage.cas_live_migration(&owner.tenant_id,&applied,&forged).await.unwrap());
+    let mut forged=applied.clone();forged.rollback_capsule.as_mut().unwrap().signature="A".repeat(88);assert!(async { storage.continuity()?.cas_live_migration(&owner.tenant_id,&applied,&forged).await }.await.unwrap());
     let response=client.post(url(&base,record.plan.id,"rollback")).json(&json!({"tenant_id":owner.tenant_id})).send().await.unwrap();assert_eq!(response.status(),StatusCode::CONFLICT);
     assert_eq!(storage.get_instance(owner.current_instance_id).await.unwrap().unwrap().sequence_id,record.plan.to_sequence_id);
-    assert_eq!(storage.get_continuity_execution(&owner.tenant_id,owner.continuity_id).await.unwrap().unwrap().epoch,applied.applied_epoch.unwrap());
+    assert_eq!(async { storage.continuity()?.get_continuity_execution(&owner.tenant_id,owner.continuity_id).await }.await.unwrap().unwrap().epoch,applied.applied_epoch.unwrap());
 });
 
 orch8_storage::backend_test!(artifacts = true, async fn local_migration_refuses_rebinding_retained_nodes_to_different_branches(b) {
@@ -254,11 +267,11 @@ orch8_storage::backend_test!(artifacts = true, async fn local_migration_refuses_
     let server=spawn_test_server_on(storage.clone(),None).await;
     let response=reqwest::Client::new().post(url(&server.v1_url(),record.plan.id,"apply")).json(&json!({"tenant_id":owner.tenant_id,"approved":true})).send().await.unwrap();
     let status=response.status();let body=response.text().await.unwrap();assert_eq!(status,StatusCode::CONFLICT,"{body}");assert!(body.contains("branch"),"{body}");
-    assert_eq!(storage.get_continuity_execution(&owner.tenant_id,owner.continuity_id).await.unwrap().unwrap(),owner);
-    assert_eq!(storage.get_live_migration(&owner.tenant_id,record.plan.id).await.unwrap().unwrap().state,LiveMigrationState::Planned);
+    assert_eq!(async { storage.continuity()?.get_continuity_execution(&owner.tenant_id,owner.continuity_id).await }.await.unwrap().unwrap(),owner);
+    assert_eq!(async { storage.continuity()?.get_live_migration(&owner.tenant_id,record.plan.id).await }.await.unwrap().unwrap().state,LiveMigrationState::Planned);
     assert_eq!(serde_json::to_value(storage.get_execution_tree(owner.current_instance_id).await.unwrap()).unwrap(),serde_json::to_value(before).unwrap());
     assert_eq!(storage.get_pending_signals(owner.current_instance_id).await.unwrap().len(),1);
-    assert!(!storage.is_physical_instance_retired(owner.current_instance_id).await.unwrap());
+    assert!(!async { storage.continuity()?.is_physical_instance_retired(owner.current_instance_id).await }.await.unwrap());
 });
 
 orch8_storage::backend_test!(artifacts = true, async fn local_migration_keeps_compatible_parallel_wait_nodes_and_can_roll_back(b) {
@@ -281,7 +294,7 @@ orch8_storage::backend_test!(artifacts = true, async fn migration_planning_repor
         let plan:LiveMigrationPlan=serde_json::from_str(&body).unwrap();
         assert_eq!(plan.finding_codes.iter().any(|c|c=="INCOMPATIBLE:EXECUTION_GRAPH"),moved,"{body}");
         if moved {assert_eq!(plan.disposition,MigrationDisposition::Incompatible);}
-        assert_eq!(storage.get_continuity_execution(&owner.tenant_id,owner.continuity_id).await.unwrap().unwrap(),owner,"planning must not change authority");
+        assert_eq!(async { storage.continuity()?.get_continuity_execution(&owner.tenant_id,owner.continuity_id).await }.await.unwrap().unwrap(),owner,"planning must not change authority");
     }
 });
 
@@ -318,7 +331,7 @@ orch8_storage::backend_test!(artifacts = true, async fn saved_handoff_history_pa
         id: HandoffId::new(), continuity_id: other.continuity_id, ..handoff.clone()
     };
     for record in [&handoff, &older, &foreign] {
-        storage.create_handoff(record).await.unwrap();
+        async { storage.continuity()?.create_handoff(record).await }.await.unwrap();
     }
     let server = spawn_test_server_on(storage, None).await;
     let url = format!("{}/continuity/executions/{}/handoffs", server.v1_url(), owner.continuity_id);
@@ -358,7 +371,7 @@ orch8_storage::backend_test!(artifacts = true, async fn saved_migration_history_
     let mut older = record.clone();
     older.plan.id = MigrationPlanId::from_uuid(uuid::Uuid::nil());
     // An equal timestamp exercises the UUID tie-break under both storage backends.
-    storage.save_live_migration(&older).await.unwrap();
+    async { storage.continuity()?.save_live_migration(&older).await }.await.unwrap();
     let server = spawn_test_server_on(storage, None).await;
     let endpoint = format!(
         "{}/continuity/executions/{}/migrations",
@@ -423,7 +436,7 @@ orch8_storage::backend_test!(artifacts = true, async fn recorded_residency_survi
     assert_eq!(left["residency_evaluation"]["allowed_regions"], json!(["region-a"]));
     let scope = [("tenant_id", owner.tenant_id.as_str())];
     assert_eq!(left, body(client.get(&endpoint).query(&scope).send().await.unwrap()).await);
-    let chain = storage.list_provenance(&owner.tenant_id, owner.continuity_id, 10).await.unwrap();
+    let chain = async { storage.continuity()?.list_provenance(&owner.tenant_id, owner.continuity_id, 10).await }.await.unwrap();
     assert_eq!(chain.len(), 1);
     assert_eq!(chain[0].id, id);
     assert_eq!(client.get(&endpoint).query(&[("tenant_id", "foreign")]).send().await.unwrap().status(), StatusCode::NOT_FOUND);
@@ -467,7 +480,7 @@ orch8_storage::backend_test!(artifacts = true, async fn residency_history_pages_
     let legacy = client.post(format!("{}/continuity/residency/evaluate", server.v1_url()))
         .json(&input).send().await.unwrap();
     assert_eq!(legacy.status(), StatusCode::OK);
-    let chain = storage.list_provenance(&owner.tenant_id, owner.continuity_id, 10).await.unwrap();
+    let chain = async { storage.continuity()?.list_provenance(&owner.tenant_id, owner.continuity_id, 10).await }.await.unwrap();
     assert_eq!(chain.len(), 3);
 
     let first = body(client.get(&endpoint).query(&scope).send().await.unwrap()).await;
@@ -508,10 +521,10 @@ orch8_storage::backend_test!(artifacts = true, async fn reads_only_the_exact_com
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };
-    storage.create_handoff(&handoff).await.unwrap();
-    storage.record_external_capsule_import(
+    async { storage.continuity()?.create_handoff(&handoff).await }.await.unwrap();
+    async { storage.continuity()?.record_external_capsule_import(
         &owner.tenant_id, capsule, handoff.destination_runtime_id, destination, Utc::now(),
-    ).await.unwrap();
+    ).await }.await.unwrap();
     let server = spawn_test_server_on(storage.clone(), None).await;
     let client = reqwest::Client::new();
     let url = format!("{}/continuity/handoffs/{}/attach-device-capsule", server.v1_url(), handoff.id);
@@ -526,7 +539,7 @@ orch8_storage::backend_test!(artifacts = true, async fn reads_only_the_exact_com
     assert_eq!(read(tenant, capsule, destination).await.status(), StatusCode::NOT_FOUND);
     handoff.state = HandoffState::Exported;
     handoff.version = 2;
-    assert!(storage.cas_handoff(&owner.tenant_id, handoff.id, HandoffState::Quiescing, 1, &handoff).await.unwrap());
+    assert!(async { storage.continuity()?.cas_handoff(&owner.tenant_id, handoff.id, HandoffState::Quiescing, 1, &handoff).await }.await.unwrap());
     for (tenant, capsule, destination) in [
         ("foreign", capsule, destination),
         (tenant, CapsuleId::new(), destination),
@@ -538,8 +551,8 @@ orch8_storage::backend_test!(artifacts = true, async fn reads_only_the_exact_com
     let observed = read(tenant, capsule, destination).await.error_for_status().unwrap();
     let observed: serde_json::Value = observed.json().await.unwrap();
     assert_eq!(observed, json!({"handoff": handoff, "destination_instance_id": destination}));
-    assert_eq!(storage.get_handoff(&owner.tenant_id, handoff.id).await.unwrap().unwrap(), handoff);
-    assert_eq!(storage.get_continuity_execution(&owner.tenant_id, owner.continuity_id).await.unwrap().unwrap(), owner);
+    assert_eq!(async { storage.continuity()?.get_handoff(&owner.tenant_id, handoff.id).await }.await.unwrap().unwrap(), handoff);
+    assert_eq!(async { storage.continuity()?.get_continuity_execution(&owner.tenant_id, owner.continuity_id).await }.await.unwrap().unwrap(), owner);
 });
 
 orch8_storage::backend_test!(artifacts = true, async fn staged_import_preview_and_receipt_match_exact_batch(b) {
@@ -600,7 +613,7 @@ orch8_storage::backend_test!(artifacts = true, async fn staged_import_preview_an
     assert_eq!(read(format!("{base}/verify"), tenant, length).await.status(), StatusCode::NO_CONTENT);
     assert!(storage.get_instance(instance.id).await.unwrap().is_none());
     assert!(storage.get_sequence(sequence.id).await.unwrap().is_none());
-    assert!(storage.get_continuity_execution(&owner.tenant_id, owner.continuity_id).await.unwrap().is_none());
+    assert!(async { storage.continuity()?.get_continuity_execution(&owner.tenant_id, owner.continuity_id).await }.await.unwrap().is_none());
 
     let mut foreign = batch.clone();
     foreign["instances"][0]["instance"]["tenant_id"] = json!("foreign");

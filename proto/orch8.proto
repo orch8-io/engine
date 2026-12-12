@@ -407,6 +407,8 @@ message Empty {}
 
 // --- Services ---
 
+// Management methods remain callable for compatibility. New integrations should
+// use REST; see docs/GRPC_DEPRECATION.md for replacements and retained methods.
 service Orch8Service {
   // Health
   rpc Health(HealthRequest) returns (HealthResponse);
@@ -415,30 +417,30 @@ service Orch8Service {
   rpc IngestTelemetryBatch(IngestTelemetryBatchRequest) returns (IngestTelemetryBatchResponse);
 
   // Sequences
-  rpc CreateSequence(CreateSequenceRequest) returns (SequenceResponse);
-  rpc GetSequence(GetSequenceRequest) returns (SequenceResponse);
-  rpc GetSequenceByName(GetSequenceByNameRequest) returns (SequenceResponse);
+  rpc CreateSequence(CreateSequenceRequest) returns (SequenceResponse) { option deprecated = true; }
+  rpc GetSequence(GetSequenceRequest) returns (SequenceResponse) { option deprecated = true; }
+  rpc GetSequenceByName(GetSequenceByNameRequest) returns (SequenceResponse) { option deprecated = true; }
 
   // Instances
-  rpc CreateInstance(CreateInstanceRequest) returns (InstanceResponse);
-  rpc CreateInstancesBatch(CreateInstancesBatchRequest) returns (CreateInstancesBatchResponse);
-  rpc GetInstance(GetInstanceRequest) returns (InstanceResponse);
-  rpc ListInstances(ListInstancesRequest) returns (ListInstancesResponse);
-  rpc UpdateState(UpdateStateRequest) returns (Empty);
-  rpc UpdateContext(UpdateContextRequest) returns (Empty);
-  rpc SendSignal(SendSignalRequest) returns (Empty);
-  rpc GetOutputs(GetOutputsRequest) returns (GetOutputsResponse);
-  rpc GetExecutionTree(GetExecutionTreeRequest) returns (GetExecutionTreeResponse);
-  rpc RetryInstance(RetryInstanceRequest) returns (InstanceResponse);
-  rpc BulkUpdateState(BulkUpdateStateRequest) returns (BulkUpdateStateResponse);
-  rpc BulkReschedule(BulkRescheduleRequest) returns (BulkRescheduleResponse);
+  rpc CreateInstance(CreateInstanceRequest) returns (InstanceResponse) { option deprecated = true; }
+  rpc CreateInstancesBatch(CreateInstancesBatchRequest) returns (CreateInstancesBatchResponse) { option deprecated = true; }
+  rpc GetInstance(GetInstanceRequest) returns (InstanceResponse) { option deprecated = true; }
+  rpc ListInstances(ListInstancesRequest) returns (ListInstancesResponse) { option deprecated = true; }
+  rpc UpdateState(UpdateStateRequest) returns (Empty) { option deprecated = true; }
+  rpc UpdateContext(UpdateContextRequest) returns (Empty) { option deprecated = true; }
+  rpc SendSignal(SendSignalRequest) returns (Empty) { option deprecated = true; }
+  rpc GetOutputs(GetOutputsRequest) returns (GetOutputsResponse) { option deprecated = true; }
+  rpc GetExecutionTree(GetExecutionTreeRequest) returns (GetExecutionTreeResponse) { option deprecated = true; }
+  rpc RetryInstance(RetryInstanceRequest) returns (InstanceResponse) { option deprecated = true; }
+  rpc BulkUpdateState(BulkUpdateStateRequest) returns (BulkUpdateStateResponse) { option deprecated = true; }
+  rpc BulkReschedule(BulkRescheduleRequest) returns (BulkRescheduleResponse) { option deprecated = true; }
 
   // Cron
-  rpc CreateCron(CreateCronRequest) returns (CronResponse);
-  rpc GetCron(GetCronRequest) returns (CronResponse);
-  rpc ListCron(ListCronRequest) returns (ListCronResponse);
-  rpc UpdateCron(UpdateCronRequest) returns (Empty);
-  rpc DeleteCron(DeleteCronRequest) returns (Empty);
+  rpc CreateCron(CreateCronRequest) returns (CronResponse) { option deprecated = true; }
+  rpc GetCron(GetCronRequest) returns (CronResponse) { option deprecated = true; }
+  rpc ListCron(ListCronRequest) returns (ListCronResponse) { option deprecated = true; }
+  rpc UpdateCron(UpdateCronRequest) returns (Empty) { option deprecated = true; }
+  rpc DeleteCron(DeleteCronRequest) returns (Empty) { option deprecated = true; }
 
   // Workers
   rpc PollTasks(PollTasksRequest) returns (PollTasksResponse);
@@ -450,12 +452,12 @@ service Orch8Service {
   rpc ArtifactTransfer(stream ArtifactTransferClient) returns (stream ArtifactTransferServer);
 
   // Pools
-  rpc CreatePool(CreatePoolRequest) returns (PoolResponse);
-  rpc GetPool(GetPoolRequest) returns (PoolResponse);
-  rpc ListPools(ListPoolsRequest) returns (ListPoolsResponse);
-  rpc DeletePool(DeletePoolRequest) returns (Empty);
-  rpc AddResource(AddResourceRequest) returns (ResourceResponse);
-  rpc ListResources(ListResourcesRequest) returns (ListResourcesResponse);
-  rpc UpdateResource(UpdateResourceRequest) returns (ResourceResponse);
-  rpc DeleteResource(DeleteResourceRequest) returns (Empty);
+  rpc CreatePool(CreatePoolRequest) returns (PoolResponse) { option deprecated = true; }
+  rpc GetPool(GetPoolRequest) returns (PoolResponse) { option deprecated = true; }
+  rpc ListPools(ListPoolsRequest) returns (ListPoolsResponse) { option deprecated = true; }
+  rpc DeletePool(DeletePoolRequest) returns (Empty) { option deprecated = true; }
+  rpc AddResource(AddResourceRequest) returns (ResourceResponse) { option deprecated = true; }
+  rpc ListResources(ListResourcesRequest) returns (ListResourcesResponse) { option deprecated = true; }
+  rpc UpdateResource(UpdateResourceRequest) returns (ResourceResponse) { option deprecated = true; }
+  rpc DeleteResource(DeleteResourceRequest) returns (Empty) { option deprecated = true; }
 }

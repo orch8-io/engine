@@ -48,11 +48,15 @@ pub(crate) async fn list_review(
 ) -> Result<Json<EffectReviewQueue>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
     let after = query.after.as_deref().map(parse_cursor).transpose()?;
-    let items = state
-        .storage
-        .list_unknown_effect_receipts(&tenant_id, 101, after)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "effect review queue"))?;
+    let items = async {
+        state
+            .storage
+            .continuity()?
+            .list_unknown_effect_receipts(&tenant_id, 101, after)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "effect review queue"))?;
     let has_more = items.len() > 100;
     let next_cursor = items
         .get(99)

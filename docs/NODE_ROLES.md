@@ -94,6 +94,12 @@ or credential bindings. `ping` and `reload` commands are acknowledged; a
 `drain` command triggers local graceful shutdown. `place` commands remain
 pending because this control-only channel will not accept workload payloads;
 work reaches a remote executor through the worker protocol instead.
+Unknown command kinds and malformed command frames also remain pending. The
+current protocol's acknowledgement means application, so an executor never
+acknowledges a command it could not decode. A bounded warning appears at most
+once per minute for these failures. If commands remain pending after reconnect,
+check control-plane/executor version compatibility and upgrade the executor to a
+build supporting that command schema; reconnecting alone cannot apply it.
 
 Disconnects retry with bounded 1–30 second exponential backoff. The dedicated
 managed API key is removed from the long-lived engine config after the client

@@ -69,11 +69,15 @@ pub async fn save_checkpoint(
         created_at: Utc::now(),
     };
 
-    if !state
-        .storage
-        .save_checkpoint_at_epoch(&instance.tenant_id, req.expected_epoch, &checkpoint)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "checkpoint"))?
+    if !async {
+        state
+            .storage
+            .resources()?
+            .save_checkpoint_at_epoch(&instance.tenant_id, req.expected_epoch, &checkpoint)
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "checkpoint"))?
     {
         return Err(ApiError::Conflict(
             "checkpoint write ownership changed".into(),
@@ -97,11 +101,15 @@ pub async fn list_checkpoints(
 ) -> Result<impl IntoResponse, ApiError> {
     verify_read_access(&state, &tenant_ctx, id).await?;
 
-    let checkpoints = state
-        .storage
-        .list_checkpoints(InstanceId::from_uuid(id), 100)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "checkpoints"))?;
+    let checkpoints = async {
+        state
+            .storage
+            .resources()?
+            .list_checkpoints(InstanceId::from_uuid(id), 100)
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "checkpoints"))?;
 
     Ok(Json(checkpoints))
 }
@@ -120,12 +128,16 @@ pub async fn get_latest_checkpoint(
 ) -> Result<impl IntoResponse, ApiError> {
     verify_read_access(&state, &tenant_ctx, id).await?;
 
-    let checkpoint = state
-        .storage
-        .get_latest_checkpoint(InstanceId::from_uuid(id))
-        .await
-        .map_err(|e| ApiError::from_storage(e, "checkpoint"))?
-        .ok_or_else(|| ApiError::NotFound(format!("checkpoint for instance {id}")))?;
+    let checkpoint = async {
+        state
+            .storage
+            .resources()?
+            .get_latest_checkpoint(InstanceId::from_uuid(id))
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "checkpoint"))?
+    .ok_or_else(|| ApiError::NotFound(format!("checkpoint for instance {id}")))?;
 
     Ok(Json(checkpoint))
 }
@@ -143,14 +155,16 @@ pub async fn get_checkpoint(
     Path((id, checkpoint_id)): Path<(Uuid, Uuid)>,
 ) -> Result<impl IntoResponse, ApiError> {
     verify_read_access(&state, &tenant_ctx, id).await?;
-    let checkpoint = state
-        .storage
-        .get_checkpoint(InstanceId::from_uuid(id), checkpoint_id)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "checkpoint"))?
-        .ok_or_else(|| {
-            ApiError::NotFound(format!("checkpoint {checkpoint_id} for instance {id}"))
-        })?;
+    let checkpoint = async {
+        state
+            .storage
+            .resources()?
+            .get_checkpoint(InstanceId::from_uuid(id), checkpoint_id)
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "checkpoint"))?
+    .ok_or_else(|| ApiError::NotFound(format!("checkpoint {checkpoint_id} for instance {id}")))?;
     Ok(Json(checkpoint))
 }
 
@@ -195,17 +209,21 @@ pub async fn prune_checkpoints(
         &format!("instance {id}"),
     )?;
 
-    let count = state
-        .storage
-        .prune_checkpoints_at_epoch(
-            &instance.tenant_id,
-            InstanceId::from_uuid(id),
-            req.expected_epoch,
-            req.keep,
-        )
-        .await
-        .map_err(|e| ApiError::from_storage(e, "checkpoints"))?
-        .ok_or_else(|| ApiError::Conflict("checkpoint write ownership changed".into()))?;
+    let count = async {
+        state
+            .storage
+            .resources()?
+            .prune_checkpoints_at_epoch(
+                &instance.tenant_id,
+                InstanceId::from_uuid(id),
+                req.expected_epoch,
+                req.keep,
+            )
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "checkpoints"))?
+    .ok_or_else(|| ApiError::Conflict("checkpoint write ownership changed".into()))?;
 
     Ok(Json(CountResponse { count }))
 }

@@ -1,9 +1,10 @@
+use orch8_storage::OptionalCapabilities as _;
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use orch8_api::test_harness::spawn_test_server_on;
 use orch8_storage::{
-    AttentionStore, ContinuityStore, InstanceStore, SequenceStore,
+    AttentionStore, InstanceStore, SequenceStore,
     sqlite::SqliteStorage,
     testing::fixtures::{InstanceBuilder, SequenceBuilder},
 };
@@ -14,7 +15,7 @@ use orch8_types::{
 };
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // The same reservation is exercised against both inventory and exact lookup.
+#[allow(clippy::too_many_lines)] // Keep the inventory, exact lookup, and release lifecycle in one scenario.
 async fn exact_lookup_returns_a_reservation_outside_the_recent_inventory() {
     let storage = Arc::new(SqliteStorage::in_memory().await.unwrap());
     let sequence = SequenceBuilder::new("budget-lookups")
@@ -35,7 +36,14 @@ async fn exact_lookup_returns_a_reservation_outside_the_recent_inventory() {
             state: OwnershipState::Owned,
             updated_at: now,
         };
-        storage.create_continuity_execution(&owner).await.unwrap();
+        async {
+            storage
+                .continuity()?
+                .create_continuity_execution(&owner)
+                .await
+        }
+        .await
+        .unwrap();
         owners.push(owner);
     }
     let owner = &owners[0];

@@ -159,7 +159,7 @@ pub async fn enqueue_job(
         .create_instance_admitted(&instance, entitlement_plan.max_active_instances)
         .await
     {
-        Ok(()) => {}
+        Ok(()) => orch8_engine::scheduler_wake::notify(&state.storage),
         Err(err @ StorageError::Conflict(_)) => {
             // Lost a concurrent race on the same idempotency key: return the
             // winner exactly like `POST /instances` does.
@@ -372,6 +372,7 @@ pub async fn cancel_job(
     {
         return Err(ApiError::Conflict(format!("job {id} already finished")));
     }
+    orch8_engine::scheduler_wake::notify(&state.storage);
     let refreshed = state
         .storage
         .get_instance(instance.id)

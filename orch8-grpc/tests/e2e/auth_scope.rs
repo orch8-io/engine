@@ -473,15 +473,19 @@ async fn assert_artifact_ack_wait_loses_inactive_key(expire: bool) {
         "id":instance_id,"sequence_id":sequence_id,"tenant_id":"test","namespace":"default","state":"scheduled","priority":"Normal","timezone":"UTC","metadata":{},"context":{},"created_at":chrono::Utc::now(),"updated_at":chrono::Utc::now()
     })).unwrap();
     server.storage.create_instance(&instance).await.unwrap();
-    let artifact = server
-        .storage
-        .put_artifact(
-            instance_id,
-            "application/octet-stream",
-            vec![7; 8192].into(),
-        )
-        .await
-        .unwrap();
+    let artifact = async {
+        server
+            .storage
+            .resources()?
+            .put_artifact(
+                instance_id,
+                "application/octet-stream",
+                vec![7; 8192].into(),
+            )
+            .await
+    }
+    .await
+    .unwrap();
     let open = orch8_grpc::proto::ArtifactTransferClient {
         payload: Some(orch8_grpc::proto::artifact_transfer_client::Payload::Open(
             orch8_grpc::proto::ArtifactTransferOpen {

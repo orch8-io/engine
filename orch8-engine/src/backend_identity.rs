@@ -12,6 +12,9 @@ impl BackendIdentity {
     pub(crate) fn new(storage: &Arc<dyn StorageBackend>) -> Self {
         Self(Arc::downgrade(storage))
     }
+    pub(crate) fn matches_borrowed(&self, storage: &dyn StorageBackend) -> bool {
+        self.is_live() && self.0.as_ptr().cast::<()>() == std::ptr::from_ref(storage).cast::<()>()
+    }
     pub(crate) fn is_live(&self) -> bool {
         self.0.strong_count() != 0
     }

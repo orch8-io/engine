@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "orch8_storage::InstanceStore::update_instance_state", reason = "Use a claim/state-fenced lifecycle operation or InstanceTx; a blind write can resurrect cancelled work." },
+]

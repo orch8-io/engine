@@ -1,6 +1,7 @@
 //! Unit tests for the evaluator module.
 
 use super::*;
+use orch8_storage::testing::fixtures::{ExecutionContextBuilder, StepBuilder};
 use orch8_types::sequence::{SequenceStatus, StepDef};
 
 #[test]
@@ -102,29 +103,11 @@ fn block_meta_returns_correct_types() {
 }
 
 fn mk_step(id: &str) -> BlockDefinition {
-    BlockDefinition::Step(Box::new(StepDef {
-        id: BlockId::new(id),
-        handler: "h".into(),
-        params: serde_json::Value::Null,
-        delay: None,
-        retry: None,
-        timeout: None,
-        rate_limit_key: None,
-        rate_budget: None,
-        placement: None,
-        send_window: None,
-        context_access: None,
-        cancellable: true,
-        wait_for_input: None,
-        queue_name: None,
-        deadline: None,
-        on_deadline_breach: None,
-        fallback_handler: None,
-        cache_key: None,
-        output_schema: None,
-        when: None,
-        compensation: None,
-    }))
+    BlockDefinition::Step(Box::new(
+        StepBuilder::new(id, "h")
+            .params(serde_json::Value::Null)
+            .build(),
+    ))
 }
 
 fn mk_node(
@@ -606,7 +589,7 @@ async fn seed_instance_ev(s: &SqliteStorage, id: InstanceId) {
         priority: Priority::Normal,
         timezone: "UTC".into(),
         metadata: serde_json::json!({}),
-        context: orch8_types::context::ExecutionContext::default(),
+        context: ExecutionContextBuilder::new().build(),
         concurrency_key: None,
         max_concurrency: None,
         idempotency_key: None,

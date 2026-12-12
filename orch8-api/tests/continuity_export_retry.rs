@@ -41,15 +41,19 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
         .state(InstanceState::Paused)
         .build();
     storage.create_instance(&instance).await.unwrap();
-    storage
-        .save_checkpoint(&Checkpoint {
-            id: uuid::Uuid::now_v7(),
-            instance_id: instance.id,
-            checkpoint_data: json!({"completed_blocks":[]}),
-            created_at: Utc::now(),
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .save_checkpoint(&Checkpoint {
+                id: uuid::Uuid::now_v7(),
+                instance_id: instance.id,
+                checkpoint_data: json!({"completed_blocks":[]}),
+                created_at: Utc::now(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let now = Utc::now();
     let execution = ContinuityExecution {
         continuity_id: ContinuityId::new(),
@@ -60,10 +64,14 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
         state: OwnershipState::Owned,
         updated_at: now,
     };
-    storage
-        .create_continuity_execution(&execution)
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&execution)
+            .await
+    }
+    .await
+    .unwrap();
     let destination = RuntimeId::new();
     for runtime in [execution.owner_runtime_id, destination] {
         let capabilities: RuntimeCapabilities = serde_json::from_value(json!({
@@ -71,10 +79,14 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
             "observed_at":now, "expires_at":now + Duration::hours(1)
         }))
         .unwrap();
-        storage
-            .upsert_runtime_capabilities(&instance.tenant_id, &capabilities)
-            .await
-            .unwrap();
+        async {
+            storage
+                .continuity()?
+                .upsert_runtime_capabilities(&instance.tenant_id, &capabilities)
+                .await
+        }
+        .await
+        .unwrap();
     }
     let placement = PlacementDecision {
         id: PlacementDecisionId::new(),
@@ -92,7 +104,14 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
         candidates: vec![],
         created_at: now,
     };
-    storage.save_placement_decision(&placement).await.unwrap();
+    async {
+        storage
+            .continuity()?
+            .save_placement_decision(&placement)
+            .await
+    }
+    .await
+    .unwrap();
     let handoff = ExecutionHandoff {
         id: HandoffId::new(),
         continuity_id: execution.continuity_id,
@@ -109,7 +128,9 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
         created_at: now,
         updated_at: now,
     };
-    storage.create_handoff(&handoff).await.unwrap();
+    async { storage.continuity()?.create_handoff(&handoff).await }
+        .await
+        .unwrap();
     let (wrapped, faults) = FaultStorage::wrap(storage.clone());
     if ambiguous {
         faults
@@ -179,17 +200,25 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
     let interrupted = client.post(&url).json(&body).send().await.unwrap();
     assert!(!interrupted.status().is_success(), "fault was not observed");
     assert_eq!(faults.injected(method), 1);
-    let owner = storage
-        .get_continuity_execution(&instance.tenant_id, execution.continuity_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let owner = async {
+        storage
+            .continuity()?
+            .get_continuity_execution(&instance.tenant_id, execution.continuity_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(owner.state, OwnershipState::Transferring);
-    let stored = storage
-        .get_handoff(&instance.tenant_id, handoff.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let stored = async {
+        storage
+            .continuity()?
+            .get_handoff(&instance.tenant_id, handoff.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert!(
         matches!(
             stored.state,
@@ -241,10 +270,14 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
             .state,
         InstanceState::Paused
     );
-    let provenance = storage
-        .list_provenance(&instance.tenant_id, execution.continuity_id, 100)
-        .await
-        .unwrap();
+    let provenance = async {
+        storage
+            .continuity()?
+            .list_provenance(&instance.tenant_id, execution.continuity_id, 100)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(
         provenance.len(),
         1,
@@ -311,16 +344,20 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
     // A transferred run continues under a fresh physical ID. Even a newer
     // coordinator epoch cannot revive the sealed source's physical identity.
     assert!(
-        !storage
-            .cas_continuity_owner(
-                &instance.tenant_id,
-                owner.continuity_id,
-                owner.epoch,
-                owner.owner_runtime_id,
-                &advanced
-            )
-            .await
-            .unwrap()
+        !async {
+            storage
+                .continuity()?
+                .cas_continuity_owner(
+                    &instance.tenant_id,
+                    owner.continuity_id,
+                    owner.epoch,
+                    owner.owner_runtime_id,
+                    &advanced,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     let mut destination_instance = instance.clone();
     destination_instance.id = orch8_types::ids::InstanceId::new();
@@ -330,16 +367,20 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
         .unwrap();
     advanced.current_instance_id = destination_instance.id;
     assert!(
-        storage
-            .cas_continuity_owner(
-                &instance.tenant_id,
-                owner.continuity_id,
-                owner.epoch,
-                owner.owner_runtime_id,
-                &advanced
-            )
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .cas_continuity_owner(
+                    &instance.tenant_id,
+                    owner.continuity_id,
+                    owner.epoch,
+                    owner.owner_runtime_id,
+                    &advanced,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     let stale_bundle = recover().send().await.unwrap();
     assert_eq!(stale_bundle.status(), StatusCode::CONFLICT);

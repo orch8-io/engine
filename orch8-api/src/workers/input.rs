@@ -33,14 +33,18 @@ pub(crate) async fn read(
         &task,
     )
     .await?;
-    let frozen = state
-        .storage
-        .get_published_delegation_input(&context.scope.tenant_id, id)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "delegation input"))?
-        .ok_or_else(|| {
-            ApiError::Conflict("no certified input is retained for this publication".into())
-        })?;
+    let frozen = async {
+        state
+            .storage
+            .continuity()?
+            .get_published_delegation_input(&context.scope.tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "delegation input"))?
+    .ok_or_else(|| {
+        ApiError::Conflict("no certified input is retained for this publication".into())
+    })?;
     if frozen.request_sha256() != context.request_sha256
         || frozen.reference() != &context.input
         || frozen.usage() != context.usage

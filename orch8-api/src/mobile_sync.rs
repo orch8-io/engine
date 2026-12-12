@@ -149,10 +149,14 @@ async fn handle_sync(
     // `create_command`: an empty tenant (insecure mode / root key without
     // X-Tenant-Id) skips the scope check.
     if !tenant_id.is_empty() {
-        let device = storage
-            .get_mobile_device(&req.device_id)
-            .await
-            .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?;
+        let device = async {
+            storage
+                .mobile_sync()?
+                .get_mobile_device(&req.device_id)
+                .await
+        }
+        .await
+        .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?;
         let owned = device.is_some_and(|d| d.tenant_id == tenant_id);
         if !owned {
             return Err(ApiError::NotFound(format!(
@@ -182,10 +186,14 @@ async fn handle_sync(
         .collect();
     // One transaction: a delayed retry cannot overwrite newer state, and the
     // 500-row worst case is a single round trip instead of 500 autocommits.
-    storage
-        .upsert_mobile_instance_status_batch(&statuses)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "mobile_instance_status"))?;
+    async {
+        storage
+            .mobile_sync()?
+            .upsert_mobile_instance_status_batch(&statuses)
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "mobile_instance_status"))?;
 
     let approvals: Vec<MobileApprovalRequest> = req
         .approval_requests
@@ -214,10 +222,14 @@ async fn handle_sync(
             resolved_at: None,
         })
         .collect();
-    storage
-        .insert_mobile_approvals_batch(&approvals)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "mobile_approval_requests"))?;
+    async {
+        storage
+            .mobile_sync()?
+            .insert_mobile_approvals_batch(&approvals)
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "mobile_approval_requests"))?;
 
     // Process step delegations — device asks server to resolve credentials
     // and execute steps that require secrets. Results come back as commands.
@@ -256,10 +268,14 @@ async fn handle_sync(
                 created_at: String::new(),
                 acked_at: None,
             };
-            storage
-                .create_mobile_command_if_absent(&error_cmd)
-                .await
-                .map_err(|e| ApiError::from_storage(e, "mobile_commands"))?;
+            async {
+                storage
+                    .mobile_sync()?
+                    .create_mobile_command_if_absent(&error_cmd)
+                    .await
+            }
+            .await
+            .map_err(|e| ApiError::from_storage(e, "mobile_commands"))?;
             continue;
         }
 
@@ -282,26 +298,38 @@ async fn handle_sync(
             created_at: String::new(),
             acked_at: None,
         };
-        storage
-            .create_mobile_command_if_absent(&result_cmd)
-            .await
-            .map_err(|e| ApiError::from_storage(e, "mobile_commands"))?;
+        async {
+            storage
+                .mobile_sync()?
+                .create_mobile_command_if_absent(&result_cmd)
+                .await
+        }
+        .await
+        .map_err(|e| ApiError::from_storage(e, "mobile_commands"))?;
     }
 
     if !req.command_acks.is_empty() {
-        storage
-            .ack_mobile_commands(&req.device_id, &req.command_acks)
-            .await
-            .map_err(|e| ApiError::from_storage(e, "mobile_commands"))?;
+        async {
+            storage
+                .mobile_sync()?
+                .ack_mobile_commands(&req.device_id, &req.command_acks)
+                .await
+        }
+        .await
+        .map_err(|e| ApiError::from_storage(e, "mobile_commands"))?;
         // Wake rows are tenant-scoped; correlate acks only within the
         // device's own tenant (resolved from the registration when the
         // caller carries no tenant, e.g. insecure mode / root key).
         let ack_tenant = if tenant_id.is_empty() {
-            storage
-                .get_mobile_device(&req.device_id)
-                .await
-                .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?
-                .map(|device| device.tenant_id)
+            async {
+                storage
+                    .mobile_sync()?
+                    .get_mobile_device(&req.device_id)
+                    .await
+            }
+            .await
+            .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?
+            .map(|device| device.tenant_id)
         } else {
             Some(tenant_id.clone())
         };
@@ -320,15 +348,23 @@ async fn handle_sync(
         }
     }
 
-    let pending = storage
-        .fetch_pending_commands(&req.device_id, 50)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "mobile_commands"))?;
+    let pending = async {
+        storage
+            .mobile_sync()?
+            .fetch_pending_commands(&req.device_id, 50)
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "mobile_commands"))?;
 
-    storage
-        .update_device_last_sync(&req.device_id)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?;
+    async {
+        storage
+            .mobile_sync()?
+            .update_device_last_sync(&req.device_id)
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?;
 
     let sync_interval_secs = if pending.is_empty() { 30 } else { 5 };
 
@@ -411,12 +447,16 @@ async fn enqueue_command(
     command: &MobileCommand,
     tenant_id: &str,
 ) -> Result<(), ApiError> {
-    state
-        .storage
-        .create_mobile_command_with_wake(command, tenant_id, chrono::Utc::now())
-        .await
-        .map(|_| ())
-        .map_err(|e| ApiError::from_storage(e, "mobile_commands"))
+    async {
+        state
+            .storage
+            .mobile_sync()?
+            .create_mobile_command_with_wake(command, tenant_id, chrono::Utc::now())
+            .await
+    }
+    .await
+    .map(|_| ())
+    .map_err(|e| ApiError::from_storage(e, "mobile_commands"))
 }
 
 // ---------------------------------------------------------------------------
@@ -449,11 +489,15 @@ async fn register_device(
     // already claimed by a different tenant. Fall open only in insecure/root
     // mode (empty tenant), matching the rest of this module.
     if !tenant_id.is_empty() {
-        let existing = state
-            .storage
-            .get_mobile_device(&req.device_id)
-            .await
-            .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?;
+        let existing = async {
+            state
+                .storage
+                .mobile_sync()?
+                .get_mobile_device(&req.device_id)
+                .await
+        }
+        .await
+        .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?;
         if let Some(existing) = existing
             && existing.tenant_id != tenant_id
         {
@@ -475,11 +519,15 @@ async fn register_device(
         registered_at: String::new(),
     };
 
-    state
-        .storage
-        .register_mobile_device(&device)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?;
+    async {
+        state
+            .storage
+            .mobile_sync()?
+            .register_mobile_device(&device)
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?;
 
     debug!(device_id = %req.device_id, "mobile device registered");
     Ok(StatusCode::CREATED)
@@ -501,12 +549,16 @@ async fn register_device_runtime(
     if let Some(binding) = crate::browser_sessions::device_binding(&binding) {
         crate::device_sessions::clamp_advertisement(binding, &mut req.capabilities)?;
     }
-    let device = state
-        .storage
-        .get_mobile_device(&device_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "mobile_devices"))?
-        .ok_or_else(|| ApiError::NotFound(format!("device {device_id}")))?;
+    let device = async {
+        state
+            .storage
+            .mobile_sync()?
+            .get_mobile_device(&device_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "mobile_devices"))?
+    .ok_or_else(|| ApiError::NotFound(format!("device {device_id}")))?;
     crate::auth::enforce_tenant_access(
         &tenant_ctx,
         &orch8_types::ids::TenantId::unchecked(&device.tenant_id),
@@ -524,11 +576,15 @@ async fn register_device_runtime(
     let now = chrono::Utc::now();
     crate::continuity::validate_runtime_registration(&req.capabilities, now)?;
     let tenant_id = orch8_types::ids::TenantId::unchecked(device.tenant_id);
-    state
-        .storage
-        .upsert_runtime_capabilities(&tenant_id, &req.capabilities)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .upsert_runtime_capabilities(&tenant_id, &req.capabilities)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
     debug!(
         device_id = %device_id,
         runtime_id = %req.capabilities.runtime_id,
@@ -570,24 +626,28 @@ async fn list_devices(
         {
             return Err(ApiError::InvalidArgument("Invalid exact device ID".into()));
         }
-        let item = state
-            .storage
-            .get_mobile_device(&device_id)
-            .await
-            .map_err(|e| ApiError::from_storage(e, "mobile_device"))?
-            .filter(|device| device.tenant_id == tenant && device.device_id == device_id)
-            .map(|device| {
-                serde_json::json!({
-                    "device_id": device.device_id,
-                    "tenant_id": device.tenant_id,
-                    "platform": device.platform,
-                    "app_version": device.app_version,
-                    "active": device.active,
-                    "last_sync_at": device.last_sync_at,
-                    "registered_at": device.registered_at,
-                    "has_push_token": device.push_token.is_some_and(|token| !token.is_empty()),
-                })
-            });
+        let item = async {
+            state
+                .storage
+                .mobile_sync()?
+                .get_mobile_device(&device_id)
+                .await
+        }
+        .await
+        .map_err(|e| ApiError::from_storage(e, "mobile_device"))?
+        .filter(|device| device.tenant_id == tenant && device.device_id == device_id)
+        .map(|device| {
+            serde_json::json!({
+                "device_id": device.device_id,
+                "tenant_id": device.tenant_id,
+                "platform": device.platform,
+                "app_version": device.app_version,
+                "active": device.active,
+                "last_sync_at": device.last_sync_at,
+                "registered_at": device.registered_at,
+                "has_push_token": device.push_token.is_some_and(|token| !token.is_empty()),
+            })
+        });
         let items: Vec<_> = item.into_iter().collect();
         return Ok(Json(serde_json::json!({
             "selection": { "tenant_id": tenant, "device_id": device_id },
@@ -596,11 +656,15 @@ async fn list_devices(
         })));
     }
 
-    let items = state
-        .storage
-        .list_mobile_devices(tenant_id.as_deref(), params.limit.min(500))
-        .await
-        .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?;
+    let items = async {
+        state
+            .storage
+            .mobile_sync()?
+            .list_mobile_devices(tenant_id.as_deref(), params.limit.min(500))
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?;
 
     Ok(Json(serde_json::json!({
         "items": items,
@@ -640,16 +704,20 @@ async fn list_approvals(
         ApiError::InvalidArgument("Mobile approval offset exceeds supported range".into())
     })?;
     let limit = params.limit.min(500);
-    let mut items = state
-        .storage
-        .list_mobile_approvals_page(
-            tenant_id.as_deref(),
-            params.state.as_deref(),
-            if limit == 0 { 0 } else { limit + 1 },
-            params.offset,
-        )
-        .await
-        .map_err(|e| ApiError::from_storage(e, "mobile_approval_requests"))?;
+    let mut items = async {
+        state
+            .storage
+            .mobile_sync()?
+            .list_mobile_approvals_page(
+                tenant_id.as_deref(),
+                params.state.as_deref(),
+                if limit == 0 { 0 } else { limit + 1 },
+                params.offset,
+            )
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "mobile_approval_requests"))?;
 
     let has_more = items.len() > limit as usize;
     items.truncate(limit as usize);
@@ -686,9 +754,7 @@ async fn resolve_approval(
     // Fetch the approval first (read-only) to verify existence and tenant
     // ownership BEFORE performing the irreversible DB mutation. This prevents
     // a cross-tenant attacker from resolving approvals they don't own.
-    let approval = state
-        .storage
-        .get_mobile_approval(&id)
+    let approval = async { state.storage.mobile_sync()?.get_mobile_approval(&id).await }
         .await
         .map_err(|e| ApiError::from_storage(e, "mobile_approval_requests"))?;
 
@@ -713,11 +779,15 @@ async fn resolve_approval(
     // Tenant ownership verified — now perform the DB mutation.
     let resolution = req.output.to_string();
 
-    let approval = state
-        .storage
-        .resolve_mobile_approval(&id, &resolution)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "mobile_approval_requests"))?;
+    let approval = async {
+        state
+            .storage
+            .mobile_sync()?
+            .resolve_mobile_approval(&id, &resolution)
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "mobile_approval_requests"))?;
 
     let Some(approval) = approval else {
         // Could happen if the approval was concurrently resolved between
@@ -771,15 +841,19 @@ async fn list_status(
         .map(|axum::Extension(ctx)| ctx.tenant_id.to_string())
         .or(params.tenant_id);
 
-    let items = state
-        .storage
-        .list_mobile_instance_status(
-            tenant_id.as_deref(),
-            params.device_id.as_deref(),
-            params.limit.min(500),
-        )
-        .await
-        .map_err(|e| ApiError::from_storage(e, "mobile_instance_status"))?;
+    let items = async {
+        state
+            .storage
+            .mobile_sync()?
+            .list_mobile_instance_status(
+                tenant_id.as_deref(),
+                params.device_id.as_deref(),
+                params.limit.min(500),
+            )
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "mobile_instance_status"))?;
 
     Ok(Json(serde_json::json!({
         "items": items,
@@ -813,12 +887,16 @@ async fn create_command(
     // `complete_step`) into another tenant's device queue. Same fall-open
     // convention as `resolve_approval`: an empty tenant (insecure mode /
     // root key without X-Tenant-Id) skips the scope check.
-    let device = state
-        .storage
-        .get_mobile_device(&req.device_id)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?
-        .ok_or_else(|| ApiError::NotFound(format!("device {} not found", req.device_id)))?;
+    let device = async {
+        state
+            .storage
+            .mobile_sync()?
+            .get_mobile_device(&req.device_id)
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "mobile_devices"))?
+    .ok_or_else(|| ApiError::NotFound(format!("device {} not found", req.device_id)))?;
     if !tenant_id.is_empty() && device.tenant_id != tenant_id {
         return Err(ApiError::NotFound(format!(
             "device {} not found",

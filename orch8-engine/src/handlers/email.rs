@@ -198,9 +198,7 @@ async fn resolve_attachments(ctx: &StepContext) -> Result<Vec<ResolvedAttachment
                 "email: attachment '{key}' does not belong to this instance"
             )));
         }
-        let bytes = ctx
-            .storage
-            .get_artifact(&key)
+        let bytes = async { ctx.storage.resources()?.get_artifact(&key).await }
             .await
             .map_err(|e| super::blob::artifact_step_err("email attachment fetch", &e))?
             .ok_or_else(|| permanent(format!("email: attachment artifact not found: {key}")))?;
@@ -1021,15 +1019,18 @@ mod tests {
         let (base, rx) = mock_http(200, r#"{"id":"re_123"}"#).await;
         crate::handlers::builtin::mark_url_safe_for_test(&format!("{base}/emails")).await;
         let mut ctx = ctx_with(json!({})).await;
-        let aref = ctx
-            .storage
-            .put_artifact(
-                ctx.instance_id,
-                "text/plain",
-                bytes::Bytes::from_static(b"hello-attachment"),
-            )
-            .await
-            .unwrap();
+        let aref = async {
+            ctx.storage
+                .resources()?
+                .put_artifact(
+                    ctx.instance_id,
+                    "text/plain",
+                    bytes::Bytes::from_static(b"hello-attachment"),
+                )
+                .await
+        }
+        .await
+        .unwrap();
         ctx.params = json!({
             "provider": "resend", "api_key": "re_secret", "api_base_url": base,
             "from": "Acme <no-reply@acme.test>", "to": ["b@example.com"], "cc": "c@example.com",

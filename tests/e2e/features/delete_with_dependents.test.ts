@@ -67,8 +67,7 @@ describe("Delete with Dependents", () => {
     });
     await client.waitForState(id, "completed", { timeoutMs: 5_000 });
 
-    // Delete should cascade-remove terminal instances and succeed.
-    await client.deleteSequence(seq.id);
+    await client.deleteSettledSequence(seq.id);
 
     // Verify sequence is gone.
     try {

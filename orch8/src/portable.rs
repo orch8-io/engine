@@ -80,7 +80,13 @@ impl Engine {
             checkpoint_data,
             created_at: Utc::now(),
         };
-        self.storage_backend().save_checkpoint(&checkpoint).await?;
+        async {
+            self.storage_backend()
+                .resources()?
+                .save_checkpoint(&checkpoint)
+                .await
+        }
+        .await?;
         Ok(checkpoint)
     }
 
@@ -106,10 +112,13 @@ impl Engine {
             state: OwnershipState::Owned,
             updated_at: Utc::now(),
         };
-        let continuity = self
-            .storage_backend()
-            .ensure_continuity_execution(&candidate)
-            .await?;
+        let continuity = async {
+            self.storage_backend()
+                .continuity()?
+                .ensure_continuity_execution(&candidate)
+                .await
+        }
+        .await?;
         if continuity.owner_runtime_id != options.source_runtime_id
             || continuity.current_instance_id != instance.id
             || !matches!(
@@ -135,11 +144,14 @@ impl Engine {
             payload_encryptor,
         )
         .await?;
-        let encrypted_payload = self
-            .storage_backend()
-            .get_artifact(&signed_manifest.manifest.payload_artifact.key)
-            .await?
-            .ok_or(orch8_engine::capsule::CapsuleServiceError::MissingArtifact)?;
+        let encrypted_payload = async {
+            self.storage_backend()
+                .resources()?
+                .get_artifact(&signed_manifest.manifest.payload_artifact.key)
+                .await
+        }
+        .await?
+        .ok_or(orch8_engine::capsule::CapsuleServiceError::MissingArtifact)?;
         Ok(PortableCapsule {
             signed_manifest,
             encrypted_payload,
@@ -214,12 +226,14 @@ impl Engine {
         destination_instance_id: InstanceId,
     ) -> Result<(), Error> {
         let storage = self.storage_backend();
-        let manifest = storage
-            .get_capsule_manifest(self.tenant_id(), capsule_id)
-            .await?
-            .ok_or_else(|| {
-                Error::Config("portable capsule does not exist in this tenant".into())
-            })?;
+        let manifest = async {
+            storage
+                .continuity()?
+                .get_capsule_manifest(self.tenant_id(), capsule_id)
+                .await
+        }
+        .await?
+        .ok_or_else(|| Error::Config("portable capsule does not exist in this tenant".into()))?;
         let accepted = ContinuityExecution {
             continuity_id: manifest.continuity_id,
             tenant_id: self.tenant_id().clone(),
@@ -251,10 +265,13 @@ impl Engine {
             Error::Config("imported capsule conflicts with an existing continuity identity".into())
         };
         let tenant = self.tenant_id();
-        if let Some(existing) = self
-            .storage_backend()
-            .get_continuity_execution(tenant, manifest.continuity_id)
-            .await?
+        if let Some(existing) = async {
+            self.storage_backend()
+                .continuity()?
+                .get_continuity_execution(tenant, manifest.continuity_id)
+                .await
+        }
+        .await?
         {
             let matches_pending = &existing.tenant_id == tenant
                 && existing.owner_runtime_id == manifest.source_runtime_id
@@ -269,24 +286,30 @@ impl Engine {
                     OwnershipState::Owned | OwnershipState::Completed
                 )
                 && destination_instance_id.is_none_or(|id| id == existing.current_instance_id)
-                && self
-                    .storage_backend()
-                    .is_capsule_import_instance(
-                        tenant,
-                        manifest.capsule_id,
-                        destination_runtime_id,
-                        existing.current_instance_id,
-                    )
-                    .await?;
+                && async {
+                    self.storage_backend()
+                        .continuity()?
+                        .is_capsule_import_instance(
+                            tenant,
+                            manifest.capsule_id,
+                            destination_runtime_id,
+                            existing.current_instance_id,
+                        )
+                        .await
+                }
+                .await?;
             if !matches_pending && !already_accepted {
                 return Err(conflict());
             }
         }
         if let Some(id) = destination_instance_id
-            && let Some(existing) = self
-                .storage_backend()
-                .get_continuity_execution_by_instance(tenant, id)
-                .await?
+            && let Some(existing) = async {
+                self.storage_backend()
+                    .continuity()?
+                    .get_continuity_execution_by_instance(tenant, id)
+                    .await
+            }
+            .await?
             && existing.continuity_id != manifest.continuity_id
         {
             return Err(conflict());

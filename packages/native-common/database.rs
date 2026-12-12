@@ -49,7 +49,17 @@ impl Owner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        drop(retired);
+        if let Some(file) = retired {
+            // A concurrently spawned child can inherit the descriptor until exec.
+            // Release the lock now so that child cannot delay the next owner.
+            let _ = file.unlock();
+        }
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -60,8 +70,13 @@ pub(crate) async fn initialize(
     build: impl std::future::Future<Output = Result<orch8::Engine, orch8::Error>> + Send + 'static,
 ) -> Result<(orch8::Engine, Option<Arc<Owner>>), String> {
     tokio::spawn(async move {
-        let engine = build.await.map_err(|error| error.to_string())?;
-        Ok((engine, database))
+        match build.await {
+            Ok(engine) => Ok((engine, database)),
+            Err(error) => {
+                drop(database);
+                Err(error.to_string())
+            }
+        }
     })
     .await
     .map_err(|_| "native database initialization task failed".to_owned())?

@@ -113,11 +113,15 @@ async fn builtin_expiry_does_not_require_periodic_cleanup() {
         InstanceState::Failed
     );
     assert!(
-        backend
-            .get_instance_kv(run.id, "expiry_canary")
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            backend
+                .resources()?
+                .get_instance_kv(run.id, "expiry_canary")
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
     for receipt in hub.close() {
         receipt.await.unwrap();
@@ -184,15 +188,23 @@ async fn native_result_after_expiry_keeps_dispatched_receipt_without_committing_
         backend.get_instance(run.id).await.unwrap().unwrap().state,
         InstanceState::Failed
     );
-    let execution = backend
-        .get_continuity_execution_by_instance(&tenant, run.id)
-        .await
-        .unwrap()
-        .unwrap();
-    let receipts = backend
-        .list_effect_receipts(&tenant, execution.continuity_id, 10)
-        .await
-        .unwrap();
+    let execution = async {
+        backend
+            .continuity()?
+            .get_continuity_execution_by_instance(&tenant, run.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
+    let receipts = async {
+        backend
+            .continuity()?
+            .list_effect_receipts(&tenant, execution.continuity_id, 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(receipts.len(), 1);
     assert_eq!(
         receipts[0].state,
@@ -303,10 +315,14 @@ async fn native_preflight_expiry(tree: bool, after_claim: usize) {
             backend.get_instance(run.id).await.unwrap().unwrap().state,
             InstanceState::Failed
         );
-        let receipts = backend
-            .list_instance_effect_receipts(&tenant, run.id, 10)
-            .await
-            .unwrap();
+        let receipts = async {
+            backend
+                .continuity()?
+                .list_instance_effect_receipts(&tenant, run.id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(
             receipts[0].state,

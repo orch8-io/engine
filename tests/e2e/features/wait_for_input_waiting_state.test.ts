@@ -9,6 +9,7 @@
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import { Orch8Client, testSequence, step, uuid } from "../client.ts";
 import { startServer, stopServer } from "../harness.ts";
 import type { ServerHandle } from "../harness.ts";
@@ -26,6 +27,19 @@ async function sendHumanInput(
     { custom: `human_input:${blockId}` } as unknown as string,
     payload,
   );
+}
+
+async function waitForApproval(tenantId: string, instanceId: string, blockId: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const { items } = await client.listApprovals({
+      tenant_id: tenantId,
+      execution_id: instanceId,
+    }) as { items: Array<{ block_id: string }> };
+    if (items.some((item) => item.block_id === blockId)) return;
+    await delay(50);
+  }
+  throw new Error(`Timed out waiting for approval for instance ${instanceId}, block ${blockId}`);
 }
 
 describe("Wait-for-input Waiting State", () => {
@@ -129,12 +143,10 @@ describe("Wait-for-input Waiting State", () => {
       namespace: "default",
     });
 
-    // First step waits.
-    await client.waitForState(id, "waiting", { timeoutMs: 10_000 });
+    await waitForApproval(tenantId, id, "step1");
     await sendHumanInput(id, "step1", { value: "yes" });
 
-    // Second step waits.
-    await client.waitForState(id, "waiting", { timeoutMs: 10_000 });
+    await waitForApproval(tenantId, id, "step2");
     await sendHumanInput(id, "step2", { value: "yes" });
 
     // Both steps done → completed.

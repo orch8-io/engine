@@ -205,11 +205,15 @@ pub(crate) async fn list_peers(
 ) -> Result<Json<Vec<FederationPeerRecord>>, ApiError> {
     let tenant = tenant_of(&tenant_ctx, &admin, query.tenant_id.as_deref())?;
     Ok(Json(
-        state
-            .storage
-            .list_federation_peers(&tenant)
-            .await
-            .map_err(map_peer_storage)?,
+        async {
+            state
+                .storage
+                .continuity()?
+                .list_federation_peers(&tenant)
+                .await
+        }
+        .await
+        .map_err(map_peer_storage)?,
     ))
 }
 
@@ -230,23 +234,31 @@ pub(crate) async fn create_peer(
 ) -> Result<(StatusCode, Json<FederationPeerRecord>), ApiError> {
     require_admin(&admin)?;
     let tenant = tenant_of(&tenant_ctx, &admin, req.tenant_id.as_deref())?;
-    if state
-        .storage
-        .get_federation_peer(&tenant, req.peer_id)
-        .await
-        .map_err(map_peer_storage)?
-        .is_some()
+    if async {
+        state
+            .storage
+            .continuity()?
+            .get_federation_peer(&tenant, req.peer_id)
+            .await
+    }
+    .await
+    .map_err(map_peer_storage)?
+    .is_some()
     {
         return Err(ApiError::Conflict(
             "peer already registered; use PUT to update".into(),
         ));
     }
     let record = build_peer(req, tenant, Utc::now())?;
-    state
-        .storage
-        .upsert_federation_peer(&record)
-        .await
-        .map_err(map_peer_storage)?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .upsert_federation_peer(&record)
+            .await
+    }
+    .await
+    .map_err(map_peer_storage)?;
     Ok((StatusCode::CREATED, Json(record)))
 }
 
@@ -262,13 +274,17 @@ pub(crate) async fn get_peer(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<FederationPeerRecord>, ApiError> {
     let tenant = tenant_of(&tenant_ctx, &admin, query.tenant_id.as_deref())?;
-    state
-        .storage
-        .get_federation_peer(&tenant, FederationPeerId::from_uuid(peer_id))
-        .await
-        .map_err(map_peer_storage)?
-        .map(Json)
-        .ok_or_else(|| ApiError::NotFound(format!("federation peer {peer_id}")))
+    async {
+        state
+            .storage
+            .continuity()?
+            .get_federation_peer(&tenant, FederationPeerId::from_uuid(peer_id))
+            .await
+    }
+    .await
+    .map_err(map_peer_storage)?
+    .map(Json)
+    .ok_or_else(|| ApiError::NotFound(format!("federation peer {peer_id}")))
 }
 
 #[utoipa::path(put, path = "/federation/peers/{peer_id}", tag = "federation",
@@ -294,18 +310,26 @@ pub(crate) async fn update_peer(
         ));
     }
     let tenant = tenant_of(&tenant_ctx, &admin, req.tenant_id.as_deref())?;
-    let existing = state
-        .storage
-        .get_federation_peer(&tenant, req.peer_id)
-        .await
-        .map_err(map_peer_storage)?
-        .ok_or_else(|| ApiError::NotFound(format!("federation peer {peer_id}")))?;
+    let existing = async {
+        state
+            .storage
+            .continuity()?
+            .get_federation_peer(&tenant, req.peer_id)
+            .await
+    }
+    .await
+    .map_err(map_peer_storage)?
+    .ok_or_else(|| ApiError::NotFound(format!("federation peer {peer_id}")))?;
     let record = build_peer(req, tenant, existing.created_at)?;
-    state
-        .storage
-        .upsert_federation_peer(&record)
-        .await
-        .map_err(map_peer_storage)?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .upsert_federation_peer(&record)
+            .await
+    }
+    .await
+    .map_err(map_peer_storage)?;
     Ok(Json(record))
 }
 
@@ -326,11 +350,15 @@ pub(crate) async fn delete_peer(
 ) -> Result<StatusCode, ApiError> {
     require_admin(&admin)?;
     let tenant = tenant_of(&tenant_ctx, &admin, query.tenant_id.as_deref())?;
-    if state
-        .storage
-        .delete_federation_peer(&tenant, FederationPeerId::from_uuid(peer_id))
-        .await
-        .map_err(map_peer_storage)?
+    if async {
+        state
+            .storage
+            .continuity()?
+            .delete_federation_peer(&tenant, FederationPeerId::from_uuid(peer_id))
+            .await
+    }
+    .await
+    .map_err(map_peer_storage)?
     {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -377,17 +405,21 @@ pub(crate) async fn list_calls(
     }
     let instance_id = InstanceId::from_uuid(query.instance_id);
     let block_id = query.block_id.map(BlockId::new);
-    let mut items = state
-        .storage
-        .list_federation_call_locators(
-            &tenant_id,
-            instance_id,
-            block_id.as_ref(),
-            query.after,
-            PAGE_SIZE + 1,
-        )
-        .await
-        .map_err(|error| ApiError::from_storage(error, "federation calls"))?;
+    let mut items = async {
+        state
+            .storage
+            .continuity()?
+            .list_federation_call_locators(
+                &tenant_id,
+                instance_id,
+                block_id.as_ref(),
+                query.after,
+                PAGE_SIZE + 1,
+            )
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "federation calls"))?;
     let next_after = if items.len() > PAGE_SIZE as usize {
         items.truncate(PAGE_SIZE as usize);
         items.last().map(|call| call.call_id)
@@ -415,13 +447,17 @@ pub(crate) async fn get_call(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<FederationCall>, ApiError> {
     let tenant = tenant_of(&tenant_ctx, &admin, query.tenant_id.as_deref())?;
-    state
-        .storage
-        .get_federation_call(&tenant, call_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "federation call"))?
-        .map(Json)
-        .ok_or_else(|| ApiError::NotFound(format!("federation call {call_id}")))
+    async {
+        state
+            .storage
+            .continuity()?
+            .get_federation_call(&tenant, call_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "federation call"))?
+    .map(Json)
+    .ok_or_else(|| ApiError::NotFound(format!("federation call {call_id}")))
 }
 
 /// Uniform refusal: never tells an unauthenticated caller *why*.
@@ -447,13 +483,17 @@ pub(crate) async fn inbound(
     let key = signing_key(&state)?.clone();
     let now = Utc::now();
     let tenant = message.envelope.tenant_id.clone();
-    let peer = state
-        .storage
-        .get_federation_peer(&tenant, message.envelope.peer_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "federation peer"))?
-        .filter(|peer| peer.is_active(now))
-        .ok_or_else(denied)?;
+    let peer = async {
+        state
+            .storage
+            .continuity()?
+            .get_federation_peer(&tenant, message.envelope.peer_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "federation peer"))?
+    .filter(|peer| peer.is_active(now))
+    .ok_or_else(denied)?;
     let payload = orch8_engine::federation::open_message(&peer.inbound_trust_root(), &message, now)
         .map_err(|reason| {
             tracing::warn!(peer_id = %peer.peer_id, %reason, "federation envelope rejected");
@@ -503,7 +543,8 @@ pub(crate) async fn inbound(
                     delivered_at: None,
                 };
                 match state.storage.enqueue_signal_if_active(&signal).await {
-                    Ok(()) | Err(StorageError::TerminalTarget { .. }) => {}
+                    Ok(()) => orch8_engine::scheduler_wake::notify(&state.storage),
+                    Err(StorageError::TerminalTarget { .. }) => {}
                     Err(error) => return Err(ApiError::from_storage(error, "signal")),
                 }
                 if matches!(
@@ -591,7 +632,15 @@ async fn bind_call_scope(
         state: OwnershipState::Owned,
         updated_at: now,
     };
-    if let Err(error) = state.storage.ensure_continuity_execution(&execution).await {
+    if let Err(error) = async {
+        state
+            .storage
+            .continuity()?
+            .ensure_continuity_execution(&execution)
+            .await
+    }
+    .await
+    {
         tracing::warn!(instance_id = %instance.id, %error, "federation continuity scope not recorded");
     }
 }
@@ -697,6 +746,7 @@ async fn start_instance(
     {
         Ok(()) => {
             bind_call_scope(state, peer, request.call_id, &instance, now).await;
+            orch8_engine::scheduler_wake::notify(&state.storage);
             tracing::info!(
                 instance_id = %instance.id,
                 peer_id = %peer.peer_id,
@@ -724,10 +774,14 @@ async fn record_receipt(
     message: &SignedFederationMessage,
     instance: &TaskInstance,
 ) {
-    let Ok(Some(execution)) = state
-        .storage
-        .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
-        .await
+    let Ok(Some(execution)) = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
+            .await
+    }
+    .await
     else {
         return;
     };
@@ -747,10 +801,14 @@ async fn record_receipt(
                 out
             })
     };
-    match state
-        .storage
-        .accept_federation_message(&message.envelope, &digest, Utc::now())
-        .await
+    match async {
+        state
+            .storage
+            .continuity()?
+            .accept_federation_message(&message.envelope, &digest, Utc::now())
+            .await
+    }
+    .await
     {
         Ok(true) => {}
         Ok(false) => {
@@ -839,12 +897,16 @@ async fn returned_outputs(
         };
         let value = match output.output_ref.as_deref() {
             Some("__retry__" | "__in_progress__") => continue,
-            Some(reference) => state
-                .storage
-                .get_externalized_state(instance_id, reference)
-                .await
-                .map_err(|error| ApiError::from_storage(error, "output"))?
-                .unwrap_or(serde_json::Value::Null),
+            Some(reference) => async {
+                state
+                    .storage
+                    .resources()?
+                    .get_externalized_state(instance_id, reference)
+                    .await
+            }
+            .await
+            .map_err(|error| ApiError::from_storage(error, "output"))?
+            .unwrap_or(serde_json::Value::Null),
             None => output.output,
         };
         out.insert(block_id.as_str().to_owned(), value);

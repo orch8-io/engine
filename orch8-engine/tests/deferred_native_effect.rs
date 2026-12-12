@@ -35,8 +35,8 @@ backend_test!(async fn deferred_native_preparation_survives_adapter_replacement(
     first.register_with_deferred_effect_admission("native",|_ctx|async{Err(StepError::ClaimLost)});
     assert!(matches!(execute_step_dry(&b.storage,&first,exec()).await,Err(EngineError::ClaimLost{..})));
     drop(first);
-    let ledger=b.storage.get_continuity_execution_by_instance(&instance.tenant_id,instance.id).await.unwrap().unwrap();
-    assert_eq!(b.storage.list_effect_receipts(&instance.tenant_id,ledger.continuity_id,10).await.unwrap()[0].state,EffectState::Prepared);
+    let ledger=async { b.storage.continuity()?.get_continuity_execution_by_instance(&instance.tenant_id,instance.id).await }.await.unwrap().unwrap();
+    assert_eq!(async { b.storage.continuity()?.list_effect_receipts(&instance.tenant_id,ledger.continuity_id,10).await }.await.unwrap()[0].state,EffectState::Prepared);
     let calls=Arc::new(AtomicUsize::new(0));let counter=calls.clone();
     let mut replacement=HandlerRegistry::new();
     replacement.register_with_deferred_effect_admission("native",move|ctx|{
@@ -48,7 +48,7 @@ backend_test!(async fn deferred_native_preparation_survives_adapter_replacement(
     });
     execute_step_dry(&b.storage,&replacement,exec()).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst),1);
-    let receipts=b.storage.list_effect_receipts(&instance.tenant_id,ledger.continuity_id,10).await.unwrap();
+    let receipts=async { b.storage.continuity()?.list_effect_receipts(&instance.tenant_id,ledger.continuity_id,10).await }.await.unwrap();
     assert_eq!(receipts.len(),1);assert_eq!(receipts[0].state,EffectState::Committed);
     assert_eq!(receipts[0].provider_receipt_id.as_deref(),Some("native-provider"));
 });

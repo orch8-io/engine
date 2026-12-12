@@ -65,11 +65,10 @@ async fn liveness_is_stamped_between_phases_of_one_iteration() {
             .unwrap(),
     );
     let (storage, faults) = FaultStorage::wrap(inner);
-    // The second iteration's signal sweep stalls for 1.2 s.
-    faults
-        .on("get_signalled_instance_ids")
-        .nth(2)
-        .delay(Duration::from_millis(1_200));
+    // Rendezvous inside the first iteration: observe before claim completion
+    // and again inside its later sweep, without assuming scheduler wall time.
+    let claim_phase = faults.on("claim_due_instances").times(1).pause();
+    let sweep_phase = faults.on("get_signalled_instance_ids").times(1).pause();
 
     let mut config = test_scheduler_config();
     config.tick_interval_ms = 400;
@@ -95,16 +94,33 @@ async fn liveness_is_stamped_between_phases_of_one_iteration() {
         }
     });
 
-    // Iteration 1 at t=0, iteration 2 starts at t=400 ms and sits in the
-    // stalled sweep until ~1600 ms. At t=1000 ms the last stamp must be the
-    // post-claim one from iteration 2 (age ~600 ms), not iteration 1's
-    // (age ~1000 ms).
-    tokio::time::sleep(Duration::from_millis(1_000)).await;
-    let age = liveness.tick_age().expect("armed");
+    tokio::time::timeout(Duration::from_secs(10), claim_phase.entered())
+        .await
+        .expect("first claim phase entered");
+    let ready_before_claim = liveness.is_ready();
+    claim_phase.release();
+    tokio::time::timeout(Duration::from_secs(10), sweep_phase.entered())
+        .await
+        .expect("same iteration reached signal sweep");
+    let ready_during_sweep = liveness.is_ready();
+    let iteration_still_running = !handle.is_finished();
     cancel.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    sweep_phase.release();
+    tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("scheduler stopped")
+        .expect("scheduler task did not panic")
+        .expect("scheduler exited cleanly");
     assert!(
-        age < Duration::from_millis(850),
-        "no mid-iteration stamp: tick age {age:?}"
+        !ready_before_claim,
+        "startup grace is not scheduler progress"
+    );
+    assert!(
+        iteration_still_running,
+        "the first iteration remains in its sweep"
+    );
+    assert!(
+        ready_during_sweep,
+        "claim completion must stamp liveness before the iteration's later sweep finishes"
     );
 }

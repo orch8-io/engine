@@ -43,7 +43,6 @@ use orch8_types::migration::{
     cron_schedule_digest, target_runtime_id,
 };
 use serde::Serialize;
-use serde_json::json;
 
 use crate::OutputFormat;
 
@@ -451,7 +450,7 @@ pub async fn migrate(args: &MigrateToArgs, global_tenant: Option<&str>) -> Resul
                 {
                     flush(
                         &destination,
-                        storage.as_ref(),
+                        native.as_ref(),
                         migration_id,
                         &source_engine_id,
                         &mut batch,
@@ -474,7 +473,7 @@ pub async fn migrate(args: &MigrateToArgs, global_tenant: Option<&str>) -> Resul
         if batch.len() >= IMPORT_BATCH || batch_bytes >= DIRECT_IMPORT_BYTES {
             flush(
                 &destination,
-                storage.as_ref(),
+                native.as_ref(),
                 migration_id,
                 &source_engine_id,
                 &mut batch,
@@ -489,7 +488,7 @@ pub async fn migrate(args: &MigrateToArgs, global_tenant: Option<&str>) -> Resul
     }
     flush(
         &destination,
-        storage.as_ref(),
+        native.as_ref(),
         migration_id,
         &source_engine_id,
         &mut batch,
@@ -678,9 +677,13 @@ async fn collect_terminal_history(
     let mut payloads = Vec::new();
     let mut after = None;
     loop {
-        let page = storage
-            .list_externalized_entries(id, after.as_deref(), PAGE)
-            .await?;
+        let page = async {
+            storage
+                .resources()?
+                .list_externalized_entries(id, after.as_deref(), PAGE)
+                .await
+        }
+        .await?;
         let done = page.len() < PAGE as usize;
         after = page.last().map(|entry| entry.ref_key.clone());
         payloads.extend(page);
@@ -856,8 +859,8 @@ async fn finalize_fenced_snapshot(
 ) -> Result<Result<MigratedInstance, String>> {
     let id = migrated.instance.id;
     let references = artifacts::reachable_artifacts(&migrated);
-    let can_stage_artifacts =
-        storage.artifacts_enabled() && capabilities.supports(MIGRATION_ARTIFACTS_DOMAIN, 1);
+    let can_stage_artifacts = storage.resources()?.artifacts_enabled()
+        && capabilities.supports(MIGRATION_ARTIFACTS_DOMAIN, 1);
     if !references.is_empty() {
         if !can_stage_artifacts {
             if !resuming {
@@ -905,7 +908,13 @@ async fn collect_externalized_payloads(
         let after = entries
             .last()
             .map(|entry: &orch8_storage::externalizing::ExternalizedEntry| entry.ref_key.as_str());
-        let page = storage.list_externalized_entries(id, after, PAGE).await?;
+        let page = async {
+            storage
+                .resources()?
+                .list_externalized_entries(id, after, PAGE)
+                .await
+        }
+        .await?;
         let size = page.len();
         entries.extend(page);
         if size < PAGE as usize {
@@ -920,18 +929,31 @@ async fn unsupported_state(
     capabilities: &MigrationCapabilities,
 ) -> Result<Option<String>> {
     let domain = if !capabilities.supports(MIGRATION_KV_DOMAIN, 1)
-        && !storage.list_instance_kv_page(id, None, 1).await?.is_empty()
+        && !async {
+            storage
+                .resources()?
+                .list_instance_kv_page(id, None, 1)
+                .await
+        }
+        .await?
+        .is_empty()
     {
         MIGRATION_KV_DOMAIN
     } else if !capabilities.supports(MIGRATION_CHECKPOINT_DOMAIN, 1)
-        && !storage.list_checkpoint_page(id, None, 1).await?.is_empty()
+        && !async { storage.resources()?.list_checkpoint_page(id, None, 1).await }
+            .await?
+            .is_empty()
     {
         MIGRATION_CHECKPOINT_DOMAIN
     } else if !capabilities.supports(MIGRATION_EXTERNALIZED_DOMAIN, 1)
-        && !storage
-            .list_externalized_entries(id, None, 1)
-            .await?
-            .is_empty()
+        && !async {
+            storage
+                .resources()?
+                .list_externalized_entries(id, None, 1)
+                .await
+        }
+        .await?
+        .is_empty()
     {
         MIGRATION_EXTERNALIZED_DOMAIN
     } else {
@@ -949,9 +971,13 @@ async fn collect_durable_state(
     let mut state = MigratedInstanceState::default();
     let mut after = None;
     loop {
-        let page = storage
-            .list_instance_kv_page(id, after.as_deref(), PAGE)
-            .await?;
+        let page = async {
+            storage
+                .resources()?
+                .list_instance_kv_page(id, after.as_deref(), PAGE)
+                .await
+        }
+        .await?;
         let done = page.len() < PAGE as usize;
         after = page.last().map(|entry| entry.key.clone());
         state.instance_kv.extend(page);
@@ -961,7 +987,13 @@ async fn collect_durable_state(
     }
     let mut after = None;
     loop {
-        let page = storage.list_checkpoint_page(id, after, PAGE).await?;
+        let page = async {
+            storage
+                .resources()?
+                .list_checkpoint_page(id, after, PAGE)
+                .await
+        }
+        .await?;
         let done = page.len() < PAGE as usize;
         after = page.last().map(|checkpoint| checkpoint.id);
         state.checkpoints.extend(page);
@@ -1014,14 +1046,18 @@ async fn collect_effect_receipts(
     let mut receipts = Vec::new();
     let mut cursor = None;
     loop {
-        let page = storage
-            .page_effect_receipts(
-                &fenced.tenant_id,
-                fenced.continuity_id,
-                cursor.as_ref(),
-                PAGE,
-            )
-            .await?;
+        let page = async {
+            storage
+                .continuity()?
+                .page_effect_receipts(
+                    &fenced.tenant_id,
+                    fenced.continuity_id,
+                    cursor.as_ref(),
+                    PAGE,
+                )
+                .await
+        }
+        .await?;
         receipts.extend(page.receipts);
         let Some(next) = page.next else {
             return Ok(receipts);
@@ -1036,15 +1072,19 @@ async fn release_fence(storage: &dyn StorageBackend, fenced: &ContinuityExecutio
         updated_at: Utc::now(),
         ..fenced.clone()
     };
-    storage
-        .cas_continuity_owner(
-            &fenced.tenant_id,
-            fenced.continuity_id,
-            fenced.epoch,
-            fenced.owner_runtime_id,
-            &next,
-        )
-        .await?;
+    async {
+        storage
+            .continuity()?
+            .cas_continuity_owner(
+                &fenced.tenant_id,
+                fenced.continuity_id,
+                fenced.epoch,
+                fenced.owner_runtime_id,
+                &next,
+            )
+            .await
+    }
+    .await?;
     Ok(())
 }
 
@@ -1334,7 +1374,7 @@ async fn stage_for_review(
 /// Stage the batch or import it and finalize acknowledged source executions.
 async fn flush(
     destination: &MigrationDestination<'_>,
-    storage: &dyn StorageBackend,
+    native: &SqliteStorage,
     migration_id: uuid::Uuid,
     source_engine_id: &str,
     batch: &mut Vec<MigratedInstance>,
@@ -1392,44 +1432,28 @@ async fn flush(
             updated_at: Utc::now(),
             ..fenced.clone()
         };
-        let applied = storage
-            .cas_continuity_owner(
-                &fenced.tenant_id,
-                fenced.continuity_id,
-                fenced.epoch,
-                fenced.owner_runtime_id,
+        // Finalize the ownership fence and source halt in one guarded native
+        // transaction. It only updates routing/state metadata, so encrypted
+        // payloads are never read or rewritten through an unwrapped backend.
+        if !native
+            .finalize_cloud_migration_source(
+                &migrated.instance,
+                fenced,
                 &committed,
+                &migration_id.to_string(),
+                destination.base,
             )
-            .await?;
-        if !applied {
-            let current = storage
-                .get_continuity_execution(&fenced.tenant_id, fenced.continuity_id)
-                .await?;
-            if current.is_none_or(|c| c.owner_runtime_id != owner) {
-                report.refused.push(Refusal {
-                    instance_id: id.to_string(),
-                    reason: "local ownership changed during commit; inspect before re-running"
+            .await
+            .context("source instance changed during migration commit")?
+        {
+            report.refused.push(Refusal {
+                instance_id: id.to_string(),
+                reason:
+                    "source snapshot or ownership changed during commit; inspect before re-running"
                         .into(),
-                });
-                continue;
-            }
+            });
+            continue;
         }
-        storage
-            .update_instance_state(id, InstanceState::Paused, None)
-            .await?;
-        storage
-            .merge_instance_metadata(
-                id,
-                &json!({MIGRATION_METADATA_KEY: {
-                    "id": migration_id.to_string(),
-                    "phase": "committed",
-                    "target": destination.base,
-                    "signal_target": destination.base,
-                    "target_epoch": ack.epoch,
-                    "at": Utc::now(),
-                }}),
-            )
-            .await?;
         report.migrated.push(id.to_string());
     }
     Ok(())

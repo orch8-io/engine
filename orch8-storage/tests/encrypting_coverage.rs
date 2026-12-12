@@ -9,6 +9,7 @@
 //! a new `StorageBackend` method is added but the decorator forgets to
 //! encrypt/decrypt, silently storing plaintext.
 
+use orch8_storage::OptionalCapabilities as _;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -20,8 +21,7 @@ use orch8_storage::artifacts::ObjectArtifactStore;
 use orch8_storage::encrypting::EncryptingStorage;
 use orch8_storage::sqlite::SqliteStorage;
 use orch8_storage::{
-    AdminStore, ContinuityStore, InstanceStore, InvariantStore, OutputStore, ResourceStore,
-    SequenceStore, SignalStore, StorageBackend, WorkerStore,
+    AdminStore, InstanceStore, OutputStore, SequenceStore, SignalStore, StorageBackend, WorkerStore,
 };
 use orch8_types::checkpoint::Checkpoint;
 use orch8_types::context::{ExecutionContext, RuntimeContext};
@@ -62,33 +62,47 @@ async fn deterministic_artifact_retry_compares_plaintext_through_encryption() {
     let instance_id = InstanceId::new();
     let upload_id = Uuid::now_v7();
 
-    let first = storage
-        .put_artifact_with_id(
-            instance_id,
-            upload_id,
-            "text/plain",
-            Bytes::from_static(b"private bytes"),
-        )
-        .await
-        .unwrap();
-    let retry = storage
-        .put_artifact_with_id(
-            instance_id,
-            upload_id,
-            "text/plain",
-            Bytes::from_static(b"private bytes"),
-        )
-        .await
-        .unwrap();
+    let first = async {
+        storage
+            .resources()?
+            .put_artifact_with_id(
+                instance_id,
+                upload_id,
+                "text/plain",
+                Bytes::from_static(b"private bytes"),
+            )
+            .await
+    }
+    .await
+    .unwrap();
+    let retry = async {
+        storage
+            .resources()?
+            .put_artifact_with_id(
+                instance_id,
+                upload_id,
+                "text/plain",
+                Bytes::from_static(b"private bytes"),
+            )
+            .await
+    }
+    .await
+    .unwrap();
 
     assert_eq!(first, retry);
     assert_eq!(first.size, 13);
     assert_eq!(
-        storage.get_artifact(&first.key).await.unwrap().unwrap(),
+        async { storage.resources()?.get_artifact(&first.key).await }
+            .await
+            .unwrap()
+            .unwrap(),
         b"private bytes"
     );
     assert_ne!(
-        inner.get_artifact(&first.key).await.unwrap().unwrap(),
+        async { inner.resources()?.get_artifact(&first.key).await }
+            .await
+            .unwrap()
+            .unwrap(),
         b"private bytes"
     );
 }
@@ -103,25 +117,33 @@ async fn deterministic_artifact_retry_rejects_changed_plaintext_through_encrypti
     let storage = EncryptingStorage::new(inner, FieldEncryptor::from_hex_key(TEST_KEY).unwrap());
     let instance_id = InstanceId::new();
     let upload_id = Uuid::now_v7();
-    storage
-        .put_artifact_with_id(
-            instance_id,
-            upload_id,
-            "text/plain",
-            Bytes::from_static(b"original"),
-        )
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .put_artifact_with_id(
+                instance_id,
+                upload_id,
+                "text/plain",
+                Bytes::from_static(b"original"),
+            )
+            .await
+    }
+    .await
+    .unwrap();
 
-    let error = storage
-        .put_artifact_with_id(
-            instance_id,
-            upload_id,
-            "text/plain",
-            Bytes::from_static(b"changed"),
-        )
-        .await
-        .unwrap_err();
+    let error = async {
+        storage
+            .resources()?
+            .put_artifact_with_id(
+                instance_id,
+                upload_id,
+                "text/plain",
+                Bytes::from_static(b"changed"),
+            )
+            .await
+    }
+    .await
+    .unwrap_err();
 
     assert!(matches!(
         error,
@@ -1081,22 +1103,30 @@ async fn create_instance_externalized_still_externalizes_under_encryption() {
     // The externalized payload itself must be encrypted at rest too.
     let read = storage.get_instance(instance.id).await.unwrap().unwrap();
     let ref_key = read.context.data["big"]["_ref"].as_str().unwrap();
-    let raw_ref = inner
-        .get_externalized_state(instance.id, ref_key)
-        .await
-        .unwrap()
-        .expect("big field must have been persisted to externalized_state");
+    let raw_ref = async {
+        inner
+            .resources()?
+            .get_externalized_state(instance.id, ref_key)
+            .await
+    }
+    .await
+    .unwrap()
+    .expect("big field must have been persisted to externalized_state");
     assert!(
         FieldEncryptor::is_encrypted(&raw_ref),
         "externalized payload must be encrypted at rest, got: {raw_ref}"
     );
 
     // Through the wrapper, the externalized payload decrypts transparently.
-    let decrypted_ref = storage
-        .get_externalized_state(instance.id, ref_key)
-        .await
-        .unwrap()
-        .unwrap();
+    let decrypted_ref = async {
+        storage
+            .resources()?
+            .get_externalized_state(instance.id, ref_key)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(decrypted_ref, json!(big_value));
 }
 
@@ -1315,10 +1345,11 @@ async fn checkpoint_data_encrypted_at_rest_and_decrypted_on_read() {
         checkpoint_data: json!({"messages": ["hello", "secret reply"]}),
         created_at: Utc::now(),
     };
-    storage.save_checkpoint(&checkpoint).await.unwrap();
+    async { storage.resources()?.save_checkpoint(&checkpoint).await }
+        .await
+        .unwrap();
 
-    let raw = inner
-        .get_latest_checkpoint(instance.id)
+    let raw = async { inner.resources()?.get_latest_checkpoint(instance.id).await }
         .await
         .unwrap()
         .unwrap();
@@ -1327,11 +1358,15 @@ async fn checkpoint_data_encrypted_at_rest_and_decrypted_on_read() {
         "checkpoint data must be encrypted at rest"
     );
 
-    let got = storage
-        .get_latest_checkpoint(instance.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let got = async {
+        storage
+            .resources()?
+            .get_latest_checkpoint(instance.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(got.checkpoint_data, checkpoint.checkpoint_data);
 }
 
@@ -1385,13 +1420,16 @@ async fn instance_kv_encrypted_at_rest_and_decrypted_on_read() {
 
     let key = "__agent__:step_1";
     let value = json!({"messages": [{"role": "user", "content": "secret prompt"}]});
-    storage
-        .set_instance_kv(instance.id, key, &value)
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .set_instance_kv(instance.id, key, &value)
+            .await
+    }
+    .await
+    .unwrap();
 
-    let raw = inner
-        .get_instance_kv(instance.id, key)
+    let raw = async { inner.resources()?.get_instance_kv(instance.id, key).await }
         .await
         .unwrap()
         .unwrap();
@@ -1400,8 +1438,7 @@ async fn instance_kv_encrypted_at_rest_and_decrypted_on_read() {
         "instance kv value must be encrypted at rest, got: {raw}"
     );
 
-    let got = storage
-        .get_instance_kv(instance.id, key)
+    let got = async { storage.resources()?.get_instance_kv(instance.id, key).await }
         .await
         .unwrap()
         .unwrap();
@@ -1417,28 +1454,44 @@ async fn shared_agent_knowledge_is_encrypted_and_tenant_scoped() {
     );
     let value = json!({"text": "private fact", "embedding": [1.0, 0.0]});
 
-    storage
-        .set_shared_knowledge("tenant-a", "research", "fact-1", &value)
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .set_shared_knowledge("tenant-a", "research", "fact-1", &value)
+            .await
+    }
+    .await
+    .unwrap();
 
-    let raw = inner
-        .list_shared_knowledge("tenant-a", "research", 10)
-        .await
-        .unwrap();
+    let raw = async {
+        inner
+            .resources()?
+            .list_shared_knowledge("tenant-a", "research", 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert!(FieldEncryptor::is_encrypted(&raw["fact-1"]));
 
-    let clear = storage
-        .list_shared_knowledge("tenant-a", "research", 10)
-        .await
-        .unwrap();
+    let clear = async {
+        storage
+            .resources()?
+            .list_shared_knowledge("tenant-a", "research", 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(clear["fact-1"], value);
     assert!(
-        storage
-            .list_shared_knowledge("tenant-b", "research", 10)
-            .await
-            .unwrap()
-            .is_empty()
+        async {
+            storage
+                .resources()?
+                .list_shared_knowledge("tenant-b", "research", 10)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_empty()
     );
 }
 
@@ -1563,18 +1616,22 @@ async fn what_if_payloads_are_encrypted_at_rest_and_decrypted_on_read() {
     let continuity_id = ContinuityId::new();
     let runtime_id = RuntimeId::new();
     let now = Utc::now();
-    storage
-        .create_continuity_execution(&ContinuityExecution {
-            continuity_id,
-            tenant_id: instance.tenant_id.clone(),
-            current_instance_id: instance.id,
-            owner_runtime_id: runtime_id,
-            epoch: ExecutionEpoch::initial(),
-            state: OwnershipState::Owned,
-            updated_at: now,
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&ContinuityExecution {
+                continuity_id,
+                tenant_id: instance.tenant_id.clone(),
+                current_instance_id: instance.id,
+                owner_runtime_id: runtime_id,
+                epoch: ExecutionEpoch::initial(),
+                state: OwnershipState::Owned,
+                updated_at: now,
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let run = WhatIfRunRecord {
         scenario: WhatIfScenario {
             id: ScenarioId::new(),
@@ -1608,24 +1665,34 @@ async fn what_if_payloads_are_encrypted_at_rest_and_decrypted_on_read() {
         summary: json!({"secret": "summary-value"}),
         created_at: now,
     };
-    storage.save_what_if_run(&run).await.unwrap();
-
-    let raw = inner
-        .list_what_if_runs(&instance.tenant_id, continuity_id, 1)
+    async { storage.invariants()?.save_what_if_run(&run).await }
         .await
-        .unwrap()
-        .pop()
         .unwrap();
+
+    let raw = async {
+        inner
+            .invariants()?
+            .list_what_if_runs(&instance.tenant_id, continuity_id, 1)
+            .await
+    }
+    .await
+    .unwrap()
+    .pop()
+    .unwrap();
     assert!(FieldEncryptor::is_encrypted(&raw.scenario.context_patch));
     assert!(FieldEncryptor::is_encrypted(
         &raw.scenario.signals[0].payload
     ));
     assert!(FieldEncryptor::is_encrypted(&raw.summary));
 
-    let decrypted = storage
-        .list_what_if_runs(&instance.tenant_id, continuity_id, 1)
-        .await
-        .unwrap();
+    let decrypted = async {
+        storage
+            .invariants()?
+            .list_what_if_runs(&instance.tenant_id, continuity_id, 1)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(decrypted, [run]);
 }
 
@@ -1639,18 +1706,22 @@ async fn live_migration_rollback_state_is_encrypted_at_rest() {
     storage.create_instance(&instance).await.unwrap();
     let continuity_id = ContinuityId::new();
     let now = Utc::now();
-    storage
-        .create_continuity_execution(&ContinuityExecution {
-            continuity_id,
-            tenant_id: instance.tenant_id.clone(),
-            current_instance_id: instance.id,
-            owner_runtime_id: RuntimeId::new(),
-            epoch: ExecutionEpoch::initial(),
-            state: OwnershipState::Owned,
-            updated_at: now,
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&ContinuityExecution {
+                continuity_id,
+                tenant_id: instance.tenant_id.clone(),
+                current_instance_id: instance.id,
+                owner_runtime_id: RuntimeId::new(),
+                epoch: ExecutionEpoch::initial(),
+                state: OwnershipState::Owned,
+                updated_at: now,
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let record = LiveMigrationRecord {
         plan: LiveMigrationPlan {
             id: MigrationPlanId::new(),
@@ -1682,22 +1753,32 @@ async fn live_migration_rollback_state_is_encrypted_at_rest() {
         applied_at: None,
         rolled_back_at: None,
     };
-    storage.save_live_migration(&record).await.unwrap();
-
-    let raw = inner
-        .get_live_migration(&instance.tenant_id, record.plan.id)
+    async { storage.continuity()?.save_live_migration(&record).await }
         .await
-        .unwrap()
         .unwrap();
+
+    let raw = async {
+        inner
+            .continuity()?
+            .get_live_migration(&instance.tenant_id, record.plan.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert!(FieldEncryptor::is_encrypted(
         &raw.source_checkpoint.checkpoint_data
     ));
     assert!(FieldEncryptor::is_encrypted(&raw.source_context));
-    let decrypted = storage
-        .get_live_migration(&instance.tenant_id, record.plan.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let decrypted = async {
+        storage
+            .continuity()?
+            .get_live_migration(&instance.tenant_id, record.plan.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
         decrypted.source_checkpoint.checkpoint_data,
         json!({"secret": "checkpoint"})
@@ -1716,18 +1797,22 @@ async fn compensation_parameters_and_evidence_are_encrypted_at_rest() {
     let continuity_id = ContinuityId::new();
     let instance_id = InstanceId::new();
     let now = Utc::now();
-    storage
-        .create_continuity_execution(&ContinuityExecution {
-            continuity_id,
-            tenant_id: tenant_id.clone(),
-            current_instance_id: instance_id,
-            owner_runtime_id: RuntimeId::new(),
-            epoch: ExecutionEpoch::initial(),
-            state: OwnershipState::Owned,
-            updated_at: now,
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&ContinuityExecution {
+                continuity_id,
+                tenant_id: tenant_id.clone(),
+                current_instance_id: instance_id,
+                owner_runtime_id: RuntimeId::new(),
+                epoch: ExecutionEpoch::initial(),
+                state: OwnershipState::Owned,
+                updated_at: now,
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let run = CompensationRunRecord {
         id: CompensationRunId::new(),
         tenant_id: tenant_id.clone(),
@@ -1758,12 +1843,20 @@ async fn compensation_parameters_and_evidence_are_encrypted_at_rest() {
         updated_at: now,
         completed_at: Some(now),
     };
-    assert!(storage.create_compensation_run(&run).await.unwrap());
-    let raw = inner
-        .get_compensation_run(&tenant_id, run.id)
-        .await
-        .unwrap()
-        .unwrap();
+    assert!(
+        async { storage.continuity()?.create_compensation_run(&run).await }
+            .await
+            .unwrap()
+    );
+    let raw = async {
+        inner
+            .continuity()?
+            .get_compensation_run(&tenant_id, run.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert!(FieldEncryptor::is_encrypted(&raw.steps[0].plan.params));
     assert_ne!(
         raw.steps[0].provider_receipt_id.as_deref(),
@@ -1773,11 +1866,15 @@ async fn compensation_parameters_and_evidence_are_encrypted_at_rest() {
         raw.steps[0].error.as_deref(),
         Some("customer-sensitive failure")
     );
-    let decrypted = storage
-        .get_compensation_run(&tenant_id, run.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let decrypted = async {
+        storage
+            .continuity()?
+            .get_compensation_run(&tenant_id, run.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(decrypted.steps[0].plan.params, json!({"card": "sensitive"}));
     assert_eq!(
         decrypted.steps[0].provider_receipt_id.as_deref(),
@@ -1967,7 +2064,14 @@ async fn encrypted_context_and_payload_writes_roll_back_together() {
     assert_eq!(committed.context.data["revision"], 1);
     let key = committed.context.data["big"]["_ref"].as_str().unwrap();
     assert_eq!(
-        storage.get_externalized_state(first.id, key).await.unwrap(),
+        async {
+            storage
+                .resources()?
+                .get_externalized_state(first.id, key)
+                .await
+        }
+        .await
+        .unwrap(),
         Some(json!("a".repeat(128)))
     );
 
@@ -1983,8 +2087,18 @@ async fn encrypted_context_and_payload_writes_roll_back_together() {
     let latest_key = latest.context.data["big"]["_ref"].as_str().unwrap();
     assert_ne!(key, latest_key);
     let (old, new) = tokio::join!(
-        storage.get_externalized_state(first.id, key),
-        storage.get_externalized_state(first.id, latest_key),
+        async {
+            storage
+                .resources()?
+                .get_externalized_state(first.id, key)
+                .await
+        },
+        async {
+            storage
+                .resources()?
+                .get_externalized_state(first.id, latest_key)
+                .await
+        },
     );
     assert_eq!(old.unwrap(), Some(json!("a".repeat(128))));
     assert_eq!(new.unwrap(), Some(json!("b".repeat(128))));

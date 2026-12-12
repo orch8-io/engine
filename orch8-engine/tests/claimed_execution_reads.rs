@@ -64,14 +64,14 @@ backend_test!(async fn stale_claim_cannot_read_memoized_output(b) {
 });
 backend_test!(async fn stale_claim_cannot_read_step_cache(b) {
     let (instance,token)=claimed(&b.storage).await;
-    b.storage.set_instance_kv(instance.id,"_cache:private",&json!({"secret":"cached"})).await.unwrap();
+    async { b.storage.resources()?.set_instance_kv(instance.id,"_cache:private",&json!({"secret":"cached"})).await }.await.unwrap();
     b.storage.update_instance_state(instance.id,InstanceState::Waiting,None).await.unwrap();
     let mut params=exec(&instance,token);params.cache_key=Some("private".into());
     assert!(matches!(execute_step_dry(&b.storage,&HandlerRegistry::new(),params).await,Err(EngineError::ClaimLost{..})));
 });
 backend_test!(async fn stale_claim_cannot_read_builtin_state(b) {
     let (instance,token)=claimed(&b.storage).await;
-    b.storage.set_instance_kv(instance.id,"private",&json!({"secret":"state"})).await.unwrap();
+    async { b.storage.resources()?.set_instance_kv(instance.id,"private",&json!({"secret":"state"})).await }.await.unwrap();
     b.storage.update_instance_state(instance.id,InstanceState::Waiting,None).await.unwrap();
     let mut registry=HandlerRegistry::new();orch8_engine::handlers::builtin::register_builtins(&mut registry);
     let context=StepContext{effect_admission:None,claim_token:Some(token),instance_id:instance.id,tenant_id:instance.tenant_id,block_id:BlockId::new("work"),params:json!({"key":"private"}),context:Arc::new(ExecutionContext::default()),attempt:0,storage:b.storage.clone(),wait_for_input:None};
@@ -83,11 +83,11 @@ backend_test!(async fn claimed_reads_preserve_missing_null_latest_and_encrypted_
     use orch8_types::ids::{InstanceId,TenantId};
     let (instance,token)=claimed(&b.storage).await;
     let block=BlockId::new("work");
-    assert!(matches!(b.storage.get_instance_kv_claimed(instance.id,&instance.tenant_id,"missing",token).await.unwrap(),ClaimedRead::Value(None)));
+    assert!(matches!(async { b.storage.resources()?.get_instance_kv_claimed(instance.id,&instance.tenant_id,"missing",token).await }.await.unwrap(),ClaimedRead::Value(None)));
     assert!(matches!(b.storage.get_block_output_claimed(instance.id,&instance.tenant_id,&block,token).await.unwrap(),ClaimedRead::Value(None)));
-    b.storage.set_instance_kv(instance.id,"private",&serde_json::Value::Null).await.unwrap();
-    assert!(matches!(b.storage.get_instance_kv_claimed(instance.id,&instance.tenant_id,"private",token).await.unwrap(),ClaimedRead::Value(Some(serde_json::Value::Null))));
-    b.storage.set_instance_kv(instance.id,"_cache:private",&json!({"secret":"clear cache"})).await.unwrap();
+    async { b.storage.resources()?.set_instance_kv(instance.id,"private",&serde_json::Value::Null).await }.await.unwrap();
+    assert!(matches!(async { b.storage.resources()?.get_instance_kv_claimed(instance.id,&instance.tenant_id,"private",token).await }.await.unwrap(),ClaimedRead::Value(Some(serde_json::Value::Null))));
+    async { b.storage.resources()?.set_instance_kv(instance.id,"_cache:private",&json!({"secret":"clear cache"})).await }.await.unwrap();
     let created_at=Utc::now();
     for index in 1..=2 {
         b.storage.save_block_output(&BlockOutput { id:uuid::Uuid::from_u128(index),instance_id:instance.id,block_id:block.clone(),output:json!({"secret":index}),output_ref:None,output_size:12,attempt:1,created_at }).await.unwrap();
@@ -99,12 +99,12 @@ backend_test!(async fn claimed_reads_preserve_missing_null_latest_and_encrypted_
     for (id,tenant,claim) in [(InstanceId::new(),instance.tenant_id.clone(),token),
         (instance.id,TenantId::unchecked("foreign"),token),
         (instance.id,instance.tenant_id.clone(),token+chrono::Duration::seconds(1))] {
-        assert!(matches!(b.storage.get_instance_kv_claimed(id,&tenant,"private",claim).await.unwrap(),ClaimedRead::Lost));
+        assert!(matches!(async { b.storage.resources()?.get_instance_kv_claimed(id,&tenant,"private",claim).await }.await.unwrap(),ClaimedRead::Lost));
         assert!(matches!(b.storage.get_block_output_claimed(id,&tenant,&block,claim).await.unwrap(),ClaimedRead::Lost));
     }
     for state in [InstanceState::Waiting,InstanceState::Scheduled,InstanceState::Paused,InstanceState::Completed,InstanceState::Failed,InstanceState::Cancelled] {
         b.storage.update_instance_state(instance.id,state,None).await.unwrap();
-        assert!(matches!(b.storage.get_instance_kv_claimed(instance.id,&instance.tenant_id,"private",token).await.unwrap(),ClaimedRead::Lost));
+        assert!(matches!(async { b.storage.resources()?.get_instance_kv_claimed(instance.id,&instance.tenant_id,"private",token).await }.await.unwrap(),ClaimedRead::Lost));
         assert!(matches!(b.storage.get_block_output_claimed(instance.id,&instance.tenant_id,&block,token).await.unwrap(),ClaimedRead::Lost));
     }
 });

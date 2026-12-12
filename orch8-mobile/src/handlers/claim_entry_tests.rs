@@ -340,16 +340,24 @@ async fn cancelled_native_preflight_retries_through_the_real_effect_ledger() {
     tokio::time::timeout(Duration::from_secs(5), pause.entered())
         .await
         .unwrap();
-    let ledger = storage
-        .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
-        .await
-        .unwrap()
-        .expect("native preflight must hold a prepared effect");
-    assert_eq!(
+    let ledger = async {
         storage
-            .list_effect_receipts(&ctx.tenant_id, ledger.continuity_id, 10)
+            .continuity()?
+            .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
             .await
-            .unwrap()[0]
+    }
+    .await
+    .unwrap()
+    .expect("native preflight must hold a prepared effect");
+    assert_eq!(
+        async {
+            storage
+                .continuity()?
+                .list_effect_receipts(&ctx.tenant_id, ledger.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap()[0]
             .state,
         orch8_types::continuity::EffectState::Prepared
     );
@@ -370,15 +378,23 @@ async fn cancelled_native_preflight_retries_through_the_real_effect_ledger() {
         "a callback proved unstarted must not be blocked by the effect ledger: {retry:?}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let ledger = storage
-        .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let receipts = storage
-        .list_effect_receipts(&ctx.tenant_id, ledger.continuity_id, 10)
-        .await
-        .unwrap();
+    let ledger = async {
+        storage
+            .continuity()?
+            .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
+    let receipts = async {
+        storage
+            .continuity()?
+            .list_effect_receipts(&ctx.tenant_id, ledger.continuity_id, 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(receipts.len(), 1);
     assert_eq!(
         receipts[0].state,
@@ -440,17 +456,24 @@ async fn native_policy_builtin_name_override_still_has_effect_evidence() {
     execute_step_dry(&ctx.storage, &registry, exec)
         .await
         .unwrap();
-    let ledger = ctx
-        .storage
-        .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
-        .await
-        .unwrap()
-        .expect("native callbacks need effect evidence even under a builtin name");
-    assert_eq!(
+    let ledger = async {
         ctx.storage
-            .list_effect_receipts(&ctx.tenant_id, ledger.continuity_id, 10)
+            .continuity()?
+            .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
             .await
-            .unwrap()[0]
+    }
+    .await
+    .unwrap()
+    .expect("native callbacks need effect evidence even under a builtin name");
+    assert_eq!(
+        async {
+            ctx.storage
+                .continuity()?
+                .list_effect_receipts(&ctx.tenant_id, ledger.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap()[0]
             .state,
         orch8_types::continuity::EffectState::Committed
     );

@@ -65,7 +65,7 @@ pub async fn send_signal(
         ));
     }
 
-    let signal = Signal {
+    let mut signal = Signal {
         id: Uuid::now_v7(),
         instance_id,
         signal_type: req.signal_type,
@@ -80,6 +80,8 @@ pub async fn send_signal(
     // preparing the signal. Map that to a 400 here (not the default 409)
     // so the handler surfaces the same "cannot send signal to terminal
     // instance" shape the pre-check used to return.
+    orch8_engine::durable_await::stamp_response(state.storage.as_ref(), &instance, &mut signal)
+        .await?;
     state
         .storage
         .enqueue_signal_if_active(&signal)
@@ -116,6 +118,7 @@ pub async fn send_signal(
             .await;
     }
 
+    orch8_engine::scheduler_wake::notify(&state.storage);
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "signal_id": signal.id })),

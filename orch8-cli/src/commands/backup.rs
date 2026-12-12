@@ -375,9 +375,13 @@ async fn snapshot_payloads(
     let mut values = Vec::new();
     let mut after = None;
     loop {
-        let page = storage
-            .list_externalized_entries(id, after.as_deref(), PAGE)
-            .await?;
+        let page = async {
+            storage
+                .resources()?
+                .list_externalized_entries(id, after.as_deref(), PAGE)
+                .await
+        }
+        .await?;
         let count = page.len();
         after = page.last().map(|entry| entry.ref_key.clone());
         for entry in page {
@@ -487,15 +491,27 @@ pub(super) async fn effect_archive(
     storage: &dyn StorageBackend,
     instance: &TaskInstance,
 ) -> Result<Option<EffectArchive>> {
-    if !instance.state.is_terminal() && storage.is_physical_instance_retired(instance.id).await? {
+    if !instance.state.is_terminal()
+        && async {
+            storage
+                .continuity()?
+                .is_physical_instance_retired(instance.id)
+                .await
+        }
+        .await?
+    {
         bail!(
             "instance {} has retired execution authority that this logical backup cannot transfer",
             instance.id
         );
     }
-    let Some(owner) = storage
-        .get_continuity_execution_touching_instance(&instance.tenant_id, instance.id)
-        .await?
+    let Some(owner) = async {
+        storage
+            .continuity()?
+            .get_continuity_execution_touching_instance(&instance.tenant_id, instance.id)
+            .await
+    }
+    .await?
     else {
         return Ok(None);
     };
@@ -517,16 +533,21 @@ pub(super) async fn effect_archive(
         .get_sequence(instance.sequence_id)
         .await?
         .context("effect ledger's sequence is missing")?;
-    let (active_attempts, reset_blocks) = storage.export_effect_attempts(&owner).await?;
-    let commit_guards = storage
-        .load_effect_guards(
-            &owner.tenant_id,
-            owner.continuity_id,
-            sequence.id,
-            sequence.version,
-            None,
-        )
-        .await?;
+    let (active_attempts, reset_blocks) =
+        async { storage.continuity()?.export_effect_attempts(&owner).await }.await?;
+    let commit_guards = async {
+        storage
+            .continuity()?
+            .load_effect_guards(
+                &owner.tenant_id,
+                owner.continuity_id,
+                sequence.id,
+                sequence.version,
+                None,
+            )
+            .await
+    }
+    .await?;
     Ok(Some(EffectArchive {
         owner,
         sequence_version: sequence.version,
@@ -547,9 +568,13 @@ async fn snapshot_history(
 ) -> Result<()> {
     let mut after = None;
     loop {
-        let checkpoints = storage
-            .list_checkpoint_page(instance.id, after, PAGE)
-            .await?;
+        let checkpoints = async {
+            storage
+                .resources()?
+                .list_checkpoint_page(instance.id, after, PAGE)
+                .await
+        }
+        .await?;
         if checkpoints.is_empty() {
             break;
         }
@@ -573,9 +598,13 @@ async fn snapshot_history(
     }
     let mut after = None;
     loop {
-        let entries = storage
-            .list_instance_kv_page(instance.id, after.as_deref(), PAGE)
-            .await?;
+        let entries = async {
+            storage
+                .resources()?
+                .list_instance_kv_page(instance.id, after.as_deref(), PAGE)
+                .await
+        }
+        .await?;
         if entries.is_empty() {
             break;
         }
@@ -587,14 +616,18 @@ async fn snapshot_history(
     if let Some(scope) = effect_archive(storage, instance).await? {
         let mut after = None;
         loop {
-            let page = storage
-                .page_effect_receipts(
-                    &scope.owner.tenant_id,
-                    scope.owner.continuity_id,
-                    after.as_ref(),
-                    PAGE,
-                )
-                .await?;
+            let page = async {
+                storage
+                    .continuity()?
+                    .page_effect_receipts(
+                        &scope.owner.tenant_id,
+                        scope.owner.continuity_id,
+                        after.as_ref(),
+                        PAGE,
+                    )
+                    .await
+            }
+            .await?;
             for receipt in page.receipts {
                 snapshot
                     .effect_receipts
@@ -645,7 +678,15 @@ async fn worker_task_archive_page(
         .await?;
     for record in &records {
         let receipt = match record.task.effect_id {
-            Some(id) => storage.get_effect_receipt(&instance.tenant_id, id).await?,
+            Some(id) => {
+                async {
+                    storage
+                        .continuity()?
+                        .get_effect_receipt(&instance.tenant_id, id)
+                        .await
+                }
+                .await?
+            }
             None => None,
         };
         record

@@ -1,5 +1,4 @@
 use sqlx::Row;
-use uuid::Uuid;
 
 use orch8_types::error::StorageError;
 use orch8_types::worker::WorkerCommand;
@@ -20,25 +19,6 @@ fn row_to_command(row: &sqlx::postgres::PgRow) -> Result<WorkerCommand, StorageE
     })
 }
 
-pub(super) async fn enqueue(
-    store: &PostgresStorage,
-    cmd: &WorkerCommand,
-) -> Result<(), StorageError> {
-    sqlx::query(
-        r"INSERT INTO worker_commands (id, worker_id, command, payload, created_at, tenant_id)
-          VALUES ($1,$2,$3,$4,$5,$6)",
-    )
-    .bind(cmd.id)
-    .bind(&cmd.worker_id)
-    .bind(cmd.command.to_string())
-    .bind(&cmd.payload)
-    .bind(cmd.created_at)
-    .bind(&cmd.tenant_id)
-    .execute(&store.pool)
-    .await?;
-    Ok(())
-}
-
 pub(super) async fn list(
     store: &PostgresStorage,
     worker_id: &str,
@@ -54,12 +34,4 @@ pub(super) async fn list(
     .fetch_all(&store.pool)
     .await?;
     rows.iter().map(row_to_command).collect()
-}
-
-pub(super) async fn delete(store: &PostgresStorage, id: Uuid) -> Result<(), StorageError> {
-    sqlx::query("DELETE FROM worker_commands WHERE id = $1")
-        .bind(id)
-        .execute(&store.pool)
-        .await?;
-    Ok(())
 }

@@ -100,7 +100,25 @@ beforehand: `UPDATE worker_tasks wt SET tenant_id = ti.tenant_id FROM
 task_instances ti WHERE ti.id = wt.instance_id AND wt.tenant_id IS NULL AND
 wt.state IN ('pending','claimed') AND wt.id IN (SELECT id FROM worker_tasks
 WHERE tenant_id IS NULL AND state IN ('pending','claimed') LIMIT 10000);`
-repeated until it updates 0 rows (requires the `ADD COLUMN` from 103).
+repeated until it updates 0 rows. Prepare its nullable column first with
+`ALTER TABLE worker_tasks ADD COLUMN IF NOT EXISTS tenant_id TEXT;` (a brief
+schema lock is still required). After the batched backfill, also prepare the two
+tenant indexes outside a transaction; a large live backlog can make these builds
+expensive too:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_worker_tasks_tenant_poll
+    ON worker_tasks (tenant_id, handler_name, created_at)
+    WHERE state = 'pending' AND NOT awaiting_dispatch;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_worker_tasks_untenanted_pending
+    ON worker_tasks (handler_name)
+    WHERE state = 'pending' AND tenant_id IS NULL;
+```
+
+Migration 104 also drops `idx_instances_tenant`; online index preparation does
+not remove that lock or migration 105's index-drop lock. Drain long transactions
+and select a low-traffic window for applying the remaining DDL. Preparation does
+not mark a migration applied and does not modify the released SQL files.
 
 ### Note: dropped migration 082
 
@@ -138,7 +156,8 @@ statements listed in each file's header (outside a transaction, one at a
 time), then run `orch8 migrate`; the migration's own statements are then
 no-ops. 103 also back-fills `worker_tasks.tenant_id` for pending/claimed rows
 only (the live backlog). 100 and 103 add nullable columns (metadata-only, no
-rewrite); 105 only changes storage parameters (no rewrite; `fillfactor`
+rewrite); 105 drops the redundant `idx_instances_idempotency` index under an
+exclusive lock and changes storage parameters (no rewrite; `fillfactor`
 applies to newly written pages — use `pg_repack` to apply it to existing
 ones).
 
@@ -289,3 +308,35 @@ unchanged shape before these guards, so existing node IDs are preserved. This
 idempotent draft extension is separate from PostgreSQL publication schema and
 does not enable remote native execution. Upgrade evidence currently includes a
 synthetic earlier-development layout, not an actual released-SDK fixture.
+
+
+## Durable instance deadlines and terminal policies (176–177)
+
+Migration 176 adds the active due-time projection. Keep mixed-writer
+reconciliation until old writers are drained; presence of the index alone does
+not establish a complete event stream. Migration 177 captures frozen terminal
+snapshots and leased policy intents from native and legacy transitions. Existing
+encrypted context/output fields remain encrypted in those snapshots. The retained
+physical mutation generation identifies each terminal occurrence; it is distinct
+from the event-log sequence used by new transactional writers.
+
+Only callbacks that crossed their durable dispatch-start boundary hold a bounded
+resume/delete fence. Pending policies do not block resume. An interrupted started
+callback is retained as ambiguous and never retried automatically; remaining
+unstarted steps may proceed. Detached work created by a handler retains the
+existing external-effect ambiguity. Terminal snapshots and receipts survive hot
+instance cleanup. PostgreSQL downgrade 177 refuses retained terminal policy
+evidence; archive/retention is a separate reviewed operation. These additive
+migrations do not rewrite released migration SQL or synthesize historical events.
+
+## Compatibility event bridge (182)
+
+Migration 182 (SQLite schema 98) records newly committed compatibility state,
+next-fire, context and output-append mutations in the instance event log. It does
+not backfill old snapshots or reinterpret audit history. Explicit instance
+transactions suppress bridge duplication using a marker scoped to their existing
+SQL transaction. Routing-only event metadata remains queryable; sensitive values
+are not copied out of their existing encrypted snapshot/output storage. PostgreSQL
+locks output parents before inserting child output rows, preserving the shared
+parent-first event ordering. The downgrade retains existing event history and is
+blocked after writer activation.

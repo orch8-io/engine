@@ -113,3 +113,32 @@ pub(crate) async fn install_sdk_definition(
         .await
         .unwrap();
 }
+
+/// Deliver fixture terminal policies before native GC/version-pruning checks.
+/// Zero execution capacity preserves every unrelated live/queued workflow.
+pub(crate) async fn drain_noop_terminal_policies(
+    storage: std::sync::Arc<dyn orch8_storage::StorageBackend>,
+) {
+    let handlers = std::sync::Arc::new(orch8_engine::handlers::HandlerRegistry::new());
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let config = orch8_types::config::SchedulerConfig::default();
+    let cache = std::sync::Arc::new(orch8_engine::sequence_cache::SequenceCache::new(
+        16,
+        std::time::Duration::from_secs(30),
+    ));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    for _ in 0..8 {
+        orch8_engine::scheduler::tick_once(&storage, &handlers, &permits, &config, &cache, &cancel)
+            .await
+            .unwrap();
+        if storage
+            .next_recoverable_work_at(chrono::Utc::now())
+            .await
+            .unwrap()
+            .is_none()
+        {
+            return;
+        }
+    }
+    panic!("fixture terminal policies did not acknowledge; do not bypass retention protection");
+}

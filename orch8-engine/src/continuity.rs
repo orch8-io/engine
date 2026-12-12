@@ -313,13 +313,17 @@ pub async fn commit_handoff_export_with_provenance(
     let encoded = serde_json::to_vec(manifest).map_err(StorageError::Serialization)?;
     let digest = crate::dataflow::hex_sha256(&encoded);
     for attempt in 0..8 {
-        let previous = storage
-            .get_provenance_head(
-                &expected_execution.tenant_id,
-                expected_execution.continuity_id,
-            )
-            .await?
-            .map(|entry| entry.entry_sha256);
+        let previous = async {
+            storage
+                .continuity()?
+                .get_provenance_head(
+                    &expected_execution.tenant_id,
+                    expected_execution.continuity_id,
+                )
+                .await
+        }
+        .await?
+        .map(|entry| entry.entry_sha256);
         let mut entry = build_provenance_entry_with_summary(
             transferring_execution,
             "capsule_exported",
@@ -331,16 +335,20 @@ pub async fn commit_handoff_export_with_provenance(
         if let Some(signer) = signer {
             entry = sign_provenance_entry(entry, signer.key_id.to_owned(), signer.signing_key);
         }
-        match storage
-            .commit_handoff_export_with_provenance(
-                &expected_execution.tenant_id,
-                expected_handoff,
-                exported_handoff,
-                expected_execution,
-                transferring_execution,
-                &entry,
-            )
-            .await
+        match async {
+            storage
+                .continuity()?
+                .commit_handoff_export_with_provenance(
+                    &expected_execution.tenant_id,
+                    expected_handoff,
+                    exported_handoff,
+                    expected_execution,
+                    transferring_execution,
+                    &entry,
+                )
+                .await
+        }
+        .await
         {
             Ok(true) => return Ok(()),
             Ok(false) => return Err(ContinuityServiceError::StaleClaim),
@@ -364,15 +372,19 @@ pub async fn commit_handoff_export(
         expected_execution,
         transferring_execution,
     )?;
-    let committed = storage
-        .commit_handoff_export(
-            &expected_handoff.tenant_id,
-            expected_handoff,
-            exported_handoff,
-            expected_execution,
-            transferring_execution,
-        )
-        .await?;
+    let committed = async {
+        storage
+            .continuity()?
+            .commit_handoff_export(
+                &expected_handoff.tenant_id,
+                expected_handoff,
+                exported_handoff,
+                expected_execution,
+                transferring_execution,
+            )
+            .await
+    }
+    .await?;
     if !committed {
         return Err(ContinuityServiceError::StaleClaim);
     }
@@ -419,26 +431,34 @@ pub async fn accept_handoff(
     let Some(capsule_id) = expected_handoff.capsule_id else {
         return Err(ContinuityServiceError::UnboundDestinationInstance);
     };
-    if !storage
-        .is_capsule_import_instance(
-            &expected_handoff.tenant_id,
-            capsule_id,
-            expected_handoff.destination_runtime_id,
-            accepted_execution.current_instance_id,
-        )
-        .await?
+    if !async {
+        storage
+            .continuity()?
+            .is_capsule_import_instance(
+                &expected_handoff.tenant_id,
+                capsule_id,
+                expected_handoff.destination_runtime_id,
+                accepted_execution.current_instance_id,
+            )
+            .await
+    }
+    .await?
     {
         return Err(ContinuityServiceError::UnboundDestinationInstance);
     }
-    let accepted = storage
-        .accept_handoff(
-            &expected_handoff.tenant_id,
-            expected_handoff,
-            accepted_handoff,
-            expected_execution,
-            accepted_execution,
-        )
-        .await?;
+    let accepted = async {
+        storage
+            .continuity()?
+            .accept_handoff(
+                &expected_handoff.tenant_id,
+                expected_handoff,
+                accepted_handoff,
+                expected_execution,
+                accepted_execution,
+            )
+            .await
+    }
+    .await?;
     if !accepted {
         return Err(ContinuityServiceError::StaleClaim);
     }
@@ -466,14 +486,18 @@ pub async fn resume_handoff(
     if expected_handoff.version.checked_add(1) != Some(resumed_handoff.version) {
         return Err(ContinuityServiceError::InvalidHandoffVersion);
     }
-    let resumed = storage
-        .resume_handoff(
-            &expected_handoff.tenant_id,
-            expected_handoff,
-            resumed_handoff,
-            destination_instance_id,
-        )
-        .await?;
+    let resumed = async {
+        storage
+            .continuity()?
+            .resume_handoff(
+                &expected_handoff.tenant_id,
+                expected_handoff,
+                resumed_handoff,
+                destination_instance_id,
+            )
+            .await
+    }
+    .await?;
     if !resumed {
         return Err(ContinuityServiceError::StaleClaim);
     }

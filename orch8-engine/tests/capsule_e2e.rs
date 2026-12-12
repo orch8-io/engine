@@ -48,15 +48,19 @@ async fn encrypted_capsule_roundtrips_between_backends_into_paused_quarantine() 
     instance.state = InstanceState::Paused;
     instance.context.runtime.current_step = Some(BlockId::new("work"));
     source.create_instance(&instance).await.unwrap();
-    source
-        .save_checkpoint(&Checkpoint {
-            id: uuid::Uuid::now_v7(),
-            instance_id: instance.id,
-            checkpoint_data: json!({"completed_blocks": [], "safe_boundary": "work"}),
-            created_at: Utc::now(),
-        })
-        .await
-        .unwrap();
+    async {
+        source
+            .resources()?
+            .save_checkpoint(&Checkpoint {
+                id: uuid::Uuid::now_v7(),
+                instance_id: instance.id,
+                checkpoint_data: json!({"completed_blocks": [], "safe_boundary": "work"}),
+                created_at: Utc::now(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     // Completed output evidence must survive quarantine import; the scheduler
     // uses these rows to avoid replaying completed work.
     let completed = orch8_types::output::BlockOutput {
@@ -91,10 +95,14 @@ async fn encrypted_capsule_roundtrips_between_backends_into_paused_quarantine() 
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    source
-        .create_continuity_execution(&continuity)
-        .await
-        .unwrap();
+    async {
+        source
+            .continuity()?
+            .create_continuity_execution(&continuity)
+            .await
+    }
+    .await
+    .unwrap();
     let signing_key = SigningKey::from_bytes(&[7; 32]);
     let encryptor = FieldEncryptor::from_bytes(&[9; 32]);
     let signed = export_paused_capsule(
@@ -121,11 +129,15 @@ async fn encrypted_capsule_roundtrips_between_backends_into_paused_quarantine() 
             .with_artifact_store(Arc::new(ObjectArtifactStore::memory())),
     );
     isolated.create_sequence(&sequence).await.unwrap();
-    let sealed = source
-        .get_artifact(&signed.manifest.payload_artifact.key)
-        .await
-        .unwrap()
-        .unwrap();
+    let sealed = async {
+        source
+            .resources()?
+            .get_artifact(&signed.manifest.payload_artifact.key)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     // A remote database must not admit a second physical execution under the
     // source UUID, even though that UUID is absent from its own instance table.
     assert!(matches!(
@@ -306,11 +318,15 @@ async fn encrypted_capsule_roundtrips_between_backends_into_paused_quarantine() 
     );
 
     assert!(
-        isolated
-            .get_artifact(&signed.manifest.payload_artifact.key)
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            isolated
+                .resources()?
+                .get_artifact(&signed.manifest.payload_artifact.key)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
 
     let (same_store, _) = verify_and_import_paused_capsule(
@@ -363,11 +379,15 @@ async fn encrypted_capsule_roundtrips_between_backends_into_paused_quarantine() 
     assert_eq!(imported.context.data, json!({"portable": true}));
     assert_eq!(payload.checkpoint.instance_id, instance.id);
     assert!(
-        destination
-            .get_latest_checkpoint(imported.id)
-            .await
-            .unwrap()
-            .is_some()
+        async {
+            destination
+                .resources()?
+                .get_latest_checkpoint(imported.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_some()
     );
 
     let (redelivered, redelivered_payload) = verify_and_import_paused_capsule(
@@ -395,11 +415,15 @@ async fn encrypted_capsule_roundtrips_between_backends_into_paused_quarantine() 
         payload.instance.sequence_id
     );
 
-    let transferring = destination
-        .get_continuity_execution(&instance.tenant_id, continuity.continuity_id)
-        .await
-        .unwrap()
-        .expect("capsule import atomically creates pending ownership");
+    let transferring = async {
+        destination
+            .continuity()?
+            .get_continuity_execution(&instance.tenant_id, continuity.continuity_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .expect("capsule import atomically creates pending ownership");
     assert_eq!(transferring.state, OwnershipState::Transferring);
     let exported = ExecutionHandoff {
         id: HandoffId::new(),
@@ -417,7 +441,9 @@ async fn encrypted_capsule_roundtrips_between_backends_into_paused_quarantine() 
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };
-    destination.create_handoff(&exported).await.unwrap();
+    async { destination.continuity()?.create_handoff(&exported).await }
+        .await
+        .unwrap();
     let mut accepted_handoff = exported.clone();
     accepted_handoff.state = HandoffState::Accepted;
     accepted_handoff.version += 1;
@@ -497,10 +523,14 @@ async fn export_rejects_a_running_instance_without_mutating_it() {
         updated_at: Utc::now(),
     };
 
-    storage
-        .create_continuity_execution(&continuity)
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&continuity)
+            .await
+    }
+    .await
+    .unwrap();
 
     let result = export_paused_capsule(
         storage.as_ref(),

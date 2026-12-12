@@ -1693,7 +1693,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "orch8"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-engine"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-publisher"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-push"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1791,7 +1791,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-python"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "orch8",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-storage"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-types"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",

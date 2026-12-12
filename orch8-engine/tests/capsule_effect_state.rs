@@ -127,10 +127,14 @@ async fn assert_no_unclaimed_entry(
     instance: &TaskInstance,
     original: &ContinuityExecution,
 ) {
-    let retired = storage
-        .is_physical_instance_retired(instance.id)
-        .await
-        .unwrap();
+    let retired = async {
+        storage
+            .continuity()?
+            .is_physical_instance_retired(instance.id)
+            .await
+    }
+    .await
+    .unwrap();
     let running = storage
         .update_instance_state(instance.id, InstanceState::Running, None)
         .await;
@@ -178,22 +182,26 @@ async fn seed_guard(
 ) -> orch8_types::continuity_advanced::InvariantId {
     use orch8_types::continuity_advanced::{InvariantId, InvariantRule, WorkflowInvariant};
     let id = InvariantId::new();
-    storage
-        .create_workflow_invariant(&WorkflowInvariant {
-            id,
-            tenant_id: instance.tenant_id.clone(),
-            sequence_id: instance.sequence_id,
-            sequence_version: Some(version),
-            name: "portable at most once".into(),
-            rule: InvariantRule::EffectAtMostOnce {
-                kind: orch8_types::continuity::EffectKind::Worker,
-            },
-            commit_guard: true,
-            enabled: true,
-            created_at: Utc::now(),
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .invariants()?
+            .create_workflow_invariant(&WorkflowInvariant {
+                id,
+                tenant_id: instance.tenant_id.clone(),
+                sequence_id: instance.sequence_id,
+                sequence_version: Some(version),
+                name: "portable at most once".into(),
+                rule: InvariantRule::EffectAtMostOnce {
+                    kind: orch8_types::continuity::EffectKind::Worker,
+                },
+                commit_guard: true,
+                enabled: true,
+                created_at: Utc::now(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     if history {
         let mut registry = HandlerRegistry::new();
         registry.register("native-charge", |_| async {
@@ -271,7 +279,14 @@ async fn transfer(destination: Option<Arc<dyn StorageBackend>>, scenario: Scenar
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    source.create_continuity_execution(&owner).await.unwrap();
+    async {
+        source
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
     let guard_id = if guarded {
         Some(seed_guard(&source, &instance, sequence.version, !looped).await)
     } else {
@@ -288,11 +303,15 @@ async fn transfer(destination: Option<Arc<dyn StorageBackend>>, scenario: Scenar
         // Recreate a pre-binding database: immutable origin receipt, no alias or
         // retirement marker. Hash the historical public ID recipe independently.
         use sha2::{Digest, Sha256};
-        let mut receipt = source
-            .get_effect_receipt(&instance.tenant_id, original)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut receipt = async {
+            source
+                .continuity()?
+                .get_effect_receipt(&instance.tenant_id, original)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         sqlx::query("DELETE FROM effect_attempt_bindings")
             .execute(sqlite.pool())
             .await
@@ -326,16 +345,22 @@ async fn transfer(destination: Option<Arc<dyn StorageBackend>>, scenario: Scenar
                 .transition(EffectState::Unknown, Utc::now())
                 .unwrap();
         }
-        source.create_effect_receipt(&receipt).await.unwrap();
+        async { source.continuity()?.create_effect_receipt(&receipt).await }
+            .await
+            .unwrap();
     } else if ambiguous {
         admission.admit().await.unwrap();
     }
     if matches!(scenario, Scenario::Unknown | Scenario::Committed) {
-        let mut receipt = source
-            .get_effect_receipt(&instance.tenant_id, original)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut receipt = async {
+            source
+                .continuity()?
+                .get_effect_receipt(&instance.tenant_id, original)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         let previous = receipt.state;
         let next = if matches!(scenario, Scenario::Unknown) {
             EffectState::Unknown
@@ -347,10 +372,14 @@ async fn transfer(destination: Option<Arc<dyn StorageBackend>>, scenario: Scenar
             receipt.provider_receipt_id = Some("confirmed-before-transfer".into());
         }
         assert!(
-            source
-                .cas_effect_receipt(&instance.tenant_id, original, previous, &receipt)
-                .await
-                .unwrap()
+            async {
+                source
+                    .continuity()?
+                    .cas_effect_receipt(&instance.tenant_id, original, previous, &receipt)
+                    .await
+            }
+            .await
+            .unwrap()
         );
     }
 
@@ -358,15 +387,19 @@ async fn transfer(destination: Option<Arc<dyn StorageBackend>>, scenario: Scenar
         .update_instance_state(instance.id, InstanceState::Paused, None)
         .await
         .unwrap();
-    source
-        .save_checkpoint(&Checkpoint {
-            id: uuid::Uuid::now_v7(),
-            instance_id: instance.id,
-            checkpoint_data: json!({"completed_blocks":[]}),
-            created_at: Utc::now(),
-        })
-        .await
-        .unwrap();
+    async {
+        source
+            .resources()?
+            .save_checkpoint(&Checkpoint {
+                id: uuid::Uuid::now_v7(),
+                instance_id: instance.id,
+                checkpoint_data: json!({"completed_blocks":[]}),
+                created_at: Utc::now(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let runtime = RuntimeId::new();
     let encryptor = orch8_types::encryption::FieldEncryptor::from_bytes(&[9; 32]);
     let signed = export_paused_capsule(
@@ -393,25 +426,37 @@ async fn transfer(destination: Option<Arc<dyn StorageBackend>>, scenario: Scenar
         return;
     }
     let signed = signed.unwrap();
-    let sealed = source
-        .get_artifact(&signed.manifest.payload_artifact.key)
-        .await
-        .unwrap()
-        .unwrap();
+    let sealed = async {
+        source
+            .resources()?
+            .get_artifact(&signed.manifest.payload_artifact.key)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     // Export owns the source transition: callers must never repeat or undo it.
-    let transferring = source
-        .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let transferring = async {
+        source
+            .continuity()?
+            .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(transferring.state, OwnershipState::Transferring);
     assert_eq!(transferring.epoch, owner.epoch);
     assert_eq!(transferring.current_instance_id, instance.id);
     assert!(
-        source
-            .is_physical_instance_retired(instance.id)
-            .await
-            .unwrap()
+        async {
+            source
+                .continuity()?
+                .is_physical_instance_retired(instance.id)
+                .await
+        }
+        .await
+        .unwrap()
     );
     let (imported, _) = verify_and_import_paused_capsule_bytes(
         destination.as_ref(),
@@ -512,12 +557,16 @@ async fn transfer(destination: Option<Arc<dyn StorageBackend>>, scenario: Scenar
             "transferred uncertain attempt reentered the provider"
         );
         assert_eq!(
-            destination
-                .get_effect_receipt(&instance.tenant_id, original)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
+            async {
+                destination
+                    .continuity()?
+                    .get_effect_receipt(&instance.tenant_id, original)
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
             if matches!(scenario, Scenario::Committed) {
                 EffectState::Committed
             } else {
@@ -530,10 +579,14 @@ async fn transfer(destination: Option<Arc<dyn StorageBackend>>, scenario: Scenar
         } else {
             assert!(calls.is_empty());
         }
-        let results = destination
-            .list_invariant_results(&instance.tenant_id, owner.continuity_id, 100)
-            .await
-            .unwrap();
+        let results = async {
+            destination
+                .invariants()?
+                .list_invariant_results(&instance.tenant_id, owner.continuity_id, 100)
+                .await
+        }
+        .await
+        .unwrap();
         assert!(
             results
                 .iter()
@@ -544,17 +597,21 @@ async fn transfer(destination: Option<Arc<dyn StorageBackend>>, scenario: Scenar
         );
         if !Arc::ptr_eq(&source, &destination) {
             assert!(
-                destination
-                    .list_effect_commit_guards(
-                        &instance.tenant_id,
-                        sequence.id,
-                        sequence.version,
-                        orch8_types::continuity::EffectKind::Worker,
-                        100
-                    )
-                    .await
-                    .unwrap()
-                    .is_empty(),
+                async {
+                    destination
+                        .invariants()?
+                        .list_effect_commit_guards(
+                            &instance.tenant_id,
+                            sequence.id,
+                            sequence.version,
+                            orch8_types::continuity::EffectKind::Worker,
+                            100,
+                        )
+                        .await
+                }
+                .await
+                .unwrap()
+                .is_empty(),
                 "import must not enable a global policy for unrelated runs"
             );
         }
@@ -571,11 +628,15 @@ async fn transfer(destination: Option<Arc<dyn StorageBackend>>, scenario: Scenar
             vec![original],
             "handoff changed the prepared provider identity"
         );
-        let receipt = destination
-            .get_effect_receipt(&instance.tenant_id, original)
-            .await
-            .unwrap()
-            .unwrap();
+        let receipt = async {
+            destination
+                .continuity()?
+                .get_effect_receipt(&instance.tenant_id, original)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(receipt.state, EffectState::Committed);
         assert_eq!(
             receipt.instance_id, instance.id,

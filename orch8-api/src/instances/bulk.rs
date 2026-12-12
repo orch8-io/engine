@@ -85,6 +85,9 @@ pub async fn bulk_update_state(
             .map_err(|e| ApiError::from_storage(e, "instances"))?
     };
 
+    if count > 0 {
+        orch8_engine::scheduler_wake::notify(&state.storage);
+    }
     Ok(Json(CountResponse { count }))
 }
 
@@ -124,6 +127,9 @@ pub async fn bulk_reschedule(
         .await
         .map_err(|e| ApiError::from_storage(e, "instances"))?;
 
+    if count > 0 {
+        orch8_engine::scheduler_wake::notify(&state.storage);
+    }
     Ok(Json(CountResponse { count }))
 }
 
@@ -283,7 +289,10 @@ async fn apply_batch_action(
             match orch8_storage::lifecycle::retry_failed_instance(state.storage.as_ref(), inst.id)
                 .await
             {
-                Ok(orch8_storage::lifecycle::RetryOutcome::Retried) => Ok(true),
+                Ok(orch8_storage::lifecycle::RetryOutcome::Retried) => {
+                    orch8_engine::scheduler_wake::notify(&state.storage);
+                    Ok(true)
+                }
                 Ok(_) => Ok(false),
                 Err(_) => Err(()),
             }
@@ -312,7 +321,10 @@ async fn apply_batch_action(
                 delivered_at: None,
             };
             match state.storage.enqueue_signal_if_active(&signal).await {
-                Ok(()) => Ok(true),
+                Ok(()) => {
+                    orch8_engine::scheduler_wake::notify(&state.storage);
+                    Ok(true)
+                }
                 // Terminal target: the signal doesn't apply — skip, not fail.
                 Err(
                     orch8_types::error::StorageError::TerminalTarget { .. }

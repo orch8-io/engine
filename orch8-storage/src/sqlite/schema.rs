@@ -1,4 +1,112 @@
 pub(super) const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS engine_release_activation (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    min_writer_protocol INTEGER NOT NULL CHECK(min_writer_protocol=1),
+    active INTEGER NOT NULL DEFAULT 0 CHECK(active IN (0,1)), activated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS circuit_breaker_order (
+ tenant_id TEXT NOT NULL, handler TEXT NOT NULL, allocated_generation INTEGER NOT NULL DEFAULT 0,
+ applied_generation INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tenant_id,handler),
+ CHECK(allocated_generation >= applied_generation AND applied_generation >= 0)
+);
+CREATE TABLE IF NOT EXISTS worker_report_intents (
+    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, task_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL, claim_epoch INTEGER NOT NULL CHECK(claim_epoch >= 0),
+    kind TEXT NOT NULL CHECK(kind IN ('completed','failed')),
+    continuity_id TEXT REFERENCES continuity_executions(continuity_id), record TEXT NOT NULL,
+    report_applied INTEGER NOT NULL DEFAULT 0, breaker_applied INTEGER NOT NULL,
+    acked INTEGER NOT NULL DEFAULT 0, lease_token TEXT, lease_until TEXT,
+    breaker_generation INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL, UNIQUE(task_id,claim_epoch,kind)
+);
+CREATE INDEX IF NOT EXISTS idx_worker_report_pending ON worker_report_intents(created_at,id) WHERE acked=0;
+CREATE INDEX IF NOT EXISTS idx_worker_report_accounting_order ON worker_report_intents(tenant_id,json_extract(record,'$.scope.handler'),breaker_generation) WHERE breaker_applied=0;
+
+CREATE TABLE IF NOT EXISTS instance_awaits (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL REFERENCES task_instances(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL, block_id TEXT NOT NULL, activation_id TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK(generation > 0),
+    status TEXT NOT NULL CHECK(status IN ('pending','resolved','timed_out','cancelled')),
+    deadline_at TEXT, record TEXT NOT NULL,
+    UNIQUE(tenant_id,instance_id,block_id,generation)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_instance_awaits_active ON instance_awaits(tenant_id,instance_id,block_id) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS idx_instance_awaits_due ON instance_awaits(deadline_at,instance_id) WHERE status='pending' AND deadline_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS instance_tx_active (
+    instance_id TEXT PRIMARY KEY REFERENCES task_instances(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS instance_tx_heads (
+    instance_id TEXT PRIMARY KEY REFERENCES task_instances(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL CHECK(version >= 0),
+    sequence INTEGER NOT NULL CHECK(sequence >= 0)
+);
+CREATE TABLE IF NOT EXISTS instance_events (
+    tenant_id TEXT NOT NULL, instance_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK(sequence > 0),
+    operation_id TEXT NOT NULL, record TEXT NOT NULL,
+    PRIMARY KEY(tenant_id, instance_id, sequence)
+);
+CREATE TABLE IF NOT EXISTS instance_tx_receipts (
+    tenant_id TEXT NOT NULL, instance_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, result TEXT NOT NULL,
+    PRIMARY KEY(tenant_id, instance_id, operation_id)
+);
+CREATE TABLE IF NOT EXISTS instance_deadlines (
+    instance_id TEXT NOT NULL REFERENCES task_instances(id) ON DELETE CASCADE,
+    activation_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('sla','human_input')),
+    due_at TEXT NOT NULL,
+    record TEXT NOT NULL,
+    PRIMARY KEY(instance_id,activation_id,kind)
+);
+CREATE INDEX IF NOT EXISTS idx_instance_deadlines_due ON instance_deadlines(due_at,instance_id);
+CREATE TABLE IF NOT EXISTS terminal_snapshots (
+    tenant_id TEXT NOT NULL, instance_id TEXT NOT NULL, transition_version INTEGER NOT NULL,
+    record TEXT NOT NULL, PRIMARY KEY(tenant_id,instance_id,transition_version)
+);
+CREATE TABLE IF NOT EXISTS terminal_intents (
+    tenant_id TEXT NOT NULL, instance_id TEXT NOT NULL, transition_version INTEGER NOT NULL,
+    policy TEXT NOT NULL CHECK(policy IN ('parent_wake','compensation','cleanup','webhook')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','claimed','done','ambiguous')),
+    claim_token TEXT, lease_until TEXT,
+    PRIMARY KEY(tenant_id,instance_id,transition_version,policy),
+    FOREIGN KEY(tenant_id,instance_id,transition_version) REFERENCES terminal_snapshots(tenant_id,instance_id,transition_version)
+);
+CREATE INDEX IF NOT EXISTS idx_terminal_intents_pending ON terminal_intents(status,lease_until);
+CREATE TABLE IF NOT EXISTS terminal_dispatches (
+    tenant_id TEXT NOT NULL, instance_id TEXT NOT NULL, transition_version INTEGER NOT NULL,
+    policy TEXT NOT NULL, step_key TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('started','done','ambiguous')),
+    PRIMARY KEY(tenant_id,instance_id,transition_version,policy,step_key)
+);
+-- Generation-scoped evidence avoids unbounded JSON aggregation and hex expansion.
+CREATE TABLE IF NOT EXISTS terminal_snapshot_outputs (
+ tenant_id TEXT NOT NULL, instance_id TEXT NOT NULL, transition_version INTEGER NOT NULL,
+ output_id TEXT NOT NULL, block_id TEXT NOT NULL, output_ref TEXT, created_at TEXT NOT NULL,
+ record TEXT NOT NULL, PRIMARY KEY(tenant_id,instance_id,transition_version,output_id),
+ FOREIGN KEY(tenant_id,instance_id,transition_version) REFERENCES terminal_snapshots ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS terminal_snapshot_output_view ON terminal_snapshot_outputs(tenant_id,instance_id,transition_version,block_id,created_at DESC,output_id DESC);
+CREATE TABLE IF NOT EXISTS terminal_snapshot_tree (
+ tenant_id TEXT NOT NULL, instance_id TEXT NOT NULL, transition_version INTEGER NOT NULL,
+ node_id TEXT NOT NULL, record TEXT NOT NULL,
+ PRIMARY KEY(tenant_id,instance_id,transition_version,node_id),
+ FOREIGN KEY(tenant_id,instance_id,transition_version) REFERENCES terminal_snapshots ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS terminal_snapshot_kv (
+ tenant_id TEXT NOT NULL, instance_id TEXT NOT NULL, transition_version INTEGER NOT NULL,
+ key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(tenant_id,instance_id,transition_version,key),
+ FOREIGN KEY(tenant_id,instance_id,transition_version) REFERENCES terminal_snapshots ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS terminal_snapshot_payloads (
+ tenant_id TEXT NOT NULL, instance_id TEXT NOT NULL, transition_version INTEGER NOT NULL,
+ ref_key TEXT NOT NULL, payload TEXT, payload_bytes BLOB, compression TEXT,
+ PRIMARY KEY(tenant_id,instance_id,transition_version,ref_key),
+ FOREIGN KEY(tenant_id,instance_id,transition_version) REFERENCES terminal_snapshots ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS sequences (
     id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL,
@@ -26,6 +134,7 @@ CREATE TABLE IF NOT EXISTS task_instances (
     namespace TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'scheduled',
     next_fire_at TEXT,
+    deadline_at TEXT,
     priority INTEGER NOT NULL DEFAULT 1,
     timezone TEXT NOT NULL DEFAULT 'UTC',
     metadata TEXT NOT NULL DEFAULT '{}',
@@ -42,7 +151,8 @@ CREATE TABLE IF NOT EXISTS task_instances (
     -- Claim token of the scheduler lease (Postgres migration 100): set by
     -- claim_due, cleared by the stale-instance reaper; the lease heartbeat
     -- only renews while it still matches.
-    claimed_at TEXT
+    claimed_at TEXT,
+    mutation_version INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS execution_tree (
@@ -71,6 +181,8 @@ CREATE TABLE IF NOT EXISTS block_outputs (
     FOREIGN KEY (instance_id) REFERENCES task_instances(id) ON DELETE CASCADE
 );
 -- Current substantive output projection (Postgres migration 125).
+CREATE INDEX IF NOT EXISTS idx_task_instances_waiting_deadline
+    ON task_instances(deadline_at,id) WHERE state='waiting' AND deadline_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_block_outputs_current
     ON block_outputs(instance_id, block_id, created_at DESC, id DESC)
     WHERE (output_ref IS NULL OR output_ref NOT IN ('__retry__', '__in_progress__'))
@@ -1364,7 +1476,6 @@ CREATE INDEX IF NOT EXISTS idx_workflow_invariants_scope
     ON workflow_invariants(tenant_id, sequence_id, sequence_version)
     WHERE enabled = 1;
 
-
 CREATE TABLE IF NOT EXISTS capsule_effect_imports (
  tenant_id TEXT NOT NULL,
  capsule_id TEXT NOT NULL,
@@ -1853,7 +1964,7 @@ CREATE INDEX IF NOT EXISTS idx_capsule_source_cut_instance
 /// Current bundled schema version. Bump when the `SCHEMA` string above is
 /// edited in a non-idempotent way (e.g. adding a new column whose default
 /// matters for code that reads the column).
-pub(super) const SCHEMA_VERSION: i64 = 91;
+pub(super) const SCHEMA_VERSION: i64 = 100;
 
 pub(super) const WASM_RETIREMENT_TRIGGERS: &str = "
 CREATE TRIGGER IF NOT EXISTS guard_sequence_wasm_artifacts
@@ -1979,3 +2090,23 @@ FOR EACH ROW WHEN NEW.enabled=1 AND EXISTS (
 BEGIN
     SELECT RAISE(ABORT,'cron schedule is fenced for migration');
 END;";
+
+pub(super) const DEADLINE_CLEAR_TRIGGER: &str = "
+CREATE TRIGGER IF NOT EXISTS clear_inactive_instance_deadlines
+AFTER UPDATE OF state ON task_instances FOR EACH ROW WHEN NEW.state <> 'waiting'
+BEGIN
+    UPDATE task_instances SET deadline_at=NULL WHERE id=NEW.id AND deadline_at IS NOT NULL;
+    DELETE FROM instance_deadlines WHERE instance_id=NEW.id;
+END;";
+
+pub(super) const AWAIT_CANCEL_TRIGGER: &str = r"
+CREATE TRIGGER IF NOT EXISTS cancel_inactive_instance_awaits
+AFTER UPDATE OF state,context ON task_instances
+FOR EACH ROW WHEN NEW.state IN ('completed','failed','cancelled')
+ OR json_extract(NEW.context,'$.runtime.run_id') IS NOT json_extract(OLD.context,'$.runtime.run_id')
+BEGIN
+    UPDATE instance_awaits SET status='cancelled',
+      record=json_set(record,'$.status','cancelled','$.resolved_at',strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    WHERE instance_id=NEW.id AND status='pending';
+END;
+";

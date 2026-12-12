@@ -81,6 +81,7 @@ fn database_url(url: &str, database: &str) -> String {
 
 /// Instantiates each `async fn check(&S)` as a `sqlite::<check>` and a
 /// `postgres::<check>` test.
+#[allow(unused_macros)] // Some integration tests reuse database helpers without this matrix macro.
 macro_rules! backend_contract {
     ($($(#[$meta:meta])* $check:ident),+ $(,)?) => {
         mod sqlite {

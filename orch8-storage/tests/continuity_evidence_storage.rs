@@ -1,6 +1,7 @@
 use chrono::{Duration, Utc};
+use orch8_storage::AttentionStore;
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::sqlite::SqliteStorage;
-use orch8_storage::{AttentionStore, ContinuityStore, EvaluationStore, InvariantStore};
 use orch8_types::continuity::{
     ContinuityExecution, ContinuityId, ExecutionEpoch, OwnershipState, RuntimeId,
 };
@@ -20,24 +21,30 @@ async fn setup() -> (SqliteStorage, TenantId, ContinuityId, SequenceId) {
     let storage = SqliteStorage::in_memory().await.unwrap();
     let tenant = tenant();
     let continuity_id = ContinuityId::new();
-    storage
-        .create_continuity_execution(&ContinuityExecution {
-            continuity_id,
-            tenant_id: tenant.clone(),
-            current_instance_id: InstanceId::new(),
-            owner_runtime_id: RuntimeId::new(),
-            epoch: ExecutionEpoch::initial(),
-            state: OwnershipState::Owned,
-            updated_at: Utc::now(),
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&ContinuityExecution {
+                continuity_id,
+                tenant_id: tenant.clone(),
+                current_instance_id: InstanceId::new(),
+                owner_runtime_id: RuntimeId::new(),
+                epoch: ExecutionEpoch::initial(),
+                state: OwnershipState::Owned,
+                updated_at: Utc::now(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     (storage, tenant, continuity_id, SequenceId::new())
 }
 
 #[tokio::test]
 async fn invariant_and_evaluation_evidence_is_deduplicated() {
     let (storage, tenant, continuity_id, sequence_id) = setup().await;
+    let invariants = storage.invariants().unwrap();
+    let evaluation = storage.evaluation().unwrap();
     let now = Utc::now();
     let invariant = WorkflowInvariant {
         id: InvariantId::new(),
@@ -50,9 +57,12 @@ async fn invariant_and_evaluation_evidence_is_deduplicated() {
         enabled: true,
         created_at: now,
     };
-    storage.create_workflow_invariant(&invariant).await.unwrap();
+    invariants
+        .create_workflow_invariant(&invariant)
+        .await
+        .unwrap();
     assert_eq!(
-        storage
+        invariants
             .list_workflow_invariants(&tenant, sequence_id, 1, 10)
             .await
             .unwrap(),
@@ -70,7 +80,7 @@ async fn invariant_and_evaluation_evidence_is_deduplicated() {
         evaluated_at: now,
     };
     assert!(
-        storage
+        invariants
             .append_invariant_result(&tenant, &result)
             .await
             .unwrap()
@@ -78,13 +88,13 @@ async fn invariant_and_evaluation_evidence_is_deduplicated() {
     let mut replay = result.clone();
     replay.id = InvariantResultId::new();
     assert!(
-        !storage
+        !invariants
             .append_invariant_result(&tenant, &replay)
             .await
             .unwrap()
     );
     assert_eq!(
-        storage
+        invariants
             .list_invariant_results(&tenant, continuity_id, 10)
             .await
             .unwrap(),
@@ -105,10 +115,10 @@ async fn invariant_and_evaluation_evidence_is_deduplicated() {
         evidence_sha256: "b".repeat(64),
         created_at: now,
     };
-    assert!(storage.append_evaluation_score(&score).await.unwrap());
-    assert!(!storage.append_evaluation_score(&score).await.unwrap());
+    assert!(evaluation.append_evaluation_score(&score).await.unwrap());
+    assert!(!evaluation.append_evaluation_score(&score).await.unwrap());
     assert_eq!(
-        storage
+        evaluation
             .list_evaluation_scores(&tenant, continuity_id, 10)
             .await
             .unwrap(),

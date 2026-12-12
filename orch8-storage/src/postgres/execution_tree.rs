@@ -1,19 +1,12 @@
 use chrono::Utc;
 
 use orch8_types::error::StorageError;
-use orch8_types::execution::{ExecutionNode, NodeState};
-use orch8_types::ids::{ExecutionNodeId, InstanceId};
+use orch8_types::execution::ExecutionNode;
+use orch8_types::execution::NodeState;
+use orch8_types::ids::ExecutionNodeId;
+use orch8_types::ids::InstanceId;
 
-use super::PostgresStorage;
 use super::rows::ExecutionNodeRow;
-
-pub(super) async fn create_node(
-    store: &PostgresStorage,
-    node: &ExecutionNode,
-) -> Result<(), StorageError> {
-    let mut conn = store.pool.acquire().await?;
-    create_node_on(&mut conn, node).await
-}
 
 pub(super) async fn create_node_on(
     conn: &mut sqlx::PgConnection,
@@ -38,17 +31,6 @@ pub(super) async fn create_node_on(
     .execute(&mut *conn)
     .await?;
     Ok(())
-}
-
-pub(super) async fn create_batch(
-    store: &PostgresStorage,
-    nodes: &[ExecutionNode],
-) -> Result<(), StorageError> {
-    if nodes.is_empty() {
-        return Ok(());
-    }
-    let mut conn = store.pool.acquire().await?;
-    create_batch_on(&mut conn, nodes).await
 }
 
 pub(super) async fn create_batch_on(
@@ -76,14 +58,6 @@ pub(super) async fn create_batch_on(
     Ok(())
 }
 
-pub(super) async fn get_tree(
-    store: &PostgresStorage,
-    instance_id: InstanceId,
-) -> Result<Vec<ExecutionNode>, StorageError> {
-    let mut conn = store.pool.acquire().await?;
-    get_tree_on(&mut conn, instance_id).await
-}
-
 pub(super) async fn get_tree_on(
     conn: &mut sqlx::PgConnection,
     instance_id: InstanceId,
@@ -96,37 +70,6 @@ pub(super) async fn get_tree_on(
     .fetch_all(&mut *conn)
     .await?;
     rows.into_iter().map(ExecutionNodeRow::into_node).collect()
-}
-
-pub(super) async fn get_page(
-    store: &PostgresStorage,
-    instance_id: InstanceId,
-    after: Option<ExecutionNodeId>,
-    limit: u32,
-) -> Result<Vec<ExecutionNode>, StorageError> {
-    let query = if after.is_some() {
-        "SELECT id, instance_id, block_id, parent_id, block_type, branch_index, state, started_at, completed_at FROM execution_tree WHERE instance_id = $1 AND id > $3 ORDER BY id LIMIT $2"
-    } else {
-        "SELECT id, instance_id, block_id, parent_id, block_type, branch_index, state, started_at, completed_at FROM execution_tree WHERE instance_id = $1 ORDER BY id LIMIT $2"
-    };
-    let mut query = sqlx::query_as::<_, ExecutionNodeRow>(query)
-        .bind(instance_id.into_uuid())
-        .bind(i64::from(limit.min(1000)));
-    if let Some(after) = after.map(ExecutionNodeId::into_uuid) {
-        query = query.bind(after);
-    }
-    let rows = query.fetch_all(&store.pool).await?;
-    rows.into_iter().map(ExecutionNodeRow::into_node).collect()
-}
-
-pub(super) async fn update_node_state(
-    store: &PostgresStorage,
-    node_id: ExecutionNodeId,
-    state: NodeState,
-) -> Result<(), StorageError> {
-    let mut conn = store.pool.acquire().await?;
-    update_node_state_on(&mut conn, node_id, state, None).await?;
-    Ok(())
 }
 
 pub(super) async fn update_node_state_on(
@@ -164,17 +107,6 @@ pub(super) async fn update_node_state_on(
     Ok(changed.rows_affected() > 0)
 }
 
-pub(super) async fn batch_activate_nodes(
-    store: &PostgresStorage,
-    node_ids: &[ExecutionNodeId],
-) -> Result<(), StorageError> {
-    if node_ids.is_empty() {
-        return Ok(());
-    }
-    let mut conn = store.pool.acquire().await?;
-    batch_activate_nodes_on(&mut conn, node_ids).await
-}
-
 pub(super) async fn batch_activate_nodes_on(
     conn: &mut sqlx::PgConnection,
     node_ids: &[ExecutionNodeId],
@@ -195,20 +127,6 @@ pub(super) async fn batch_activate_nodes_on(
     sep.push_unseparated(")");
     qb.build().execute(&mut *conn).await?;
     Ok(())
-}
-
-/// Batch transition `node_ids` to `state` in a single round-trip. Mirrors
-/// the timestamp rules of [`update_node_state`].
-pub(super) async fn update_nodes_state(
-    store: &PostgresStorage,
-    node_ids: &[ExecutionNodeId],
-    state: NodeState,
-) -> Result<(), StorageError> {
-    if node_ids.is_empty() {
-        return Ok(());
-    }
-    let mut conn = store.pool.acquire().await?;
-    update_nodes_state_on(&mut conn, node_ids, state).await
 }
 
 pub(super) async fn update_nodes_state_on(
@@ -250,14 +168,6 @@ pub(super) async fn update_nodes_state_on(
     Ok(())
 }
 
-pub(super) async fn delete_tree(
-    store: &PostgresStorage,
-    instance_id: InstanceId,
-) -> Result<(), StorageError> {
-    let mut conn = store.pool.acquire().await?;
-    delete_tree_on(&mut conn, instance_id).await
-}
-
 pub(super) async fn delete_tree_on(
     conn: &mut sqlx::PgConnection,
     instance_id: InstanceId,
@@ -267,18 +177,4 @@ pub(super) async fn delete_tree_on(
         .execute(&mut *conn)
         .await?;
     Ok(())
-}
-
-pub(super) async fn get_children(
-    store: &PostgresStorage,
-    parent_id: ExecutionNodeId,
-) -> Result<Vec<ExecutionNode>, StorageError> {
-    let rows = sqlx::query_as::<_, ExecutionNodeRow>(
-        r"SELECT id, instance_id, block_id, parent_id, block_type, branch_index, state, started_at, completed_at
-           FROM execution_tree WHERE parent_id = $1 ORDER BY branch_index, id",
-    )
-    .bind(parent_id.into_uuid())
-    .fetch_all(&store.pool)
-    .await?;
-    rows.into_iter().map(ExecutionNodeRow::into_node).collect()
 }

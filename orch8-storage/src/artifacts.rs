@@ -445,6 +445,7 @@ impl ObjectArtifactStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::OptionalCapabilities as _;
 
     #[tokio::test]
     async fn wasm_collection_inventory_is_tenant_scoped_and_checks_age() {
@@ -698,7 +699,6 @@ mod tests {
 
     #[tokio::test]
     async fn delete_instance_artifacts_removes_all_blobs() {
-        use crate::ResourceStore;
         use orch8_types::ids::InstanceId;
 
         let storage = crate::sqlite::SqliteStorage::in_memory()
@@ -707,29 +707,54 @@ mod tests {
             .with_artifact_store(Arc::new(ObjectArtifactStore::memory()));
         let inst = InstanceId::new();
         let other = InstanceId::new();
-        storage
-            .put_artifact(inst, "text/plain", Bytes::from_static(b"a"))
-            .await
-            .unwrap();
-        storage
-            .put_artifact(inst, "text/plain", Bytes::from_static(b"b"))
-            .await
-            .unwrap();
-        storage
-            .put_artifact(other, "text/plain", Bytes::from_static(b"c"))
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .put_artifact(inst, "text/plain", Bytes::from_static(b"a"))
+                .await
+        }
+        .await
+        .unwrap();
+        async {
+            storage
+                .resources()?
+                .put_artifact(inst, "text/plain", Bytes::from_static(b"b"))
+                .await
+        }
+        .await
+        .unwrap();
+        async {
+            storage
+                .resources()?
+                .put_artifact(other, "text/plain", Bytes::from_static(b"c"))
+                .await
+        }
+        .await
+        .unwrap();
 
-        let removed = storage.delete_instance_artifacts(inst).await.unwrap();
+        let removed = async { storage.resources()?.delete_instance_artifacts(inst).await }
+            .await
+            .unwrap();
         assert_eq!(removed, 2);
-        assert!(storage.list_artifacts(inst).await.unwrap().is_empty());
+        assert!(
+            async { storage.resources()?.list_artifacts(inst).await }
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // Other instances are untouched.
-        assert_eq!(storage.list_artifacts(other).await.unwrap().len(), 1);
+        assert_eq!(
+            async { storage.resources()?.list_artifacts(other).await }
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
     async fn artifact_gc_candidate_lifecycle() {
-        use crate::{InstanceStore, ResourceStore};
+        use crate::InstanceStore;
         use orch8_types::context::ExecutionContext;
         use orch8_types::ids::{InstanceId, Namespace, SequenceId, TenantId};
         use orch8_types::instance::{InstanceState, Priority, TaskInstance};
@@ -739,6 +764,7 @@ mod tests {
             .unwrap()
             .with_artifact_store(Arc::new(ObjectArtifactStore::memory()));
 
+        let resources = storage.resources().unwrap();
         let mk = |state: InstanceState| {
             let now = chrono::Utc::now();
             TaskInstance {
@@ -769,11 +795,11 @@ mod tests {
         let running = mk(InstanceState::Running);
         storage.create_instance(&done).await.unwrap();
         storage.create_instance(&running).await.unwrap();
-        storage
+        resources
             .put_artifact(done.id, "text/plain", Bytes::from_static(b"x"))
             .await
             .unwrap();
-        storage
+        resources
             .put_artifact(running.id, "text/plain", Bytes::from_static(b"y"))
             .await
             .unwrap();
@@ -781,7 +807,7 @@ mod tests {
         // Future cutoff so both instances are "old enough"; only the terminal
         // one is a candidate.
         let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);
-        let cands = storage
+        let cands = resources
             .list_artifact_gc_candidates(cutoff, 100)
             .await
             .unwrap();
@@ -792,12 +818,15 @@ mod tests {
         );
 
         // Sweep the terminal instance and mark it.
-        assert_eq!(storage.delete_instance_artifacts(done.id).await.unwrap(), 1);
-        storage.mark_artifacts_gced(done.id).await.unwrap();
+        assert_eq!(
+            resources.delete_instance_artifacts(done.id).await.unwrap(),
+            1
+        );
+        resources.mark_artifacts_gced(done.id).await.unwrap();
 
         // Marked → no longer a candidate; its blobs are gone; the other instance
         // is untouched.
-        let after = storage
+        let after = resources
             .list_artifact_gc_candidates(cutoff, 100)
             .await
             .unwrap();
@@ -805,21 +834,24 @@ mod tests {
             !after.contains(&done.id),
             "marked instance must be excluded"
         );
-        assert!(storage.list_artifacts(done.id).await.unwrap().is_empty());
-        assert_eq!(storage.list_artifacts(running.id).await.unwrap().len(), 1);
+        assert!(resources.list_artifacts(done.id).await.unwrap().is_empty());
+        assert_eq!(resources.list_artifacts(running.id).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn delete_instance_artifacts_noop_without_backend() {
-        use crate::ResourceStore;
         use orch8_types::ids::InstanceId;
         // No artifact store wired in → Ok(0), not an error.
         let storage = crate::sqlite::SqliteStorage::in_memory().await.unwrap();
         assert_eq!(
-            storage
-                .delete_instance_artifacts(InstanceId::new())
-                .await
-                .unwrap(),
+            async {
+                storage
+                    .resources()?
+                    .delete_instance_artifacts(InstanceId::new())
+                    .await
+            }
+            .await
+            .unwrap(),
             0
         );
     }

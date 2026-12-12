@@ -107,6 +107,10 @@ impl DurableEngine {
     }
 
     #[cfg(test)]
+    #[allow(
+        dead_code,
+        reason = "Shared test helper; only the callback integration harness uses it"
+    )]
     pub(crate) fn with_callback_budget(path: &str, callbacks: Arc<callbacks::Budget>) -> Self {
         let mut engine = Self::new(path);
         engine.callbacks = callbacks;
@@ -672,6 +676,10 @@ fn latest_outputs(outputs: Vec<orch8::BlockOutput>, retry_diagnostics: bool) -> 
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Shared test helper; used by the host-claim integration harness"
+)]
 pub(crate) fn host_handler(
     invoke: Invoke,
 ) -> impl Fn(StepContext) -> InvokeStepFuture + Send + Sync + 'static {
@@ -681,6 +689,10 @@ pub(crate) fn host_handler(
 type InvokeStepFuture = Pin<Box<dyn Future<Output = Result<Value, StepError>> + Send>>;
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Shared test helper; used by the host-claim integration harness"
+)]
 pub(crate) fn owned_host_handler(
     invoke: Invoke,
     closed: Arc<AtomicBool>,

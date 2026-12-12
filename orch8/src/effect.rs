@@ -27,24 +27,30 @@ impl EffectContext {
             });
         }
 
-        let execution = step
-            .storage
-            .get_continuity_execution_by_instance(&step.tenant_id, step.instance_id)
-            .await
-            .map_err(|error| storage_step_error(&error))?
-            .ok_or_else(|| invariant_error("effect continuity scope is missing"))?;
-        let receipt = step
-            .storage
-            .find_unresolved_effect_receipt(
-                &step.tenant_id,
-                execution.continuity_id,
-                step.instance_id,
-                &step.block_id,
-                step.attempt,
-            )
-            .await
-            .map_err(|error| storage_step_error(&error))?
-            .ok_or_else(|| invariant_error("dispatched effect receipt is missing"))?;
+        let execution = async {
+            step.storage
+                .continuity()?
+                .get_continuity_execution_by_instance(&step.tenant_id, step.instance_id)
+                .await
+        }
+        .await
+        .map_err(|error| storage_step_error(&error))?
+        .ok_or_else(|| invariant_error("effect continuity scope is missing"))?;
+        let receipt = async {
+            step.storage
+                .continuity()?
+                .find_unresolved_effect_receipt(
+                    &step.tenant_id,
+                    execution.continuity_id,
+                    step.instance_id,
+                    &step.block_id,
+                    step.attempt,
+                )
+                .await
+        }
+        .await
+        .map_err(|error| storage_step_error(&error))?
+        .ok_or_else(|| invariant_error("dispatched effect receipt is missing"))?;
         if receipt.state != EffectState::Dispatched {
             return Err(invariant_error("effect receipt is not in dispatched state"));
         }

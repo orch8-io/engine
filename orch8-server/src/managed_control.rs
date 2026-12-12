@@ -186,7 +186,7 @@ async fn run_session(config: &ManagedControlConfig, shutdown: &CancellationToken
                 if let Some(ServerPayload::Command(frame)) = message.payload {
                     match decode_command(&frame.command_json) {
                         Ok(command) => handle_command(&command, &sender, shutdown).await?,
-                        Err(undecodable) => handle_undecodable(undecodable, &sender).await?,
+                        Err(undecodable) => handle_undecodable(undecodable, &sender),
                     }
                 }
             }
@@ -222,19 +222,18 @@ pub(crate) fn spawn(
 #[derive(Debug, PartialEq, Eq)]
 enum Undecodable {
     /// The command kind is not known to this build (e.g. added by a newer
-    /// control plane). Acked and dropped so it does not replay on every
-    /// session.
+    /// control plane). Kept pending until the executor supports the schema.
     UnknownKind(Option<String>),
     /// The kind is known but the frame no longer matches its schema. Not
     /// acked: acking would silently swallow a command (e.g. `drain`) we did
     /// not execute. It stays pending on the control plane and is reported
-    /// here at error level.
+    /// with a bounded diagnostic.
     KnownKindMalformed { id: Option<String>, kind: String },
 }
 
 /// Decode a control command, classifying a failure (see [`Undecodable`]).
 fn decode_command(json: &str) -> Result<WorkerCommand, Undecodable> {
-    serde_json::from_str::<WorkerCommand>(json).map_err(|error| {
+    serde_json::from_str::<WorkerCommand>(json).map_err(|_error| {
         let value = serde_json::from_str::<serde_json::Value>(json).ok();
         let id = value
             .as_ref()
@@ -246,38 +245,33 @@ fn decode_command(json: &str) -> Result<WorkerCommand, Undecodable> {
             .filter(|k| k.parse::<WorkerCommandKind>().is_ok())
             .map(str::to_string);
         if let Some(kind) = known {
-            tracing::error!(%error, command_id = ?id, %kind, "known managed control command could not be decoded; NOT acknowledging (stays pending)");
             Undecodable::KnownKindMalformed { id, kind }
         } else {
-            tracing::warn!(%error, command_id = ?id, "unsupported managed control command; acknowledging and ignoring");
             Undecodable::UnknownKind(id)
         }
     })
 }
 
-async fn handle_undecodable(
-    undecodable: Undecodable,
-    sender: &tokio::sync::mpsc::Sender<WorkerStreamClient>,
-) -> Result<()> {
-    match undecodable {
-        Undecodable::UnknownKind(id) => ack_unsupported(id, sender).await,
-        Undecodable::KnownKindMalformed { .. } => Ok(()),
+// The wire acknowledgement has no rejected/unsupported disposition: sending it
+// would falsely mark an unapplied command as applied. Leave all decode failures
+// pending so upgrading the executor can recover them. Bound diagnostics globally
+// to one message per minute; do not log arbitrary command bodies or identifiers.
+fn handle_undecodable(
+    _undecodable: Undecodable,
+    _sender: &tokio::sync::mpsc::Sender<WorkerStreamClient>,
+) {
+    static LAST_DIAGNOSTIC: std::sync::Mutex<Option<std::time::Instant>> =
+        std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut last = LAST_DIAGNOSTIC
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.is_none_or(|previous| now.duration_since(previous) >= Duration::from_secs(60)) {
+        *last = Some(now);
+        tracing::warn!(
+            "managed control command could not be decoded; left pending; upgrade executor to support the command schema"
+        );
     }
-}
-
-async fn ack_unsupported(
-    command_id: Option<String>,
-    sender: &tokio::sync::mpsc::Sender<WorkerStreamClient>,
-) -> Result<()> {
-    if let Some(command_id) = command_id {
-        sender
-            .send(client_frame(ClientPayload::CommandAck(WorkerCommandAck {
-                command_id,
-            })))
-            .await
-            .context("ack unsupported managed control command")?;
-    }
-    Ok(())
 }
 
 /// `secs` scaled into `[secs/2, secs]`: a control-plane restart must not
@@ -306,9 +300,9 @@ fn next_backoff(current: u64, session_len: Duration) -> u64 {
 mod tests {
     use super::*;
 
-    /// L5-15: an unknown command kind is acked and ignored, not fatal.
-    #[tokio::test]
-    async fn unknown_command_kind_is_acked_not_fatal() {
+    /// D-09: unknown command kinds stay pending without terminating the session.
+    #[test]
+    fn unknown_command_kind_stays_pending_not_fatal() {
         let id = uuid::Uuid::new_v4();
         let json = serde_json::json!({
             "id": id, "worker_id": "edge-1", "command": "rotate",
@@ -318,8 +312,11 @@ mod tests {
         let unsupported = decode_command(&json).unwrap_err();
         assert_eq!(unsupported, Undecodable::UnknownKind(Some(id.to_string())));
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        handle_undecodable(unsupported, &sender).await.unwrap();
-        assert_eq!(received_ack(&mut receiver).await.command_id, id.to_string());
+        handle_undecodable(unsupported, &sender);
+        assert!(
+            receiver.try_recv().is_err(),
+            "unknown command must stay pending"
+        );
         assert_eq!(
             decode_command("not json").unwrap_err(),
             Undecodable::UnknownKind(None)
@@ -328,8 +325,8 @@ mod tests {
 
     /// D-09: a known kind whose schema drifted is not acked (it would be
     /// silently lost), while it is still classified, not fatal.
-    #[tokio::test]
-    async fn known_kind_with_drifted_schema_is_not_acked() {
+    #[test]
+    fn known_kind_with_drifted_schema_is_not_acked() {
         let id = uuid::Uuid::new_v4();
         let json = serde_json::json!({
             "id": id, "worker_id": 42, "command": "drain",
@@ -345,7 +342,7 @@ mod tests {
             }
         );
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        handle_undecodable(undecodable, &sender).await.unwrap();
+        handle_undecodable(undecodable, &sender);
         assert!(receiver.try_recv().is_err(), "no ack for a known kind");
     }
 
@@ -493,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn undecodable_command_with_an_id_yields_that_id_for_acknowledgment() {
+    fn undecodable_command_preserves_its_id_for_classification() {
         let id = uuid::Uuid::new_v4();
         let json = serde_json::json!({
             "id": id, "worker_id": "edge-1", "command": "shutdown",
@@ -520,11 +517,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn unsupported_command_without_an_id_sends_no_acknowledgment() {
+    #[test]
+    fn unsupported_command_without_an_id_sends_no_acknowledgment() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
 
-        ack_unsupported(None, &sender).await.unwrap();
+        handle_undecodable(Undecodable::UnknownKind(None), &sender);
 
         assert!(receiver.try_recv().is_err());
     }

@@ -4,14 +4,15 @@
 //! that unit tests inside individual modules don't cover.
 
 use chrono::{Duration, Utc};
+use orch8_storage::OptionalCapabilities as _;
 use serde_json::json;
 use uuid::Uuid;
 
 use orch8_storage::sqlite::SqliteStorage;
 use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder};
 use orch8_storage::{
-    AdminStore, ExecutionTreeStore, InstanceStore, OutputStore, ResourceStore, SchedulingStore,
-    SequenceStore, SignalStore, WorkerStore,
+    AdminStore, ExecutionTreeStore, InstanceStore, OutputStore, SchedulingStore, SequenceStore,
+    SignalStore, WorkerStore,
 };
 use orch8_types::audit::AuditLogEntry;
 use orch8_types::checkpoint::Checkpoint;
@@ -1591,21 +1592,32 @@ async fn checkpoint_save_and_prune() {
             checkpoint_data: json!({"step": i}),
             created_at: Utc::now() + Duration::seconds(i),
         };
-        s.save_checkpoint(&cp).await.unwrap();
+        async { s.resources()?.save_checkpoint(&cp).await }
+            .await
+            .unwrap();
     }
 
-    let all = s.list_checkpoints(inst_id, 1000).await.unwrap();
+    let all = async { s.resources()?.list_checkpoints(inst_id, 1000).await }
+        .await
+        .unwrap();
     assert_eq!(all.len(), 5);
 
     // Latest should be step 4.
-    let latest = s.get_latest_checkpoint(inst_id).await.unwrap().unwrap();
+    let latest = async { s.resources()?.get_latest_checkpoint(inst_id).await }
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(latest.checkpoint_data["step"], 4);
 
     // Prune to keep only 2.
-    let pruned = s.prune_checkpoints(inst_id, 2).await.unwrap();
+    let pruned = async { s.resources()?.prune_checkpoints(inst_id, 2).await }
+        .await
+        .unwrap();
     assert_eq!(pruned, 3);
 
-    let remaining = s.list_checkpoints(inst_id, 1000).await.unwrap();
+    let remaining = async { s.resources()?.list_checkpoints(inst_id, 1000).await }
+        .await
+        .unwrap();
     assert_eq!(remaining.len(), 2);
 }
 
@@ -1648,6 +1660,7 @@ async fn audit_log_append_and_query() {
 #[tokio::test]
 async fn resource_pool_lifecycle() {
     let s = store().await;
+    let resource_store = s.resources().unwrap();
     let now = Utc::now();
     let tenant = TenantId::unchecked("t_pool");
 
@@ -1660,7 +1673,7 @@ async fn resource_pool_lifecycle() {
         created_at: now,
         updated_at: now,
     };
-    s.create_resource_pool(&pool).await.unwrap();
+    resource_store.create_resource_pool(&pool).await.unwrap();
 
     // Add resources.
     let res1 = PoolResource {
@@ -1693,34 +1706,53 @@ async fn resource_pool_lifecycle() {
         warmup_start_cap: 0,
         created_at: now,
     };
-    s.add_pool_resource(&res1).await.unwrap();
-    s.add_pool_resource(&res2).await.unwrap();
+    resource_store.add_pool_resource(&res1).await.unwrap();
+    resource_store.add_pool_resource(&res2).await.unwrap();
 
-    let resources = s.list_pool_resources(pool.id).await.unwrap();
+    let resources = resource_store.list_pool_resources(pool.id).await.unwrap();
     assert_eq!(resources.len(), 2);
 
     // Update round robin index.
-    s.update_pool_round_robin_index(pool.id, 1).await.unwrap();
-    let updated_pool = s.get_resource_pool(pool.id).await.unwrap().unwrap();
+    resource_store
+        .update_pool_round_robin_index(pool.id, 1)
+        .await
+        .unwrap();
+    let updated_pool = resource_store
+        .get_resource_pool(pool.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(updated_pool.round_robin_index, 1);
 
     // Increment usage.
     let today = Utc::now().date_naive();
-    s.increment_resource_usage(res1.id, today).await.unwrap();
-    s.increment_resource_usage(res1.id, today).await.unwrap();
+    resource_store
+        .increment_resource_usage(res1.id, today)
+        .await
+        .unwrap();
+    resource_store
+        .increment_resource_usage(res1.id, today)
+        .await
+        .unwrap();
 
     // List pools by tenant.
-    let pools = s.list_resource_pools(&tenant).await.unwrap();
+    let pools = resource_store.list_resource_pools(&tenant).await.unwrap();
     assert_eq!(pools.len(), 1);
 
     // Delete resource.
-    s.delete_pool_resource(res2.id).await.unwrap();
-    let after_delete = s.list_pool_resources(pool.id).await.unwrap();
+    resource_store.delete_pool_resource(res2.id).await.unwrap();
+    let after_delete = resource_store.list_pool_resources(pool.id).await.unwrap();
     assert_eq!(after_delete.len(), 1);
 
     // Delete pool.
-    s.delete_resource_pool(pool.id).await.unwrap();
-    assert!(s.get_resource_pool(pool.id).await.unwrap().is_none());
+    resource_store.delete_resource_pool(pool.id).await.unwrap();
+    assert!(
+        resource_store
+            .get_resource_pool(pool.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1736,7 +1768,9 @@ async fn resource_pool_reads_reject_negative_persisted_limits() {
         created_at: now,
         updated_at: now,
     };
-    s.create_resource_pool(&pool).await.unwrap();
+    async { s.resources()?.create_resource_pool(&pool).await }
+        .await
+        .unwrap();
     let resource = PoolResource {
         id: Uuid::now_v7(),
         pool_id: pool.id,
@@ -1752,7 +1786,9 @@ async fn resource_pool_reads_reject_negative_persisted_limits() {
         warmup_start_cap: 0,
         created_at: now,
     };
-    s.add_pool_resource(&resource).await.unwrap();
+    async { s.resources()?.add_pool_resource(&resource).await }
+        .await
+        .unwrap();
 
     sqlx::query("UPDATE pool_resources SET daily_cap = -1 WHERE id = ?")
         .bind(resource.id.to_string())
@@ -1760,7 +1796,7 @@ async fn resource_pool_reads_reject_negative_persisted_limits() {
         .await
         .unwrap();
     assert!(matches!(
-        s.list_pool_resources(pool.id).await,
+        async { s.resources()?.list_pool_resources(pool.id).await }.await,
         Err(StorageError::Constraint(message)) if message.contains("daily_cap")
     ));
 
@@ -1770,7 +1806,7 @@ async fn resource_pool_reads_reject_negative_persisted_limits() {
         .await
         .unwrap();
     assert!(matches!(
-        s.get_resource_pool(pool.id).await,
+        async { s.resources()?.get_resource_pool(pool.id).await }.await,
         Err(StorageError::Constraint(message)) if message.contains("round_robin_index")
     ));
 }
@@ -1787,23 +1823,36 @@ async fn externalized_state_crud() {
     let ref_key = format!("ext_{inst_id}");
     let payload = json!({"large": "data", "items": [1,2,3,4,5]});
 
-    s.save_externalized_state(inst_id, &ref_key, &payload)
-        .await
-        .unwrap();
+    async {
+        s.resources()?
+            .save_externalized_state(inst_id, &ref_key, &payload)
+            .await
+    }
+    .await
+    .unwrap();
 
-    let fetched = s
-        .get_externalized_state(inst_id, &ref_key)
-        .await
-        .unwrap()
-        .unwrap();
+    let fetched = async {
+        s.resources()?
+            .get_externalized_state(inst_id, &ref_key)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(fetched, payload);
 
-    s.delete_externalized_state(&ref_key).await.unwrap();
+    async { s.resources()?.delete_externalized_state(&ref_key).await }
+        .await
+        .unwrap();
     assert!(
-        s.get_externalized_state(inst_id, &ref_key)
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            s.resources()?
+                .get_externalized_state(inst_id, &ref_key)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -1817,16 +1866,26 @@ async fn batch_get_externalized_state_fetches_multiple_keys() {
     // path handles both storage paths in a single query.
     let small = json!({"k": "v"});
     let big = json!({"blob": "y".repeat(5_000)});
-    s.save_externalized_state(inst_id, "batch_small", &small)
-        .await
-        .unwrap();
-    s.save_externalized_state(inst_id, "batch_big", &big)
-        .await
-        .unwrap();
+    async {
+        s.resources()?
+            .save_externalized_state(inst_id, "batch_small", &small)
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        s.resources()?
+            .save_externalized_state(inst_id, "batch_big", &big)
+            .await
+    }
+    .await
+    .unwrap();
 
     let key = |k: &str| (inst_id, k.to_string());
     let keys = vec![key("batch_small"), key("batch_big"), key("batch_missing")];
-    let map = s.batch_get_externalized_state(&keys).await.unwrap();
+    let map = async { s.resources()?.batch_get_externalized_state(&keys).await }
+        .await
+        .unwrap();
 
     // Missing keys are absent (not errors, not Some(Null)).
     assert_eq!(map.len(), 2);
@@ -1847,24 +1906,33 @@ async fn externalized_state_is_scoped_to_owner_instance() {
     seed_instance(&s, other).await;
     let ref_key = format!("{owner}:ctx:data:secret");
     let payload = json!({"secret": "victim"});
-    s.save_externalized_state(owner, &ref_key, &payload)
-        .await
-        .unwrap();
+    async {
+        s.resources()?
+            .save_externalized_state(owner, &ref_key, &payload)
+            .await
+    }
+    .await
+    .unwrap();
 
     assert_eq!(
-        s.get_externalized_state(owner, &ref_key).await.unwrap(),
+        async { s.resources()?.get_externalized_state(owner, &ref_key).await }
+            .await
+            .unwrap(),
         Some(payload.clone())
     );
     assert!(
-        s.get_externalized_state(other, &ref_key)
+        async { s.resources()?.get_externalized_state(other, &ref_key).await }
             .await
             .unwrap()
             .is_none()
     );
-    let map = s
-        .batch_get_externalized_state(&[(other, ref_key.clone()), (owner, ref_key.clone())])
-        .await
-        .unwrap();
+    let map = async {
+        s.resources()?
+            .batch_get_externalized_state(&[(other, ref_key.clone()), (owner, ref_key.clone())])
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(map.len(), 1);
     assert_eq!(map.get(&(owner, ref_key.clone())), Some(&payload));
     assert!(!map.contains_key(&(other, ref_key)));
@@ -1875,18 +1943,28 @@ async fn batch_get_externalized_state_chunks_more_than_sqlite_bind_limit() {
     let s = store().await;
     let inst_id = InstanceId::new();
     seed_instance(&s, inst_id).await;
-    s.save_externalized_state(inst_id, "first", &json!({"position": 0}))
-        .await
-        .unwrap();
-    s.save_externalized_state(inst_id, "last", &json!({"position": 1}))
-        .await
-        .unwrap();
+    async {
+        s.resources()?
+            .save_externalized_state(inst_id, "first", &json!({"position": 0}))
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        s.resources()?
+            .save_externalized_state(inst_id, "last", &json!({"position": 1}))
+            .await
+    }
+    .await
+    .unwrap();
 
     let mut keys = Vec::with_capacity(33_002);
     keys.push((inst_id, "first".to_string()));
     keys.extend((0..33_000).map(|index| (inst_id, format!("missing-{index}"))));
     keys.push((inst_id, "last".to_string()));
-    let found = s.batch_get_externalized_state(&keys).await.unwrap();
+    let found = async { s.resources()?.batch_get_externalized_state(&keys).await }
+        .await
+        .unwrap();
     assert_eq!(found.len(), 2);
     assert_eq!(
         found[&(inst_id, "first".to_string())],
@@ -1901,7 +1979,9 @@ async fn batch_get_externalized_state_chunks_more_than_sqlite_bind_limit() {
 #[tokio::test]
 async fn batch_get_externalized_state_empty_input_returns_empty_map() {
     let s = store().await;
-    let map = s.batch_get_externalized_state(&[]).await.unwrap();
+    let map = async { s.resources()?.batch_get_externalized_state(&[]).await }
+        .await
+        .unwrap();
     assert!(map.is_empty());
 }
 
@@ -1922,7 +2002,9 @@ async fn batch_save_externalized_state_persists_all_entries() {
 
     // Every entry should be readable in both feature configurations.
     for (key, expected) in &entries {
-        let got = s.get_externalized_state(inst_id, key).await.unwrap();
+        let got = async { s.resources()?.get_externalized_state(inst_id, key).await }
+            .await
+            .unwrap();
         assert_eq!(got.as_ref(), Some(expected), "key {key} mismatch");
     }
     let codec: Option<String> =
@@ -1970,7 +2052,13 @@ async fn batch_save_externalized_state_upserts_existing_keys() {
     .unwrap();
 
     assert_eq!(
-        s.get_externalized_state(inst_id, "bs_up").await.unwrap(),
+        async {
+            s.resources()?
+                .get_externalized_state(inst_id, "bs_up")
+                .await
+        }
+        .await
+        .unwrap(),
         Some(json!({"v": 2}))
     );
 }
@@ -1983,23 +2071,41 @@ async fn externalized_state_roundtrip_across_compression_threshold() {
 
     // Small payload (<1 KiB): written uncompressed, returned verbatim.
     let small = json!({"k": "v"});
-    s.save_externalized_state(inst_id, "ext_small", &small)
-        .await
-        .unwrap();
-    assert_eq!(
-        s.get_externalized_state(inst_id, "ext_small")
+    async {
+        s.resources()?
+            .save_externalized_state(inst_id, "ext_small", &small)
             .await
-            .unwrap(),
+    }
+    .await
+    .unwrap();
+    assert_eq!(
+        async {
+            s.resources()?
+                .get_externalized_state(inst_id, "ext_small")
+                .await
+        }
+        .await
+        .unwrap(),
         Some(small)
     );
 
     // Large payload (>1 KiB): compressed when enabled, inline otherwise.
     let big = json!({"blob": "x".repeat(5_000)});
-    s.save_externalized_state(inst_id, "ext_big", &big)
-        .await
-        .unwrap();
+    async {
+        s.resources()?
+            .save_externalized_state(inst_id, "ext_big", &big)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(
-        s.get_externalized_state(inst_id, "ext_big").await.unwrap(),
+        async {
+            s.resources()?
+                .get_externalized_state(inst_id, "ext_big")
+                .await
+        }
+        .await
+        .unwrap(),
         Some(big)
     );
     let codec: Option<String> =
@@ -2021,15 +2127,23 @@ async fn externalized_state_rejects_payload_above_reader_limit() {
     seed_instance(&s, inst_id).await;
     let oversized = json!({"blob": "x".repeat(orch8_storage::compression::MAX_PAYLOAD_BYTES)});
     assert!(matches!(
-        s.save_externalized_state(inst_id, "too_big", &oversized)
-            .await,
+        async {
+            s.resources()?
+                .save_externalized_state(inst_id, "too_big", &oversized)
+                .await
+        }
+        .await,
         Err(StorageError::Constraint(_))
     ));
     assert!(
-        s.get_externalized_state(inst_id, "too_big")
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            s.resources()?
+                .get_externalized_state(inst_id, "too_big")
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
     let batch = vec![
         ("would_be_written".to_string(), json!({"ok": true})),
@@ -2040,10 +2154,14 @@ async fn externalized_state_rejects_payload_above_reader_limit() {
         Err(StorageError::Constraint(_))
     ));
     assert!(
-        s.get_externalized_state(inst_id, "would_be_written")
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            s.resources()?
+                .get_externalized_state(inst_id, "would_be_written")
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -2285,7 +2403,9 @@ async fn save_output_and_transition_atomic() {
     let seq = make_sequence("t1");
     s.create_sequence(&seq).await.unwrap();
     let mut inst = make_instance("t1", seq.id);
-    inst.state = InstanceState::Running;
+    // Unclaimed compatibility completion is allowed for parked work only.
+    // Running work must use the claim-fenced command.
+    inst.state = InstanceState::Waiting;
     inst.next_fire_at = None;
     s.create_instance(&inst).await.unwrap();
 
@@ -2300,13 +2420,13 @@ async fn save_output_and_transition_atomic() {
         created_at: Utc::now(),
     };
 
-    // Atomic save output + transition to Completed.
-    s.save_output_and_transition(&out, inst.id, InstanceState::Completed, None)
+    // Parked external completion atomically appends its output and resumes scheduling.
+    s.save_output_and_transition(&out, inst.id, InstanceState::Scheduled, Some(Utc::now()))
         .await
         .unwrap();
 
     let fetched = s.get_instance(inst.id).await.unwrap().unwrap();
-    assert_eq!(fetched.state, InstanceState::Completed);
+    assert_eq!(fetched.state, InstanceState::Scheduled);
 
     let outputs = s.get_all_outputs(inst.id).await.unwrap();
     assert_eq!(outputs.len(), 1);
@@ -2315,7 +2435,7 @@ async fn save_output_and_transition_atomic() {
 /// Exercises the Stab#12 atomic combined method. Prior to this, the worker
 /// completion path was split across `update_instance_context` and
 /// `save_output_and_transition`. A crash in between could leave an instance
-/// with merged context but an unchanged state (Running), stranding it.
+/// with merged context but an unchanged parked state, stranding it.
 /// This test proves the three writes commit together.
 #[tokio::test]
 async fn save_output_merge_context_and_transition_atomic() {
@@ -2323,7 +2443,9 @@ async fn save_output_merge_context_and_transition_atomic() {
     let seq = make_sequence("t1");
     s.create_sequence(&seq).await.unwrap();
     let mut inst = make_instance("t1", seq.id);
-    inst.state = InstanceState::Running;
+    // Unclaimed compatibility completion is allowed for parked work only.
+    // Running work must use the claim-fenced command.
+    inst.state = InstanceState::Waiting;
     inst.next_fire_at = None;
     // Seed context.data with a pre-existing key so we can assert the merge
     // preserves earlier context and layers new fields on top.
@@ -3584,7 +3706,13 @@ async fn update_instance_context_externalized_swaps_markers_and_persists_refs() 
         .as_str()
         .unwrap()
         .to_string();
-    let fetched = s.get_externalized_state(inst.id, &ref_key).await.unwrap();
+    let fetched = async {
+        s.resources()?
+            .get_externalized_state(inst.id, &ref_key)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(fetched, Some(big_payload));
 }
 
@@ -3641,7 +3769,13 @@ async fn create_instance_externalized_swaps_markers_and_persists_refs() {
         .as_str()
         .unwrap()
         .to_string();
-    let fetched = s.get_externalized_state(inst.id, &ref_key).await.unwrap();
+    let fetched = async {
+        s.resources()?
+            .get_externalized_state(inst.id, &ref_key)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(fetched, Some(big_payload));
 }
 
@@ -3700,7 +3834,13 @@ async fn create_instances_batch_externalized_externalizes_each_instance_independ
             "ref_key {ref_key:?} must be scoped to instance {}",
             inst.id.into_uuid()
         );
-        let fetched = s.get_externalized_state(inst.id, &ref_key).await.unwrap();
+        let fetched = async {
+            s.resources()?
+                .get_externalized_state(inst.id, &ref_key)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(fetched.as_ref(), Some(expected_blob));
     }
 }
@@ -4475,13 +4615,19 @@ async fn list_checkpoints_respects_limit() {
             checkpoint_data: json!({"k": "v"}),
             created_at: Utc::now(),
         };
-        s.save_checkpoint(&cp).await.unwrap();
+        async { s.resources()?.save_checkpoint(&cp).await }
+            .await
+            .unwrap();
     }
 
-    let all = s.list_checkpoints(inst_id, 100).await.unwrap();
+    let all = async { s.resources()?.list_checkpoints(inst_id, 100).await }
+        .await
+        .unwrap();
     assert_eq!(all.len(), 5);
 
-    let limited = s.list_checkpoints(inst_id, 2).await.unwrap();
+    let limited = async { s.resources()?.list_checkpoints(inst_id, 2).await }
+        .await
+        .unwrap();
     assert_eq!(limited.len(), 2, "limit must cap checkpoint count");
 }
 
@@ -4688,7 +4834,9 @@ async fn save_output_and_transition_sets_completed_at() {
     s.create_sequence(&seq).await.unwrap();
 
     let mut inst = make_instance("t_m8", seq.id);
-    inst.state = InstanceState::Running;
+    // Unclaimed compatibility completion is allowed for parked work only.
+    // Running work must use the claim-fenced command.
+    inst.state = InstanceState::Waiting;
     s.create_instance(&inst).await.unwrap();
 
     let node_id = ExecutionNodeId::new();
@@ -4720,8 +4868,8 @@ async fn save_output_and_transition_sets_completed_at() {
         &output,
         node_id,
         inst.id,
-        InstanceState::Completed,
-        None,
+        InstanceState::Scheduled,
+        Some(Utc::now()),
     )
     .await
     .unwrap();
@@ -5308,21 +5456,30 @@ async fn delete_terminal_instances_clears_kv_state() {
     inst.updated_at = now - Duration::hours(1);
     s.create_instance(&inst).await.unwrap();
 
-    s.set_instance_kv(inst.id, "scratch", &json!({"x": 1}))
-        .await
-        .unwrap();
+    async {
+        s.resources()?
+            .set_instance_kv(inst.id, "scratch", &json!({"x": 1}))
+            .await
+    }
+    .await
+    .unwrap();
     assert!(
-        s.get_instance_kv(inst.id, "scratch")
+        async { s.resources()?.get_instance_kv(inst.id, "scratch").await }
             .await
             .unwrap()
             .is_some(),
         "kv row must exist before GC"
     );
 
-    let deleted = s.delete_terminal_instances(now, 100).await.unwrap();
+    let deleted = async { s.resources()?.delete_terminal_instances(now, 100).await }
+        .await
+        .unwrap();
     assert_eq!(deleted, 1);
     assert!(
-        s.get_all_instance_kv(inst.id).await.unwrap().is_empty(),
+        async { s.resources()?.get_all_instance_kv(inst.id).await }
+            .await
+            .unwrap()
+            .is_empty(),
         "kv state must be deleted with the terminal instance"
     );
 }

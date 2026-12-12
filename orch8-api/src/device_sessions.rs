@@ -271,11 +271,15 @@ pub(crate) async fn create_device_session(
     }
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &TenantId::unchecked(""))?;
     // A device already registered to another tenant cannot be bound here.
-    if let Some(device) = state
-        .storage
-        .get_mobile_device(&body.device_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "mobile_devices"))?
+    if let Some(device) = async {
+        state
+            .storage
+            .mobile_sync()?
+            .get_mobile_device(&body.device_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "mobile_devices"))?
         && device.tenant_id != tenant_id.as_str()
     {
         return Err(ApiError::Conflict(format!(

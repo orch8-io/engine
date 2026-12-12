@@ -285,6 +285,7 @@ async fn workbench_after_sequence_delete_is_404_for_the_cascaded_instance() {
     record_output(&srv, inst, "a", json!({"ok": 1})).await;
     // Storage refuses to delete a sequence that live instances still run.
     finish(&srv, inst).await;
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(srv.storage.as_ref()).await;
     srv.storage
         .delete_sequence(SequenceId::from_uuid(seq))
         .await
@@ -1468,6 +1469,7 @@ async fn fork_preview_missing_sequence_404() {
     let client = reqwest::Client::new();
     let (seq, inst) = fixture(&srv, &client, json!({})).await;
     finish(&srv, inst).await;
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(srv.storage.as_ref()).await;
     srv.storage
         .delete_sequence(SequenceId::from_uuid(seq))
         .await

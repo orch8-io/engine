@@ -1,10 +1,13 @@
 //! Claim transition and immutable claimant evidence share one transaction.
-use crate::worker_claim::{IssuedTransport, WorkerClaimPrincipal, WorkerIssuedClaim, invalid};
-use orch8_types::{
-    error::StorageError,
-    ids::{InstanceId, TenantId},
-    worker::{WorkerClaim, WorkerTask},
-};
+use crate::worker_claim::IssuedTransport;
+use crate::worker_claim::WorkerClaimPrincipal;
+use crate::worker_claim::WorkerIssuedClaim;
+use crate::worker_claim::invalid;
+use orch8_types::error::StorageError;
+use orch8_types::ids::InstanceId;
+use orch8_types::ids::TenantId;
+use orch8_types::worker::WorkerClaim;
+use orch8_types::worker::WorkerTask;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -125,33 +128,6 @@ fn validate_publication(
         return Err(invalid());
     }
     Ok(())
-}
-
-pub(super) async fn get(
-    store: &super::PostgresStorage,
-    tenant: Option<&TenantId>,
-    task_id: Uuid,
-    claim: &WorkerClaim,
-) -> Result<Option<WorkerIssuedClaim>, StorageError> {
-    let Ok(epoch) = i64::try_from(claim.claim_epoch) else {
-        return Ok(None);
-    };
-    let row=sqlx::query("SELECT tenant_id,instance_id,worker_id,record FROM worker_issued_claims WHERE task_id=$1 AND claim_epoch=$2 AND ($3::text IS NULL OR tenant_id=$3)")
-        .bind(task_id).bind(epoch).bind(tenant.map(TenantId::as_str)).fetch_optional(&store.pool).await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let value: WorkerIssuedClaim = serde_json::from_value(row.get("record"))?;
-    value.validate()?;
-    if value.task_id != task_id
-        || value.claim.claim_epoch != claim.claim_epoch
-        || value.claim.worker_id != row.get::<String, _>("worker_id")
-        || value.tenant_id.as_str() != row.get::<String, _>("tenant_id")
-        || row.get::<Uuid, _>("instance_id") != value.instance_id.into_uuid()
-    {
-        return Err(invalid());
-    }
-    Ok((value.claim == *claim).then_some(value))
 }
 
 pub(super) async fn reconnect(

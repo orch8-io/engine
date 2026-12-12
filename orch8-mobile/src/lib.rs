@@ -120,8 +120,14 @@ impl From<TickOnceResult> for TickResult {
     }
 }
 
-fn background_tick_should_stop(tick: &TickResult) -> bool {
-    !tick.has_pending_work || (tick.instances_advanced == 0 && tick.steps_executed == 0)
+fn background_tick_should_stop(
+    tick: &TickResult,
+    next_recovery: Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    !tick.has_pending_work
+        || (tick.instances_advanced == 0
+            && tick.steps_executed == 0
+            && next_recovery.is_none_or(|at| at > chrono::Utc::now()))
 }
 
 /// Instance lifecycle state, exposed to mobile hosts.
@@ -267,6 +273,83 @@ pub struct MobileEngine {
 }
 
 impl MobileEngine {
+    fn tick_once_with_activity(
+        &self,
+    ) -> Result<(TickResult, Option<chrono::DateTime<chrono::Utc>>), MobileError> {
+        if self.cancel.is_cancelled() {
+            return Err(MobileError::shutdown());
+        }
+        if let Some(rss) = self
+            .memory_sampler
+            .over_budget(self.config.memory_budget_bytes)
+        {
+            self.run_with_timeout(async {
+                self.lifecycle.sweep_capsule_artifacts().await;
+                Ok(())
+            })?;
+            warn!(
+                budget = self.config.memory_budget_bytes,
+                rss, "tick skipped — memory budget exceeded"
+            );
+            return Ok((
+                TickResult {
+                    instances_advanced: 0,
+                    steps_executed: 0,
+                    has_pending_work: true,
+                },
+                None,
+            ));
+        }
+
+        let handlers = self
+            .handlers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.run_with_timeout(async {
+            self.lifecycle.sweep_capsule_artifacts().await;
+            let guard = self.tick_controller.tick_mutex().lock().await;
+
+            if self.cancel.is_cancelled() {
+                return Err(MobileError::shutdown());
+            }
+
+            let result = tick_once(
+                &self.storage,
+                &handlers,
+                &self.semaphore,
+                &self.scheduler_config,
+                &self.sequence_cache,
+                &self.cancel,
+            )
+            .await?;
+
+            // Match the foreground loop: host callbacks and maintenance must
+            // not retain the scheduler lock while re-entering the engine.
+            drop(guard);
+
+            self.fire_terminal_events().await;
+            self.fire_step_pending_events().await;
+            self.gc_expired_instances().await;
+
+            // Host maintenance can create fresh terminal policies after the
+            // scheduler's last probe. Keep those visible without changing the
+            // UniFFI record ABI.
+            let next = match self
+                .storage
+                .next_recoverable_work_at(chrono::Utc::now())
+                .await
+            {
+                Ok(next) => next,
+                Err(orch8_types::error::StorageError::Unsupported(_)) => None,
+                Err(error) => return Err(error.into()),
+            };
+            let mut tick: TickResult = result.into();
+            tick.has_pending_work |= next.is_some();
+            Ok((tick, next))
+        })
+    }
+
     fn request_storage_close(&self) -> Option<tokio::task::JoinHandle<()>> {
         if self.storage_close_started.swap(true, Ordering::AcqRel) {
             return None;
@@ -642,61 +725,7 @@ impl MobileEngine {
 
     /// Execute a single tick.
     pub fn tick_once(&self) -> Result<TickResult, MobileError> {
-        if self.cancel.is_cancelled() {
-            return Err(MobileError::shutdown());
-        }
-        if let Some(rss) = self
-            .memory_sampler
-            .over_budget(self.config.memory_budget_bytes)
-        {
-            self.run_with_timeout(async {
-                self.lifecycle.sweep_capsule_artifacts().await;
-                Ok(())
-            })?;
-            warn!(
-                budget = self.config.memory_budget_bytes,
-                rss, "tick skipped — memory budget exceeded"
-            );
-            return Ok(TickResult {
-                instances_advanced: 0,
-                steps_executed: 0,
-                has_pending_work: true,
-            });
-        }
-
-        let handlers = self
-            .handlers
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        self.run_with_timeout(async {
-            self.lifecycle.sweep_capsule_artifacts().await;
-            let guard = self.tick_controller.tick_mutex().lock().await;
-
-            if self.cancel.is_cancelled() {
-                return Err(MobileError::shutdown());
-            }
-
-            let result = tick_once(
-                &self.storage,
-                &handlers,
-                &self.semaphore,
-                &self.scheduler_config,
-                &self.sequence_cache,
-                &self.cancel,
-            )
-            .await?;
-
-            // Match the foreground loop: host callbacks and maintenance must
-            // not retain the scheduler lock while re-entering the engine.
-            drop(guard);
-
-            self.fire_terminal_events().await;
-            self.fire_step_pending_events().await;
-            self.gc_expired_instances().await;
-
-            Ok(result.into())
-        })
+        self.tick_once_with_activity().map(|(result, _)| result)
     }
 
     /// Execute a bounded batch of ticks for an OS-granted background window.
@@ -732,7 +761,7 @@ impl MobileEngine {
         };
 
         while aggregate.ticks_executed < max_ticks && started.elapsed() < budget {
-            let tick = self.tick_once()?;
+            let (tick, next_recovery) = self.tick_once_with_activity()?;
             aggregate.ticks_executed = aggregate.ticks_executed.saturating_add(1);
             aggregate.instances_advanced = aggregate
                 .instances_advanced
@@ -740,7 +769,7 @@ impl MobileEngine {
             aggregate.steps_executed = aggregate.steps_executed.saturating_add(tick.steps_executed);
             aggregate.has_pending_work = tick.has_pending_work;
 
-            if background_tick_should_stop(&tick) {
+            if background_tick_should_stop(&tick, next_recovery) {
                 break;
             }
         }
@@ -2130,6 +2159,7 @@ mod tests {
             instances_advanced: 3,
             steps_executed: 5,
             has_pending_work: true,
+            next_wake_at: None,
         };
         let result: TickResult = engine_result.into();
         assert_eq!(result.instances_advanced, 3);
@@ -2139,21 +2169,47 @@ mod tests {
 
     #[test]
     fn background_run_stops_when_idle_or_pending_without_progress() {
-        assert!(background_tick_should_stop(&TickResult {
-            instances_advanced: 0,
-            steps_executed: 0,
-            has_pending_work: false,
-        }));
-        assert!(background_tick_should_stop(&TickResult {
+        assert!(background_tick_should_stop(
+            &TickResult {
+                instances_advanced: 0,
+                steps_executed: 0,
+                has_pending_work: false,
+            },
+            None
+        ));
+        assert!(background_tick_should_stop(
+            &TickResult {
+                instances_advanced: 0,
+                steps_executed: 0,
+                has_pending_work: true,
+            },
+            None
+        ));
+        assert!(!background_tick_should_stop(
+            &TickResult {
+                instances_advanced: 1,
+                steps_executed: 0,
+                has_pending_work: true,
+            },
+            None
+        ));
+    }
+
+    #[test]
+    fn background_zero_step_terminal_work_continues_only_while_due() {
+        let tick = TickResult {
             instances_advanced: 0,
             steps_executed: 0,
             has_pending_work: true,
-        }));
-        assert!(!background_tick_should_stop(&TickResult {
-            instances_advanced: 1,
-            steps_executed: 0,
-            has_pending_work: true,
-        }));
+        };
+        assert!(!background_tick_should_stop(
+            &tick,
+            Some(chrono::Utc::now() - chrono::Duration::seconds(1))
+        ));
+        assert!(background_tick_should_stop(
+            &tick,
+            Some(chrono::Utc::now() + chrono::Duration::minutes(1))
+        ));
     }
 
     #[test]

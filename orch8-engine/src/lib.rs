@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 pub mod alerts;
 pub mod ap_poll;
 mod backend_identity;
@@ -22,6 +23,7 @@ pub mod clock {
     pub use orch8_types::clock::{Clock, ManualClock, SharedClock, SystemClock};
 }
 pub mod doctor;
+pub mod durable_await;
 pub mod effect_guard;
 pub mod embed_sandbox;
 pub mod error;
@@ -60,6 +62,7 @@ pub mod remote_executor;
 pub mod remote_worker;
 pub mod required_fields;
 pub mod scheduler;
+pub mod scheduler_wake;
 pub mod scheduling;
 pub mod sequence_cache;
 pub mod signals;
@@ -78,6 +81,7 @@ pub mod trace_context;
 pub mod trigger_sources;
 pub mod triggers;
 pub mod webhooks;
+pub mod worker_completion;
 pub mod worker_lease;
 
 use std::sync::Arc;
@@ -508,7 +512,10 @@ impl Engine {
         // actually wired in — otherwise the sweep would pointlessly mark every
         // terminal instance with no blobs to delete.
         let artifact_retention = (self.config.artifact_retention_secs > 0
-            && self.storage.artifacts_enabled())
+            && self
+                .storage
+                .resources()
+                .is_ok_and(orch8_storage::ResourceStore::artifacts_enabled))
         .then(|| Duration::from_secs(self.config.artifact_retention_secs));
         // Off by default -- deleting task_instances rows removes queryable
         // instance history, so a deployment must opt in explicitly.

@@ -33,12 +33,23 @@ pub async fn local_ownership(
 ) -> Result<LocalOwnership, EngineError> {
     // A missing continuity after history GC cannot turn a physical source back
     // into unenrolled legacy work. Retirement is a permanent independent fence.
-    if storage.is_physical_instance_retired(instance_id).await? {
+    if async {
+        storage
+            .continuity()?
+            .is_physical_instance_retired(instance_id)
+            .await
+    }
+    .await?
+    {
         return Ok(LocalOwnership::Superseded);
     }
-    let Some(execution) = storage
-        .get_continuity_execution_touching_instance(tenant_id, instance_id)
-        .await?
+    let Some(execution) = async {
+        storage
+            .continuity()?
+            .get_continuity_execution_touching_instance(tenant_id, instance_id)
+            .await
+    }
+    .await?
     else {
         return Ok(LocalOwnership::Owned);
     };

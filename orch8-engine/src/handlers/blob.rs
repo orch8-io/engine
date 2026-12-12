@@ -133,11 +133,14 @@ pub async fn handle_blob_put(ctx: StepContext) -> Result<Value, StepError> {
         }));
     }
 
-    let aref = ctx
-        .storage
-        .put_artifact(ctx.instance_id, &content_type, Bytes::from(bytes))
-        .await
-        .map_err(|e| artifact_step_err("blob_put store error", &e))?;
+    let aref = async {
+        ctx.storage
+            .resources()?
+            .put_artifact(ctx.instance_id, &content_type, Bytes::from(bytes))
+            .await
+    }
+    .await
+    .map_err(|e| artifact_step_err("blob_put store error", &e))?;
 
     debug!(
         instance_id = %ctx.instance_id,
@@ -184,9 +187,7 @@ pub async fn handle_blob_get(ctx: StepContext) -> Result<Value, StepError> {
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_MAX_BYTES);
 
-    let bytes = ctx
-        .storage
-        .get_artifact(&key)
+    let bytes = async { ctx.storage.resources()?.get_artifact(&key).await }
         .await
         .map_err(|e| artifact_step_err("blob_get fetch error", &e))?
         .ok_or_else(|| StepError::Permanent {
@@ -436,7 +437,12 @@ mod tests {
         assert_eq!(out["dry_run"], true);
         assert_eq!(out["size"], 5);
         // Nothing was actually persisted.
-        assert!(storage.list_artifacts(id).await.unwrap().is_empty());
+        assert!(
+            async { storage.resources()?.list_artifacts(id).await }
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

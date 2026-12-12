@@ -5,7 +5,11 @@
 //! Non-retired legacy instances remain unaffected. A registered account tenant requires its
 //! immutable request proof; changing tenant/catalog/definition cannot turn an
 //! owned request into legacy work. PK lookups keep this out of history scans.
-pub(super) const ALLOWED: &str = "(CASE
+// Canonical immutable catalog/native proof, independent of temporary source
+// cut fences. Recovery uses it to distinguish revoked proof from a handoff
+// that can still abort back to the same physical generation.
+macro_rules! mobile_admission_sql {
+    () => { "(CASE
     WHEN EXISTS (SELECT 1 FROM mobile_remote_run_materializations m WHERE m.instance_id=task_instances.id) OR EXISTS (SELECT 1 FROM mobile_remote_run_bindings b WHERE b.local_run_id=task_instances.id) THEN 0
     WHEN EXISTS (SELECT 1 FROM mobile_catalog_run_requests r WHERE r.id = task_instances.id)
     THEN EXISTS (
@@ -21,7 +25,13 @@ pub(super) const ALLOWED: &str = "(CASE
         SELECT 1 FROM mobile_accounts a
         WHERE a.id = substr(task_instances.tenant_id, 16)
           AND task_instances.tenant_id = 'mobile-account-' || a.id
-    ) END) AND NOT EXISTS (SELECT 1 FROM physical_instance_retirements retired WHERE retired.instance_id=task_instances.id) AND NOT EXISTS (SELECT 1 FROM capsule_source_cuts cut WHERE cut.source_instance_id=task_instances.id AND cut.state IN ('captured','sealed'))";
+    ) END)" };
+}
+pub(super) const ADMISSION: &str = mobile_admission_sql!();
+pub(super) const ALLOWED: &str = concat!(
+    mobile_admission_sql!(),
+    " AND NOT EXISTS (SELECT 1 FROM physical_instance_retirements retired WHERE retired.instance_id=task_instances.id) AND NOT EXISTS (SELECT 1 FROM capsule_source_cuts cut WHERE cut.source_instance_id=task_instances.id AND cut.state IN ('captured','sealed'))"
+);
 
 /// Both native rows must prove the same durable catalog owner, or both be
 /// legacy. Source/target aliases are fixed trusted SQL, never caller input.

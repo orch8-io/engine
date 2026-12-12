@@ -96,8 +96,7 @@ impl Upload {
         offset: u64,
     ) -> Result<Option<Vec<u8>>, ApiError> {
         let key = format!("{}/{}", self.instance, self.artifact_id(kind, offset));
-        store
-            .get_artifact(&key)
+        async { store.resources()?.get_artifact(&key).await }
             .await
             .map_err(|error| ApiError::from_storage(error, "media upload"))
     }
@@ -109,15 +108,19 @@ impl Upload {
         offset: u64,
         bytes: Bytes,
     ) -> Result<(), ApiError> {
-        store
-            .put_artifact_with_id(
-                self.instance,
-                self.artifact_id(kind, offset),
-                "application/octet-stream",
-                bytes,
-            )
-            .await
-            .map_err(|error| ApiError::from_storage(error, "media upload"))?;
+        async {
+            store
+                .resources()?
+                .put_artifact_with_id(
+                    self.instance,
+                    self.artifact_id(kind, offset),
+                    "application/octet-stream",
+                    bytes,
+                )
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "media upload"))?;
         Ok(())
     }
 

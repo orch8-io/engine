@@ -69,6 +69,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 #[derive(Deserialize)]
+#[allow(clippy::struct_field_names)] // field names follow the documented HTTP query
 pub(crate) struct GroupsQuery {
     #[serde(default, rename = "tenant_id")]
     tenant: Option<String>,
@@ -175,35 +176,60 @@ pub(crate) async fn list_reproductions(
             REPRODUCTION_LOOKUP_HEADER,
             HeaderValue::from_str(&id.to_string()).expect("UUID is ASCII"),
         );
-        state
-            .storage
-            .get_incident_reproduction(&tenant_id, &fingerprint_hash, IncidentCaseId::from_uuid(id))
-            .await
-            .map_err(storage_error)?
-            .into_iter()
-            .collect()
+        async {
+            state
+                .storage
+                .continuity()?
+                .get_incident_reproduction(
+                    &tenant_id,
+                    &fingerprint_hash,
+                    IncidentCaseId::from_uuid(id),
+                )
+                .await
+        }
+        .await
+        .map_err(storage_error)?
+        .into_iter()
+        .collect()
     } else {
         let lookahead = REPRODUCTION_PAGE_SIZE + 1;
         let mut page = if let Some(after) = query.after {
             let after = IncidentCaseId::from_uuid(after);
-            if state
-                .storage
-                .get_incident_reproduction(&tenant_id, &fingerprint_hash, after)
-                .await
-                .map_err(storage_error)?
-                .is_none()
+            if async {
+                state
+                    .storage
+                    .continuity()?
+                    .get_incident_reproduction(&tenant_id, &fingerprint_hash, after)
+                    .await
+            }
+            .await
+            .map_err(storage_error)?
+            .is_none()
             {
                 return Err(ApiError::NotFound("incident reproduction cursor".into()));
             }
-            state
-                .storage
-                .list_incident_reproductions_after(&tenant_id, &fingerprint_hash, after, lookahead)
-                .await
+            async {
+                state
+                    .storage
+                    .continuity()?
+                    .list_incident_reproductions_after(
+                        &tenant_id,
+                        &fingerprint_hash,
+                        after,
+                        lookahead,
+                    )
+                    .await
+            }
+            .await
         } else {
-            state
-                .storage
-                .list_incident_reproductions(&tenant_id, &fingerprint_hash, lookahead)
-                .await
+            async {
+                state
+                    .storage
+                    .continuity()?
+                    .list_incident_reproductions(&tenant_id, &fingerprint_hash, lookahead)
+                    .await
+            }
+            .await
         }
         .map_err(storage_error)?;
         let cursor = query
@@ -285,11 +311,15 @@ async fn reproduce_group(
         suggested_remediation: remediation_for_failure(&source.envelope),
         created_at: Utc::now(),
     };
-    state
-        .storage
-        .save_incident_reproduction(&reproduction)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "incident reproduction"))?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .save_incident_reproduction(&reproduction)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "incident reproduction"))?;
     Ok((StatusCode::CREATED, Json(reproduction)))
 }
 
@@ -337,11 +367,15 @@ async fn extract_reproduction_fixture(
     source: &InstanceFailure,
     allowlisted_fields: Vec<String>,
 ) -> Result<(Option<ExtractedTestFixture>, Vec<String>), ApiError> {
-    let Some(execution) = state
-        .storage
-        .get_continuity_execution_by_instance(tenant_id, source.instance.id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    let Some(execution) = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution_by_instance(tenant_id, source.instance.id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
     else {
         return Ok((None, vec!["continuity_execution".into()]));
     };
@@ -790,7 +824,10 @@ async fn retry_one(state: &AppState, id: InstanceId) -> Result<(), ApiError> {
         .await
         .map_err(|e| ApiError::from_storage(e, "instance"))?
     {
-        orch8_storage::lifecycle::RetryOutcome::Retried => Ok(()),
+        orch8_storage::lifecycle::RetryOutcome::Retried => {
+            orch8_engine::scheduler_wake::notify(&state.storage);
+            Ok(())
+        }
         _ => Err(ApiError::InvalidArgument(format!(
             "instance {id} is no longer failed"
         ))),

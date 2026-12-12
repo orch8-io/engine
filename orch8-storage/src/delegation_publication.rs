@@ -642,14 +642,24 @@ pub async fn is_proxy_record<S: crate::StorageBackend + ?Sized>(
     instance: &TaskInstance,
 ) -> Result<bool, StorageError> {
     let id = instance.id;
-    if storage.is_delegation_proxy_quarantined(instance.id).await?
+    if async {
+        storage
+            .continuity()?
+            .is_delegation_proxy_quarantined(instance.id)
+            .await
+    }
+    .await?
         || instance.metadata.get("orch8_delegation_proxy").is_some()
     {
         return Ok(true);
     }
-    let Some(publication) = storage
-        .get_delegation_publication(&instance.tenant_id, id.into_uuid())
-        .await?
+    let Some(publication) = async {
+        storage
+            .continuity()?
+            .get_delegation_publication(&instance.tenant_id, id.into_uuid())
+            .await
+    }
+    .await?
     else {
         return Ok(false);
     };
@@ -676,7 +686,14 @@ pub async fn proxy_has_native_history<S: crate::StorageBackend + ?Sized>(
     storage: &S,
     id: orch8_types::ids::InstanceId,
 ) -> Result<bool, StorageError> {
-    if storage.is_delegation_proxy_quarantined(id).await? {
+    if async {
+        storage
+            .continuity()?
+            .is_delegation_proxy_quarantined(id)
+            .await
+    }
+    .await?
+    {
         return Ok(true);
     }
     let Some(instance) = storage.get_instance(id).await? else {

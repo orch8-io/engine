@@ -45,16 +45,18 @@ pub(crate) async fn read(
         &task,
     )
     .await?;
-    let frozen = state
-        .storage
-        .get_published_delegation_definition(&context.scope.tenant_id, id)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "delegation definition"))?
-        .ok_or_else(|| {
-            ApiError::Conflict(
-                "no certified frozen definition is retained for this publication".into(),
-            )
-        })?;
+    let frozen = async {
+        state
+            .storage
+            .continuity()?
+            .get_published_delegation_definition(&context.scope.tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "delegation definition"))?
+    .ok_or_else(|| {
+        ApiError::Conflict("no certified frozen definition is retained for this publication".into())
+    })?;
     if frozen.wire().reference() != &context.definition
         || frozen.wire().expanded_bytes() != context.usage.definition_expanded_bytes
     {
@@ -145,21 +147,29 @@ pub(super) async fn current(
         return Err(stale());
     }
     let binding = source.continuity.as_ref().ok_or_else(stale)?;
-    let owner = state
-        .storage
-        .get_continuity_execution(&instance.tenant_id, binding.continuity_id)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "continuity"))?
-        .ok_or_else(stale)?;
+    let owner = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&instance.tenant_id, binding.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "continuity"))?
+    .ok_or_else(stale)?;
     if owner.state != OwnershipState::Owned
         || owner.current_instance_id != instance.id
         || owner.epoch.get() != binding.epoch
         || owner.owner_runtime_id != binding.owner_runtime_id
-        || state
-            .storage
-            .is_delegation_proxy_quarantined(instance.id)
-            .await
-            .map_err(|e| ApiError::from_storage(e, "relay"))?
+        || async {
+            state
+                .storage
+                .continuity()?
+                .is_delegation_proxy_quarantined(instance.id)
+                .await
+        }
+        .await
+        .map_err(|e| ApiError::from_storage(e, "relay"))?
     {
         return Err(stale());
     }

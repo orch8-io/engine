@@ -24,10 +24,10 @@ use orch8_engine::circuit_breaker::CircuitBreakerRegistry;
 use orch8_engine::handlers::HandlerRegistry;
 use orch8_grpc::Orch8ServiceServer;
 use orch8_grpc::service::Orch8GrpcService;
-use orch8_storage::StorageBackend;
 use orch8_storage::artifacts::{ObjectArtifactStore, S3Config};
 use orch8_storage::postgres::PostgresStorage;
 use orch8_storage::sqlite::SqliteStorage;
+use orch8_storage::{InstanceStore, StorageBackend};
 use orch8_types::config::EngineConfig;
 use orch8_types::config::NodeRole;
 
@@ -418,6 +418,7 @@ async fn run() -> anyhow::Result<()> {
                 engine_ready.clone(),
                 assembly.grpc,
                 app_state.continuity_crypto.clone(),
+                app_state.circuit_breakers.clone(),
             )
             .await?,
         )
@@ -485,7 +486,7 @@ async fn run() -> anyhow::Result<()> {
         // in secured deployments without embedding secrets in the UI.
         .merge(operational_app)
         // Health probes stay public for every role and reveal no route surface.
-        .merge(orch8_api::health::routes().with_state(app_state))
+        .merge(orch8_api::health::routes().with_state(app_state.clone()))
         .layer(axum::middleware::from_fn(
             orch8_api::request_id::request_id_middleware,
         ))
@@ -538,6 +539,7 @@ async fn run() -> anyhow::Result<()> {
             federation_client.clone(),
             failover.clone(),
             engine_liveness.clone(),
+            app_state.continuity_crypto.clone(),
         )
     });
 
@@ -1013,6 +1015,7 @@ async fn init_storage(config: &EngineConfig) -> anyhow::Result<Arc<dyn StorageBa
                 .context("Failed to run migrations")?;
             tracing::info!("Migrations applied");
         }
+        pg.activate_release().await.context("Release activation refused: schema180 and a drained old fleet/database-session maintenance window are required")?;
         if let Some(store) = artifacts {
             pg = pg.with_artifact_store(store);
         }
@@ -1164,6 +1167,7 @@ async fn spawn_grpc_server(
     engine_ready: Arc<std::sync::atomic::AtomicBool>,
     surface: GrpcSurface,
     continuity_crypto: Option<Arc<orch8_api::ContinuityCrypto>>,
+    circuit_breakers: Option<Arc<CircuitBreakerRegistry>>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let grpc_addr: std::net::SocketAddr = config
         .api
@@ -1213,7 +1217,8 @@ async fn spawn_grpc_server(
     let mut grpc_service =
         Orch8GrpcService::with_max_context_bytes(storage.clone(), config.engine.max_context_bytes)
             .with_shutdown(shutdown.clone())
-            .with_engine_ready(engine_ready.clone());
+            .with_engine_ready(engine_ready.clone())
+            .with_worker_completion_services(browser_output_max_bytes(), circuit_breakers);
     // Remote-output provenance entries are signed with the same continuity
     // key the HTTP surface uses.
     if let Some(crypto) = continuity_crypto {
@@ -1359,6 +1364,7 @@ fn spawn_engine(
     federation: Option<Arc<orch8_engine::federation::FederationClient>>,
     failover: Option<federation_wiring::FailoverSettings>,
     liveness: Option<Arc<orch8_engine::liveness::EngineLiveness>>,
+    continuity_crypto: Option<Arc<orch8_api::ContinuityCrypto>>,
 ) -> tokio::task::JoinHandle<()> {
     let Some(failover) = failover else {
         return spawn_engine_now(
@@ -1369,6 +1375,7 @@ fn spawn_engine(
             engine_ready,
             federation,
             liveness,
+            continuity_crypto,
         );
     };
     // Active-passive: a standby node reports not-ready and never runs the
@@ -1410,12 +1417,14 @@ fn spawn_engine(
             engine_ready,
             federation,
             liveness,
+            continuity_crypto,
         );
         let _ = engine.await;
         let _ = watcher.await;
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_engine_now(
     storage: Arc<dyn StorageBackend>,
     config: &EngineConfig,
@@ -1424,6 +1433,7 @@ fn spawn_engine_now(
     engine_ready: Arc<std::sync::atomic::AtomicBool>,
     federation: Option<Arc<orch8_engine::federation::FederationClient>>,
     liveness: Option<Arc<orch8_engine::liveness::EngineLiveness>>,
+    continuity_crypto: Option<Arc<orch8_api::ContinuityCrypto>>,
 ) -> tokio::task::JoinHandle<()> {
     if let Some(client) = federation {
         let poller_storage = Arc::clone(&storage);
@@ -1444,13 +1454,17 @@ fn spawn_engine_now(
     // hit the same in-memory state the scheduler consults — and so the
     // engine's check/record_* calls roll up into the rows persisted by the
     // inspection endpoints.
-    let handlers = handlers
+    let mut handlers = handlers
         .with_circuit_breakers(cb_registry)
         .with_embed_sandbox(
             orch8_engine::embed_sandbox::SandboxPolicy::from_config_list(
                 &config.embed.sandbox_handlers,
             ),
         );
+    if let Some(crypto) = continuity_crypto {
+        handlers = handlers
+            .with_provenance_signer(crypto.signing_key_id.clone(), crypto.signing_key.clone());
+    }
     if config.alerts.enabled {
         let alert_storage = Arc::clone(&storage);
         let alert_config = config.alerts.clone();
@@ -3012,6 +3026,7 @@ mod tests {
             false,
             engine_ready,
             GrpcSurface::Full,
+            None,
             None,
         )
         .await;

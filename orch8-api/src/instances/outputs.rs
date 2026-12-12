@@ -63,7 +63,15 @@ pub async fn get_outputs(
         }
     }
     if !ref_keys.is_empty() {
-        match state.storage.batch_get_externalized_state(&ref_keys).await {
+        match async {
+            state
+                .storage
+                .resources()?
+                .batch_get_externalized_state(&ref_keys)
+                .await
+        }
+        .await
+        {
             Ok(resolved_map) => {
                 for (i, key) in ref_keys.iter().enumerate() {
                     let idx = output_indices[i];

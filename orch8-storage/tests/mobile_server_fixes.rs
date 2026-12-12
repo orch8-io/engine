@@ -143,20 +143,19 @@ backend_test!(
         let tenant = TenantId::unchecked("t1");
         // 1,200 phones observed more recently than the cloud runtime.
         let server = caps(RuntimeKind::Server, 600, 3600);
-        b.storage.upsert_runtime_capabilities(&tenant, &server).await.unwrap();
+        async { b.storage.continuity()?.upsert_runtime_capabilities(&tenant, &server).await }.await.unwrap();
         for _ in 0..1_200 {
             let phone = caps(RuntimeKind::Mobile, 1, 3600);
-            b.storage.upsert_runtime_capabilities(&tenant, &phone).await.unwrap();
+            async { b.storage.continuity()?.upsert_runtime_capabilities(&tenant, &phone).await }.await.unwrap();
         }
         let now = Utc::now();
-        let window = b.storage.list_runtime_capabilities(&tenant, now, 10_000).await.unwrap();
+        let window = async { b.storage.continuity()?.list_runtime_capabilities(&tenant, now, 10_000).await }.await.unwrap();
         assert!(
             window.iter().all(|r| r.runtime_id != server.runtime_id),
             "the legacy list is capped to the 1000 most recently observed"
         );
-        let found = b
-            .storage
-            .get_runtime_capability(&tenant, server.runtime_id, now)
+        let found = async { b.storage
+            .continuity()?.get_runtime_capability(&tenant, server.runtime_id, now).await }
             .await
             .unwrap();
         assert_eq!(found.map(|r| r.runtime_id), Some(server.runtime_id));
@@ -168,16 +167,16 @@ backend_test!(
         let tenant = TenantId::unchecked("t1");
         let live = caps(RuntimeKind::Edge, 1, 3600);
         let expired = caps(RuntimeKind::Edge, 7200, 60);
-        b.storage.upsert_runtime_capabilities(&tenant, &live).await.unwrap();
-        b.storage.upsert_runtime_capabilities(&tenant, &expired).await.unwrap();
+        async { b.storage.continuity()?.upsert_runtime_capabilities(&tenant, &live).await }.await.unwrap();
+        async { b.storage.continuity()?.upsert_runtime_capabilities(&tenant, &expired).await }.await.unwrap();
         let now = Utc::now();
-        assert!(b.storage.get_runtime_capability(&tenant, live.runtime_id, now).await.unwrap().is_some());
+        assert!(async { b.storage.continuity()?.get_runtime_capability(&tenant, live.runtime_id, now).await }.await.unwrap().is_some());
         assert!(
-            b.storage.get_runtime_capability(&tenant, expired.runtime_id, now).await.unwrap().is_none(),
+            async { b.storage.continuity()?.get_runtime_capability(&tenant, expired.runtime_id, now).await }.await.unwrap().is_none(),
             "expired registration is not live"
         );
         let other = TenantId::unchecked("t2");
-        assert!(b.storage.get_runtime_capability(&other, live.runtime_id, now).await.unwrap().is_none());
+        assert!(async { b.storage.continuity()?.get_runtime_capability(&other, live.runtime_id, now).await }.await.unwrap().is_none());
     }
 );
 
@@ -185,26 +184,24 @@ backend_test!(
     async fn kind_filtered_list_caps_each_kind_separately(b) {
         let tenant = TenantId::unchecked("t1");
         let server = caps(RuntimeKind::Server, 900, 3600);
-        b.storage.upsert_runtime_capabilities(&tenant, &server).await.unwrap();
+        async { b.storage.continuity()?.upsert_runtime_capabilities(&tenant, &server).await }.await.unwrap();
         for i in 0..5 {
-            b.storage
-                .upsert_runtime_capabilities(&tenant, &caps(RuntimeKind::Mobile, i, 3600))
+            async { b.storage
+                .continuity()?.upsert_runtime_capabilities(&tenant, &caps(RuntimeKind::Mobile, i, 3600)).await }
                 .await
                 .unwrap();
         }
         let now = Utc::now();
         // No kind filter, 2 per kind: the older server is still present.
-        let all = b
-            .storage
-            .list_runtime_capabilities_by_kind(&tenant, now, &[], 2)
+        let all = async { b.storage
+            .continuity()?.list_runtime_capabilities_by_kind(&tenant, now, &[], 2).await }
             .await
             .unwrap();
         assert_eq!(all.iter().filter(|r| r.kind == RuntimeKind::Mobile).count(), 2);
         assert!(all.iter().any(|r| r.runtime_id == server.runtime_id));
         // Restricted to servers only.
-        let servers = b
-            .storage
-            .list_runtime_capabilities_by_kind(&tenant, now, &[RuntimeKind::Server], 10)
+        let servers = async { b.storage
+            .continuity()?.list_runtime_capabilities_by_kind(&tenant, now, &[RuntimeKind::Server], 10).await }
             .await
             .unwrap();
         assert_eq!(servers.len(), 1);
@@ -217,14 +214,14 @@ backend_test!(
         let tenant = TenantId::unchecked("t1");
         let old = caps(RuntimeKind::Mobile, 3 * 86_400, 60);
         let live = caps(RuntimeKind::Mobile, 1, 3600);
-        b.storage.upsert_runtime_capabilities(&tenant, &old).await.unwrap();
-        b.storage.upsert_runtime_capabilities(&tenant, &live).await.unwrap();
+        async { b.storage.continuity()?.upsert_runtime_capabilities(&tenant, &old).await }.await.unwrap();
+        async { b.storage.continuity()?.upsert_runtime_capabilities(&tenant, &live).await }.await.unwrap();
         let cutoff = Utc::now() - Duration::days(1);
-        assert_eq!(b.storage.prune_expired_runtime_capabilities(cutoff, 100).await.unwrap(), 1);
-        assert_eq!(b.storage.prune_expired_runtime_capabilities(cutoff, 100).await.unwrap(), 0);
+        assert_eq!(async { b.storage.continuity()?.prune_expired_runtime_capabilities(cutoff, 100).await }.await.unwrap(), 1);
+        assert_eq!(async { b.storage.continuity()?.prune_expired_runtime_capabilities(cutoff, 100).await }.await.unwrap(), 0);
         assert!(
-            b.storage
-                .get_runtime_capability(&tenant, live.runtime_id, Utc::now())
+            async { b.storage
+                .continuity()?.get_runtime_capability(&tenant, live.runtime_id, Utc::now()).await }
                 .await
                 .unwrap()
                 .is_some()
@@ -237,19 +234,23 @@ backend_test!(
 // ---------------------------------------------------------------------------
 
 async fn register(b: &orch8_storage::testing::backends::TestBackend, device: &str, tenant: &str) {
-    b.storage
-        .register_mobile_device(&MobileDevice {
-            device_id: device.into(),
-            tenant_id: tenant.into(),
-            push_token: Some(format!("tok-{device}")),
-            platform: "ios".into(),
-            app_version: None,
-            active: true,
-            last_sync_at: None,
-            registered_at: String::new(),
-        })
-        .await
-        .unwrap();
+    async {
+        b.storage
+            .mobile_sync()?
+            .register_mobile_device(&MobileDevice {
+                device_id: device.into(),
+                tenant_id: tenant.into(),
+                push_token: Some(format!("tok-{device}")),
+                platform: "ios".into(),
+                app_version: None,
+                active: true,
+                last_sync_at: None,
+                registered_at: String::new(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
 }
 
 fn command(id: &str, device: &str) -> MobileCommand {
@@ -336,14 +337,13 @@ backend_test!(
         let now = Utc::now();
         let mut last = uuid::Uuid::nil();
         for i in 0..5 {
-            last = b
-                .storage
-                .create_mobile_command_with_wake(&command(&format!("c{i}"), "dev"), "t1", now + Duration::milliseconds(i))
+            last = async { b.storage
+                .mobile_sync()?.create_mobile_command_with_wake(&command(&format!("c{i}"), "dev"), "t1", now + Duration::milliseconds(i)).await }
                 .await
                 .unwrap();
         }
         // All five commands remain deliverable...
-        assert_eq!(b.storage.fetch_pending_commands("dev", 50).await.unwrap().len(), 5);
+        assert_eq!(async { b.storage.mobile_sync()?.fetch_pending_commands("dev", 50).await }.await.unwrap().len(), 5);
         // ...but only the newest wake is pending.
         let wakes = b
             .storage
@@ -355,8 +355,8 @@ backend_test!(
 
         // A different device is unaffected.
         register(&b, "dev2", "t1").await;
-        b.storage
-            .create_mobile_command_with_wake(&command("x", "dev2"), "t1", now)
+        async { b.storage
+            .mobile_sync()?.create_mobile_command_with_wake(&command("x", "dev2"), "t1", now).await }
             .await
             .unwrap();
         let wakes = b
@@ -391,14 +391,13 @@ backend_test!(
     async fn malformed_status_timestamp_is_a_typed_constraint_error_and_writes_nothing(b) {
         let good = status("d", "i-good", "running", "2026-01-01T00:00:00Z");
         let bad = status("d", "i-bad", "running", "not-a-timestamp");
-        let err = b
-            .storage
-            .upsert_mobile_instance_status_batch(&[good, bad.clone()])
+        let err = async { b.storage
+            .mobile_sync()?.upsert_mobile_instance_status_batch(&[good, bad.clone()]).await }
             .await
             .unwrap_err();
         assert!(matches!(err, StorageError::Constraint(_)), "{err:?}");
-        assert!(b.storage.list_mobile_instance_status(None, Some("d"), 10).await.unwrap().is_empty());
-        let err = b.storage.upsert_mobile_instance_status(&bad).await.unwrap_err();
+        assert!(async { b.storage.mobile_sync()?.list_mobile_instance_status(None, Some("d"), 10).await }.await.unwrap().is_empty());
+        let err = async { b.storage.mobile_sync()?.upsert_mobile_instance_status(&bad).await }.await.unwrap_err();
         assert!(matches!(err, StorageError::Constraint(_)), "{err:?}");
     }
 );
@@ -406,32 +405,32 @@ backend_test!(
 backend_test!(
     async fn delayed_status_retry_cannot_overwrite_newer_state_or_revive_terminal(b) {
         let newer = status("d", "i", "completed", "2026-03-01T10:00:00Z");
-        b.storage.upsert_mobile_instance_status_batch(&[newer]).await.unwrap();
+        async { b.storage.mobile_sync()?.upsert_mobile_instance_status_batch(&[newer]).await }.await.unwrap();
         // Delayed retry of an older "running" update arrives afterwards.
         let stale = status("d", "i", "running", "2026-03-01T09:00:00Z");
-        b.storage.upsert_mobile_instance_status_batch(std::slice::from_ref(&stale)).await.unwrap();
-        b.storage.upsert_mobile_instance_status(&stale).await.unwrap();
-        let rows = b.storage.list_mobile_instance_status(None, Some("d"), 10).await.unwrap();
+        async { b.storage.mobile_sync()?.upsert_mobile_instance_status_batch(std::slice::from_ref(&stale)).await }.await.unwrap();
+        async { b.storage.mobile_sync()?.upsert_mobile_instance_status(&stale).await }.await.unwrap();
+        let rows = async { b.storage.mobile_sync()?.list_mobile_instance_status(None, Some("d"), 10).await }.await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, "completed", "terminal state must not be revived");
         // An equal-or-newer update still applies.
         let fresh = status("d", "i", "completed", "2026-03-01T11:00:00Z");
-        b.storage.upsert_mobile_instance_status_batch(&[fresh]).await.unwrap();
+        async { b.storage.mobile_sync()?.upsert_mobile_instance_status_batch(&[fresh]).await }.await.unwrap();
     }
 );
 
 backend_test!(
     async fn duplicate_keys_in_one_batch_collapse_to_the_newest(b) {
-        b.storage
-            .upsert_mobile_instance_status_batch(&[
+        async { b.storage
+            .mobile_sync()?.upsert_mobile_instance_status_batch(&[
                 status("d", "i", "running", "2026-03-01T10:00:00Z"),
                 status("d", "i", "completed", "2026-03-01T10:00:05Z"),
                 status("d", "i", "paused", "2026-03-01T10:00:02Z"),
                 status("d", "j", "running", "2026-03-01T10:00:00Z"),
-            ])
+            ]).await }
             .await
             .unwrap();
-        let rows = b.storage.list_mobile_instance_status(None, Some("d"), 10).await.unwrap();
+        let rows = async { b.storage.mobile_sync()?.list_mobile_instance_status(None, Some("d"), 10).await }.await.unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows.iter().find(|r| r.instance_id == "i").unwrap().state, "completed");
     }
@@ -440,11 +439,11 @@ backend_test!(
 backend_test!(
     async fn future_status_timestamps_are_clamped_to_the_server_clock(b) {
         let future = (Utc::now() + Duration::days(365)).to_rfc3339();
-        b.storage
-            .upsert_mobile_instance_status_batch(&[status("d", "i", "running", &future)])
+        async { b.storage
+            .mobile_sync()?.upsert_mobile_instance_status_batch(&[status("d", "i", "running", &future)]).await }
             .await
             .unwrap();
-        let rows = b.storage.list_mobile_instance_status(None, Some("d"), 10).await.unwrap();
+        let rows = async { b.storage.mobile_sync()?.list_mobile_instance_status(None, Some("d"), 10).await }.await.unwrap();
         let stored = chrono::DateTime::parse_from_rfc3339(&rows[0].updated_at).unwrap();
         assert!(
             stored.with_timezone(&Utc) <= Utc::now() + Duration::seconds(5),
@@ -453,8 +452,8 @@ backend_test!(
         );
         // A real update now (older than the skewed claim) is not blocked.
         let real = status("d", "i", "completed", &Utc::now().to_rfc3339());
-        b.storage.upsert_mobile_instance_status_batch(&[real]).await.unwrap();
-        let rows = b.storage.list_mobile_instance_status(None, Some("d"), 10).await.unwrap();
+        async { b.storage.mobile_sync()?.upsert_mobile_instance_status_batch(&[real]).await }.await.unwrap();
+        let rows = async { b.storage.mobile_sync()?.list_mobile_instance_status(None, Some("d"), 10).await }.await.unwrap();
         assert_eq!(rows[0].state, "completed");
     }
 );
@@ -464,8 +463,8 @@ backend_test!(
         let statuses: Vec<_> = (0..500)
             .map(|i| status("d", &format!("i{i}"), "running", "2026-03-01T10:00:00Z"))
             .collect();
-        b.storage.upsert_mobile_instance_status_batch(&statuses).await.unwrap();
-        assert_eq!(b.storage.list_mobile_instance_status(None, Some("d"), 1000).await.unwrap().len(), 500);
+        async { b.storage.mobile_sync()?.upsert_mobile_instance_status_batch(&statuses).await }.await.unwrap();
+        assert_eq!(async { b.storage.mobile_sync()?.list_mobile_instance_status(None, Some("d"), 1000).await }.await.unwrap().len(), 500);
 
         let approvals: Vec<_> = (0..500)
             .map(|i| MobileApprovalRequest {
@@ -487,8 +486,8 @@ backend_test!(
             })
             .collect();
         // 500 distinct (instance, block) pairs inserted, replay inserts none.
-        assert_eq!(b.storage.insert_mobile_approvals_batch(&approvals).await.unwrap(), 500);
-        assert_eq!(b.storage.insert_mobile_approvals_batch(&approvals).await.unwrap(), 0);
+        assert_eq!(async { b.storage.mobile_sync()?.insert_mobile_approvals_batch(&approvals).await }.await.unwrap(), 500);
+        assert_eq!(async { b.storage.mobile_sync()?.insert_mobile_approvals_batch(&approvals).await }.await.unwrap(), 0);
     }
 );
 
@@ -499,9 +498,9 @@ backend_test!(
 backend_test!(
     async fn create_command_if_absent_is_idempotent(b) {
         let cmd = command("fixed-id", "dev");
-        assert!(b.storage.create_mobile_command_if_absent(&cmd).await.unwrap());
-        assert!(!b.storage.create_mobile_command_if_absent(&cmd).await.unwrap());
-        assert_eq!(b.storage.fetch_pending_commands("dev", 10).await.unwrap().len(), 1);
+        assert!(async { b.storage.mobile_sync()?.create_mobile_command_if_absent(&cmd).await }.await.unwrap());
+        assert!(!async { b.storage.mobile_sync()?.create_mobile_command_if_absent(&cmd).await }.await.unwrap());
+        assert_eq!(async { b.storage.mobile_sync()?.fetch_pending_commands("dev", 10).await }.await.unwrap().len(), 1);
     }
 );
 
@@ -516,8 +515,8 @@ backend_test!(
         good.payload = r#"{"ok":true}"#.into();
         let mut bad = command("bad", "dev");
         bad.payload = r#"{"ok":false}"#.into();
-        b.storage.create_mobile_command(&good).await.unwrap();
-        b.storage.create_mobile_command(&bad).await.unwrap();
+        async { b.storage.mobile_sync()?.create_mobile_command(&good).await }.await.unwrap();
+        async { b.storage.mobile_sync()?.create_mobile_command(&bad).await }.await.unwrap();
         // Corrupt the stored ciphertext of one row behind the wrapper's back.
         let corrupt = "UPDATE mobile_commands SET payload = 'enc:v1:garbage' WHERE id = 'bad'";
         match b.kind {
@@ -528,7 +527,7 @@ backend_test!(
                 sqlx::query(corrupt).execute(b.pg_pool()).await.unwrap();
             }
         }
-        let listed = b.storage.fetch_pending_commands("dev", 10).await.unwrap();
+        let listed = async { b.storage.mobile_sync()?.fetch_pending_commands("dev", 10).await }.await.unwrap();
         assert_eq!(listed.len(), 2, "the corrupt row must not fail the whole listing");
         let by_id = |id: &str| listed.iter().find(|c| c.id == id).unwrap();
         assert_eq!(by_id("good").payload, r#"{"ok":true}"#);

@@ -67,8 +67,7 @@ pub(super) async fn transfer(
     let mut records = Vec::with_capacity(artifacts.len());
     for artifact_id in artifacts {
         let key = format!("{instance}/{artifact_id}");
-        let bytes = storage
-            .get_artifact(&key)
+        let bytes = async { storage.resources()?.get_artifact(&key).await }
             .await?
             .with_context(|| format!("referenced artifact {key} is missing"))?;
         if bytes.len() > MAX_MIGRATION_ARTIFACT_BYTES {

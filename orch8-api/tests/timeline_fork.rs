@@ -631,3 +631,121 @@ async fn fork_with_injected_signals_enqueues_before_arming() {
         "fork must be claimable after arming"
     );
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // One rendezvous covers staging, claim exclusion and cancellation ordering.
+async fn fork_stages_paused_and_only_arms_if_finalization_wins() {
+    use orch8_storage::{StorageBackend, testing::faulty::FaultStorage};
+    use orch8_types::filter::{InstanceFilter, Pagination};
+    use std::sync::Arc;
+
+    for cancel_during_copy in [false, true] {
+        let inner: Arc<dyn StorageBackend> = Arc::new(
+            orch8_storage::sqlite::SqliteStorage::in_memory()
+                .await
+                .unwrap(),
+        );
+        let (storage, faults) = FaultStorage::wrap(Arc::clone(&inner));
+        let srv = orch8_api::test_harness::spawn_test_server_on(storage, None).await;
+        let client = reqwest::Client::new();
+        let seq = create_sequence(&client, &srv.base_url).await;
+        let source = create_instance(&client, &srv.base_url, seq).await;
+        // Keep the source out of the claim probe; only the staged fork is tested.
+        inner
+            .update_instance_state(InstanceId::from_uuid(source), InstanceState::Paused, None)
+            .await
+            .unwrap();
+        inner
+            .save_block_output(&mk_output_at(source, "s1", 0))
+            .await
+            .unwrap();
+
+        let copying = faults.on("copy_block_outputs").pause();
+        let url = format!("{}/instances/{source}/fork", srv.base_url);
+        let request = tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(url)
+                .header("X-Tenant-Id", "t1")
+                .json(&json!({"from_block_id":"s2"}))
+                .send()
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), copying.entered())
+            .await
+            .expect("fork must reach output finalization");
+        let fork = inner
+            .list_instances(&InstanceFilter::default(), &Pagination::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id.into_uuid() != source)
+            .unwrap();
+        assert_eq!(
+            fork.state,
+            InstanceState::Paused,
+            "staging must match the arming CAS"
+        );
+        assert!(fork.next_fire_at.is_none());
+        assert!(
+            inner
+                .claim_due_instances(Utc::now(), 10, 0)
+                .await
+                .unwrap()
+                .is_empty(),
+            "no partially initialized fork may be claimed"
+        );
+        if cancel_during_copy {
+            orch8_engine::lifecycle::transition_instance(
+                inner.as_ref(),
+                fork.id,
+                Some(&fork.tenant_id),
+                InstanceState::Paused,
+                InstanceState::Cancelled,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        copying.release();
+        let response = request.await.unwrap();
+        let expected = if cancel_during_copy {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::CREATED
+        };
+        assert_eq!(
+            response.status(),
+            expected,
+            "{}",
+            response.text().await.unwrap()
+        );
+        let finalized = inner.get_instance(fork.id).await.unwrap().unwrap();
+        let events = inner
+            .list_instance_events(&fork.tenant_id, fork.id, 0, 100)
+            .await
+            .unwrap();
+        if cancel_during_copy {
+            assert_eq!(
+                finalized.state,
+                InstanceState::Cancelled,
+                "a concurrent stop must not be resurrected"
+            );
+            assert!(finalized.next_fire_at.is_none());
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.payload.get("to") != Some(&json!("scheduled")))
+            );
+        } else {
+            assert_eq!(finalized.state, InstanceState::Scheduled);
+            assert!(finalized.next_fire_at.is_some());
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.payload.get("to") == Some(&json!("scheduled"))),
+                "guarded arming must retain committed event evidence"
+            );
+        }
+    }
+}

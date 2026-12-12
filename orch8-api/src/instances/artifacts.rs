@@ -63,9 +63,7 @@ pub async fn list_instance_artifacts(
     )
     .await?;
 
-    let metas = state
-        .storage
-        .list_artifacts(instance_id)
+    let metas = async { state.storage.resources()?.list_artifacts(instance_id).await }
         .await
         .map_err(|e| ApiError::from_storage(e, "artifacts"))?;
 
@@ -122,9 +120,7 @@ pub async fn get_artifact_bytes(
     )
     .await?;
 
-    let bytes = state
-        .storage
-        .get_artifact(&key)
+    let bytes = async { state.storage.resources()?.get_artifact(&key).await }
         .await
         .map_err(|e| ApiError::from_storage(e, "artifact"))?
         .ok_or_else(not_found)?;

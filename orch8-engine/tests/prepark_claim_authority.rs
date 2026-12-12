@@ -97,11 +97,15 @@ async fn handoff_before_registration(kind: Registration) {
             "stale gate overwrote replacement event registration"
         ),
         None => assert!(
-            inner
-                .list_due_federation_calls(next + chrono::Duration::hours(1), 100)
-                .await
-                .unwrap()
-                .is_empty(),
+            async {
+                inner
+                    .continuity()?
+                    .list_due_federation_calls(next + chrono::Duration::hours(1), 100)
+                    .await
+            }
+            .await
+            .unwrap()
+            .is_empty(),
             "stale gate registered a federation call after losing its claim"
         ),
     }
@@ -136,11 +140,15 @@ async fn transient_peer_lookup_cannot_poison_a_federation_call_identity() {
     let id = engine.start(&sequence).await;
     engine.tick().await;
     assert!(
-        inner
-            .list_due_federation_calls(Utc::now() + chrono::Duration::hours(1), 100)
-            .await
-            .unwrap()
-            .is_empty(),
+        async {
+            inner
+                .continuity()?
+                .list_due_federation_calls(Utc::now() + chrono::Duration::hours(1), 100)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_empty(),
         "transient peer lookup was persisted as a permanently failed call"
     );
     assert_eq!(

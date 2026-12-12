@@ -215,10 +215,14 @@ pub async fn enqueue_delegation_task(
     .await?;
     let now = Utc::now();
     let timeout_ms = (delegation.expires_at - now).num_milliseconds().max(1);
-    let continuity_epoch = storage
-        .get_continuity_execution_by_instance(&parent.tenant_id, parent.id)
-        .await?
-        .map(|execution| execution.epoch.get());
+    let continuity_epoch = async {
+        storage
+            .continuity()?
+            .get_continuity_execution_by_instance(&parent.tenant_id, parent.id)
+            .await
+    }
+    .await?
+    .map(|execution| execution.epoch.get());
     let task = WorkerTask {
         id: uuid::Uuid::now_v7(),
         instance_id: parent.id,

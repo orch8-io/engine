@@ -1,9 +1,8 @@
 //! Scope retirement must fence actual resource reads, not only a preflight.
 use super::tests::{limits, native_fixture, request, scope};
 use super::*;
-use orch8_storage::{
-    ClaimedRead, InstanceStore, OutputStore, ResourceStore, sqlite::SqliteStorage,
-};
+use orch8_storage::OptionalCapabilities as _;
+use orch8_storage::{ClaimedRead, InstanceStore, OutputStore, sqlite::SqliteStorage};
 use orch8_types::{
     ids::{BlockId, InstanceId},
     output::BlockOutput,
@@ -27,18 +26,13 @@ fn output(instance_id: InstanceId, block_id: BlockId) -> BlockOutput {
 async fn independent_pool_retirement_and_reopen_fence_kv_and_output_reads() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("reads.sqlite");
-    let sqlite = Arc::new(
-        SqliteStorage::file_mobile(path.to_str().unwrap())
-            .await
-            .unwrap(),
-    );
+    let path_str = path.to_str().unwrap();
+    let sqlite = Arc::new(SqliteStorage::file_mobile(path_str).await.unwrap());
     let storage = MobileStorage::new(sqlite.clone());
-    let other = Arc::new(
-        SqliteStorage::file_mobile(path.to_str().unwrap())
-            .await
-            .unwrap(),
-    );
+    let other = Arc::new(SqliteStorage::file_mobile(path_str).await.unwrap());
     let independent = MobileStorage::new(other.clone());
+    let resources = sqlite.resources().unwrap();
+    let other_resources = other.resources().unwrap();
     let owner = scope(&storage, "alice", "one").await;
     let run = storage
         .prepare_catalog_run(&owner, request(Some("old"), "{}"), limits())
@@ -54,7 +48,7 @@ async fn independent_pool_retirement_and_reopen_fence_kv_and_output_reads() {
         .claimed_at
         .unwrap();
     let block = BlockId::new("work");
-    sqlite
+    resources
         .set_instance_kv(instance.id, "private", &serde_json::json!({"secret":"kv"}))
         .await
         .unwrap();
@@ -69,7 +63,7 @@ async fn independent_pool_retirement_and_reopen_fence_kv_and_output_reads() {
         .unwrap()
         .updated_at;
     assert!(matches!(
-        other
+        other_resources
             .get_instance_kv_claimed(instance.id, &instance.tenant_id, "private", token)
             .await
             .unwrap(),
@@ -101,7 +95,7 @@ async fn independent_pool_retirement_and_reopen_fence_kv_and_output_reads() {
             scope(&storage, "alice", "one").await;
         }
         assert!(matches!(
-            sqlite
+            resources
                 .get_instance_kv_claimed(instance.id, &instance.tenant_id, "private", token)
                 .await
                 .unwrap(),
@@ -116,7 +110,7 @@ async fn independent_pool_retirement_and_reopen_fence_kv_and_output_reads() {
         ));
     }
     assert!(
-        sqlite
+        resources
             .get_instance_kv(instance.id, "private")
             .await
             .unwrap()

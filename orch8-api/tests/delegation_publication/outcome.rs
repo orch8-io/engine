@@ -10,12 +10,15 @@ pub(super) async fn held_mailbox(
     let published = accepted(server, &f.request).await;
     let runtime: RuntimeId =
         serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone()).unwrap();
-    let capabilities = b
-        .storage
-        .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
-        .await
-        .unwrap()
-        .unwrap();
+    let capabilities = async {
+        b.storage
+            .continuity()?
+            .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let response = reqwest::Client::new().post(format!("{}/workers/tasks/poll", server.v1_url()))
         .header("x-api-key", ROOT).json(&json!({"tenant_id":f.owner.tenant_id,
         "handler_name":"orch8.delegation","worker_id":runtime,"capabilities":capabilities,"limit":100}))
@@ -187,12 +190,15 @@ async fn completion_recovers_parent_write_failure(b: TestBackend) {
 orch8_storage::backend_test!(async fn completed_mailbox_recovers_atomically_without_the_hot_task(b){completion_recovers_parent_write_failure(b).await;});
 
 async fn move_mailbox_owner(b: &TestBackend, f: &Fixture) {
-    let current = b
-        .storage
-        .get_continuity_execution_by_instance(&f.owner.tenant_id, f.anchor())
-        .await
-        .unwrap()
-        .unwrap();
+    let current = async {
+        b.storage
+            .continuity()?
+            .get_continuity_execution_by_instance(&f.owner.tenant_id, f.anchor())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let next = ContinuityExecution {
         epoch: current.epoch.checked_next().unwrap(),
         owner_runtime_id: RuntimeId::new(),
@@ -200,16 +206,20 @@ async fn move_mailbox_owner(b: &TestBackend, f: &Fixture) {
         ..current.clone()
     };
     assert!(
-        b.storage
-            .cas_continuity_owner(
-                &current.tenant_id,
-                current.continuity_id,
-                current.epoch,
-                current.owner_runtime_id,
-                &next
-            )
-            .await
-            .unwrap()
+        async {
+            b.storage
+                .continuity()?
+                .cas_continuity_owner(
+                    &current.tenant_id,
+                    current.continuity_id,
+                    current.epoch,
+                    current.owner_runtime_id,
+                    &next,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
 }
 

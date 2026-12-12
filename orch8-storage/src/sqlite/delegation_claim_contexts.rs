@@ -1,18 +1,12 @@
 //! Transaction-local generation capture and bounded immutable reads.
 use crate::{delegation_claim::invalid, worker_claim::WorkerIssuedClaim};
-use orch8_types::{
-    delegation_definition::{
-        claim::DelegationClaimContext,
-        input::DelegationInputReference,
-        protocol::DelegationResourceUsage,
-        wire::{DefinitionBundleReference, DefinitionReadScope},
-    },
-    error::StorageError,
-    ids::TenantId,
-    worker::WorkerClaim,
-};
+
+use orch8_types::delegation_definition::claim::DelegationClaimContext;
+use orch8_types::delegation_definition::input::DelegationInputReference;
+use orch8_types::delegation_definition::protocol::DelegationResourceUsage;
+use orch8_types::delegation_definition::wire::DefinitionBundleReference;
+use orch8_types::error::StorageError;
 use sqlx::Row;
-use uuid::Uuid;
 
 pub(super) async fn capture_on(
     conn: &mut sqlx::SqliteConnection,
@@ -59,27 +53,4 @@ pub(super) async fn capture_on(
         return Err(invalid());
     }
     Ok(context)
-}
-pub(super) async fn get(
-    store: &super::SqliteStorage,
-    tenant: &TenantId,
-    task_id: Uuid,
-    claim: &WorkerClaim,
-) -> Result<Option<DelegationClaimContext>, StorageError> {
-    let Ok(epoch) = i64::try_from(claim.claim_epoch) else {
-        return Ok(None);
-    };
-    let row=sqlx::query("SELECT CASE WHEN length(CAST(d.record AS BLOB))<=16384 THEN d.record END AS record FROM worker_issued_delegation_contexts d JOIN worker_issued_claims c ON c.task_id=d.task_id AND c.claim_epoch=d.claim_epoch AND c.tenant_id=d.tenant_id AND c.worker_id=d.worker_id WHERE d.tenant_id=?1 AND d.task_id=?2 AND d.claim_epoch=?3 AND d.worker_id=?4")
-        .bind(tenant.as_str()).bind(task_id.to_string()).bind(epoch).bind(&claim.worker_id).fetch_optional(&store.pool).await?;
-    let Some(row) = row else { return Ok(None) };
-    let context: DelegationClaimContext =
-        serde_json::from_str(&row.get::<Option<String>, _>("record").ok_or_else(invalid)?)
-            .map_err(|_| invalid())?;
-    context.validate_scope(&DefinitionReadScope {
-        tenant_id: tenant.clone(),
-        task_id,
-        worker_id: claim.worker_id.clone(),
-        claim_epoch: claim.claim_epoch,
-    })?;
-    Ok(Some(context))
 }

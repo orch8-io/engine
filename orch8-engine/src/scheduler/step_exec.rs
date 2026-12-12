@@ -471,7 +471,8 @@ async fn accept_human_input(
     human_def: &orch8_types::sequence::HumanInputDef,
     value: String,
     evidence: Option<serde_json::Map<String, serde_json::Value>>,
-) -> Result<(), EngineError> {
+    signal: Option<&orch8_types::signal::Signal>,
+) -> Result<bool, EngineError> {
     let store_key = human_def
         .store_as
         .clone()
@@ -498,13 +499,26 @@ async fn accept_human_input(
         attempt: 0,
         created_at: chrono::Utc::now(),
     };
+    if storage.execution_claim().is_some()
+        && instance.context.runtime.run_id.is_some()
+        && let Some(record) = storage
+            .backend()
+            .get_current_await(&instance.tenant_id, instance.id, &step_def.id)
+            .await?
+    {
+        crate::durable_await::accept(
+            storage, instance, &record, &store_key, &value, output, signal,
+        )
+        .await?;
+        return Ok(signal.is_some());
+    }
     storage.save_block_output(&output).await?;
 
     // Per-key JSONB merge — the rest of `context.data` is preserved.
     storage
         .merge_context_data(instance.id, &store_key, &serde_json::Value::String(value))
         .await?;
-    Ok(())
+    Ok(false)
 }
 
 /// Instance-metadata key holding a gate's deferred model prediction. A JSON
@@ -660,6 +674,7 @@ async fn auto_decide_gate(
             human_def,
             decision.choice,
             Some(evidence),
+            None,
         )
         .await?;
         crate::metrics::inc_with(crate::metrics::AUTO_DECIDE, &[("outcome", "accepted")]);
@@ -795,6 +810,18 @@ async fn check_human_input_at_control(
     now: DateTime<Utc>,
     claim_token: DateTime<Utc>,
 ) -> Result<bool, EngineError> {
+    let mut durable_wait =
+        crate::durable_await::register(storage, instance, step_def, human_def).await?;
+    if let Some(wait) = &durable_wait {
+        if wait.status == orch8_types::await_record::AwaitStatus::Resolved {
+            return Ok(false);
+        }
+        if wait.status == orch8_types::await_record::AwaitStatus::Cancelled {
+            return Err(EngineError::ClaimLost {
+                instance_id: instance.id,
+            });
+        }
+    }
     // Dry-run auto-approve: resolve the gate with the default (first) choice so
     // the simulation flows past human gates instead of pausing. Behaviorally
     // identical to a received valid signal carrying that choice. Only when both
@@ -814,7 +841,7 @@ async fn check_human_input_at_control(
             choice = %value,
             "dry-run: auto-approving human gate with default choice"
         );
-        accept_human_input(storage, instance, step_def, human_def, value, None).await?;
+        accept_human_input(storage, instance, step_def, human_def, value, None, None).await?;
         return Ok(false); // Continue execution
     }
 
@@ -831,6 +858,18 @@ async fn check_human_input_at_control(
         if let orch8_types::signal::SignalType::Custom(name) = &signal.signal_type
             && *name == signal_name
         {
+            if let Some(wait) = &durable_wait
+                && (wait.status != orch8_types::await_record::AwaitStatus::Pending
+                    || !crate::durable_await::matches_response(wait, signal)
+                    || wait
+                        .deadline_at
+                        .is_some_and(|deadline| signal.created_at > deadline))
+            {
+                storage
+                    .mark_signal_delivered(instance.id, signal.id)
+                    .await?;
+                continue;
+            }
             // Delayed event callbacks must not approve a later activation of
             // the same block. Untagged manual/legacy replies retain their API.
             if step_def.handler == "wait_for_event"
@@ -874,18 +913,21 @@ async fn check_human_input_at_control(
                     )
                     .await
                 {
-                    accept_human_input(
+                    let atomic_signal = accept_human_input(
                         storage,
                         instance,
                         step_def,
                         human_def,
                         value,
                         Some(evidence),
+                        Some(signal),
                     )
                     .await?;
-                    storage
-                        .mark_signal_delivered(instance.id, signal.id)
-                        .await?;
+                    if !atomic_signal {
+                        storage
+                            .mark_signal_delivered(instance.id, signal.id)
+                            .await?;
+                    }
                     debug!(
                         instance_id = %instance.id,
                         block_id = %step_def.id,
@@ -920,18 +962,21 @@ async fn check_human_input_at_control(
                 );
                 m
             });
-            accept_human_input(
+            let atomic_signal = accept_human_input(
                 storage,
                 instance,
                 step_def,
                 human_def,
                 value.to_string(),
                 evidence,
+                Some(signal),
             )
             .await?;
-            storage
-                .mark_signal_delivered(instance.id, signal.id)
-                .await?;
+            if !atomic_signal {
+                storage
+                    .mark_signal_delivered(instance.id, signal.id)
+                    .await?;
+            }
             debug!(
                 instance_id = %instance.id,
                 block_id = %step_def.id,
@@ -955,7 +1000,9 @@ async fn check_human_input_at_control(
     // the latest effective row means the step genuinely completed — e.g. a
     // gated step inside a loop body must wait for FRESH input on the next
     // iteration, not auto-pass on the previous iteration's acceptance.
-    if gate_previously_accepted(storage.backend(), instance.id, &step_def.id).await? {
+    if durable_wait.is_none()
+        && gate_previously_accepted(storage.backend(), instance.id, &step_def.id).await?
+    {
         debug!(
             instance_id = %instance.id,
             block_id = %step_def.id,
@@ -964,9 +1011,31 @@ async fn check_human_input_at_control(
         return Ok(false); // Continue execution
     }
 
+    if let Some(wait) = durable_wait.as_mut()
+        && wait.status == orch8_types::await_record::AwaitStatus::Pending
+        && wait.deadline_at.is_some_and(|deadline| now > deadline)
+    {
+        crate::durable_await::expire(storage, instance, wait, step_def, human_def).await?;
+        wait.status = orch8_types::await_record::AwaitStatus::TimedOut;
+    }
+    if durable_wait
+        .as_ref()
+        .is_some_and(|wait| wait.status == orch8_types::await_record::AwaitStatus::TimedOut)
+    {
+        if human_def.escalation_handler.is_some() {
+            return Ok(true);
+        }
+        return Err(EngineError::StepTimeout {
+            block_id: step_def.id.clone(),
+            timeout: human_def.timeout.unwrap_or_default(),
+        });
+    }
     // Confidence-gated automation: consult the decision model once per gate
     // entry. Confident → accept now; otherwise park for a human as usual.
-    if let Some(auto) = &human_def.auto_decide
+    if durable_wait
+        .as_ref()
+        .is_none_or(|wait| wait.status == orch8_types::await_record::AwaitStatus::Pending)
+        && let Some(auto) = &human_def.auto_decide
         && auto_decide_gate(storage, instance, step_def, human_def, auto).await?
     {
         return Ok(false); // Continue execution
@@ -1315,6 +1384,10 @@ pub(super) async fn execute_step_block(
         // stamp (claimed before the stamp above) and would fire the timeout
         // prematurely for any gate reached after a slow earlier step.
         let mut gate_instance = instance.clone();
+        // Only the tree dispatcher can supply a node activation identity.
+        if let Some(metadata) = gate_instance.metadata.as_object_mut() {
+            metadata.remove(crate::durable_await::ACTIVATION_KEY);
+        }
         gate_instance.context.runtime.current_step = Some(step_def.id.clone());
         gate_instance.context.runtime.current_step_started_at = Some(step_started);
         let gate_instance = &gate_instance;
@@ -1328,6 +1401,14 @@ pub(super) async fn execute_step_block(
         )
         .await?
         {
+            if human_def.escalation_handler.is_some()
+                && let Some(wait) = storage
+                    .get_current_await(&instance.tenant_id, instance.id, &step_def.id)
+                    .await?
+                && wait.status == orch8_types::await_record::AwaitStatus::TimedOut
+            {
+                return Ok(StepOutcome::Deferred);
+            }
             // `wait_for_event` steps must register their event wait
             // BEFORE parking — the handler only runs after the gate is
             // satisfied, so without this the instance would park with

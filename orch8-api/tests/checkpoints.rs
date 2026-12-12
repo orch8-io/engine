@@ -1,9 +1,10 @@
 //! End-to-end coverage for the instance checkpoint HTTP contract.
 
+use orch8_storage::OptionalCapabilities as _;
 use std::sync::Arc;
 
 use orch8_api::test_harness::{TestServerOptions, spawn_test_server, spawn_test_server_with};
-use orch8_storage::{ContinuityStore, ResourceStore, sqlite::SqliteStorage};
+use orch8_storage::sqlite::SqliteStorage;
 use orch8_types::{
     continuity::{ContinuityExecution, ContinuityId, ExecutionEpoch, OwnershipState, RuntimeId},
     ids::{InstanceId, TenantId},
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // The same checkpoint fixtures exercise all write authorization outcomes.
+#[allow(clippy::too_many_lines)] // Keep checkpoint writes and ownership epoch checks in one authenticated scenario.
 async fn authenticated_checkpoint_writes_require_the_observed_ownership_epoch() {
     const ROOT: &str = "checkpoint-test-root-key";
     const TENANT: &str = "checkpoint-owner";
@@ -48,7 +49,14 @@ async fn authenticated_checkpoint_writes_require_the_observed_ownership_epoch() 
         state: OwnershipState::Owned,
         updated_at: chrono::Utc::now(),
     };
-    storage.create_continuity_execution(&owner).await.unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
 
     let owner_url = format!("{base}/continuity/executions/{}", owner.continuity_id);
     let observed = client
@@ -169,16 +177,20 @@ async fn exact_checkpoint_lookup_reaches_beyond_history_and_is_scoped_to_the_ins
     let old = save_checkpoint(&client, &base, "tenant-a", instance, json!({"cursor": 1})).await;
     let future = chrono::Utc::now() + chrono::Duration::seconds(10);
     for _ in 0..100 {
-        server
-            .storage
-            .save_checkpoint(&orch8_types::checkpoint::Checkpoint {
-                id: Uuid::now_v7(),
-                instance_id: InstanceId::from_uuid(instance),
-                checkpoint_data: json!({}),
-                created_at: future,
-            })
-            .await
-            .unwrap();
+        async {
+            server
+                .storage
+                .resources()?
+                .save_checkpoint(&orch8_types::checkpoint::Checkpoint {
+                    id: Uuid::now_v7(),
+                    instance_id: InstanceId::from_uuid(instance),
+                    checkpoint_data: json!({}),
+                    created_at: future,
+                })
+                .await
+        }
+        .await
+        .unwrap();
     }
     let read = |instance, tenant| {
         client

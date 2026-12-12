@@ -110,7 +110,15 @@ class EngineReconnectTest(unittest.TestCase):
             self.assertEqual(instance, accepted["id"])
             self.assertEqual(receipt, provision_inspection(request, sequence, "demo", RECORD))
             status = lambda: request(f"/instances/{instance}")
-            wait_until(status, lambda row: row["state"] == "waiting", worker)
+
+            def approvals():
+                return request(f"/approvals?tenant_id=demo&execution_id={instance}")["items"]
+
+            wait_until(
+                approvals,
+                lambda items: any(item["block_id"] == "approve_inspection" for item in items),
+                worker,
+            )
             run("signal", instance, "custom:human_input:approve_inspection", "--payload", '{"value":"approved"}')
             wait_until(status, lambda row: row["state"] == "completed", daemon)
             self.assertEqual(status()["context"]["data"]["supervisor_decision"], "approved")

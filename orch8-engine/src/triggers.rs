@@ -562,6 +562,7 @@ pub async fn create_trigger_instance(
     let sequence = resolve_trigger_sequence(storage, trigger).await?;
     let instance = build_trigger_instance(trigger, sequence.id, data, event_meta, id);
     storage.create_instance(&instance).await?;
+    crate::scheduler_wake::notify_borrowed(storage);
     info!(
         instance_id = %instance.id,
         trigger = %trigger.slug,
@@ -587,6 +588,7 @@ pub(crate) async fn create_trigger_instance_idempotent(
     instance.idempotency_key = Some(idempotency_key);
     match storage.create_instance(&instance).await {
         Ok(()) => {
+            crate::scheduler_wake::notify_borrowed(storage);
             info!(
                 instance_id = %instance.id,
                 trigger = %trigger.slug,
@@ -897,6 +899,95 @@ mod tests {
         // D-10: the crash is counted and the respawn backoff recorded.
         let guard = active.read().await;
         assert_eq!(guard.restarts["slug-a"].count, 1);
+    }
+
+    #[tokio::test]
+    async fn repeated_panics_back_off_healthy_exit_resets_and_shutdown_clears() {
+        let active = Arc::new(RwLock::new(ActiveTriggers::default()));
+        let mut tasks = JoinSet::new();
+        for expected in 1..=5 {
+            let id = uuid::Uuid::now_v7();
+            active.write().await.listeners.insert(
+                "crash-loop".into(),
+                ActiveListener::new(
+                    id,
+                    CancellationToken::new(),
+                    &mk_trigger("crash-loop", "seq", TriggerType::ActivepiecesPoll),
+                ),
+            );
+            spawn_deregistering_listener(
+                &mut tasks,
+                Arc::clone(&active),
+                "crash-loop".into(),
+                id,
+                "test",
+                async { panic!("repeated crash") },
+            );
+            while tasks.join_next().await.is_some() {}
+            let guard = active.read().await;
+            assert_eq!(guard.restarts["crash-loop"].count, expected);
+            if expected > 1 {
+                assert!(guard.restarts["crash-loop"].next_allowed > std::time::Instant::now());
+            }
+        }
+        let id = uuid::Uuid::now_v7();
+        let mut healthy = ActiveListener::new(
+            id,
+            CancellationToken::new(),
+            &mk_trigger("crash-loop", "seq", TriggerType::ActivepiecesPoll),
+        );
+        healthy.started = std::time::Instant::now()
+            .checked_sub(LISTENER_HEALTHY_RUN)
+            .unwrap();
+        active
+            .write()
+            .await
+            .listeners
+            .insert("crash-loop".into(), healthy);
+        spawn_deregistering_listener(
+            &mut tasks,
+            Arc::clone(&active),
+            "crash-loop".into(),
+            id,
+            "test",
+            async {},
+        );
+        while tasks.join_next().await.is_some() {}
+        assert_eq!(active.read().await.restarts["crash-loop"].count, 1);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            stop_listener_tasks(&active, &mut tasks),
+        )
+        .await
+        .unwrap();
+        assert!(active.read().await.listeners.is_empty());
+    }
+
+    #[tokio::test]
+    async fn retired_listener_cannot_deregister_a_replacement() {
+        let active = Arc::new(RwLock::new(ActiveTriggers::default()));
+        let retired = uuid::Uuid::now_v7();
+        let replacement = uuid::Uuid::now_v7();
+        active.write().await.listeners.insert(
+            "replaced".into(),
+            ActiveListener::new(
+                replacement,
+                CancellationToken::new(),
+                &mk_trigger("replaced", "seq", TriggerType::ActivepiecesPoll),
+            ),
+        );
+        let mut tasks = JoinSet::new();
+        spawn_deregistering_listener(
+            &mut tasks,
+            Arc::clone(&active),
+            "replaced".into(),
+            retired,
+            "test",
+            async {},
+        );
+        while tasks.join_next().await.is_some() {}
+        assert_eq!(active.read().await.listeners["replaced"].id, replacement);
+        assert!(active.read().await.restarts.is_empty());
     }
 
     /// D-10: the respawn delay grows with consecutive exits and is capped.

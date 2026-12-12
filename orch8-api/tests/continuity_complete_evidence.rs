@@ -1,8 +1,9 @@
 //! Safety decisions must use every receipt, while response evidence stays bounded.
 use chrono::{Duration, Utc};
 use orch8_api::test_harness::spawn_test_server_on;
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::{
-    ContinuityStore, InstanceStore, InvariantStore, SequenceStore,
+    InstanceStore, SequenceStore,
     sqlite::SqliteStorage,
     testing::fixtures::{InstanceBuilder, SequenceBuilder},
 };
@@ -64,27 +65,38 @@ async fn fixture_with_states(
         state: OwnershipState::Owned,
         updated_at: now,
     };
-    storage.create_continuity_execution(&owner).await.unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
     for rule in [
         InvariantRule::NoUnknownEffects,
         InvariantRule::EffectAtMostOnce {
             kind: EffectKind::Worker,
         },
     ] {
-        storage
-            .create_workflow_invariant(&WorkflowInvariant {
-                id: InvariantId::new(),
-                tenant_id: owner.tenant_id.clone(),
-                sequence_id: sequence.id,
-                sequence_version: Some(sequence.version),
-                name: "whole history".into(),
-                rule,
-                commit_guard: false,
-                enabled: true,
-                created_at: now,
-            })
-            .await
-            .unwrap();
+        async {
+            storage
+                .invariants()?
+                .create_workflow_invariant(&WorkflowInvariant {
+                    id: InvariantId::new(),
+                    tenant_id: owner.tenant_id.clone(),
+                    sequence_id: sequence.id,
+                    sequence_version: Some(sequence.version),
+                    name: "whole history".into(),
+                    rule,
+                    commit_guard: false,
+                    enabled: true,
+                    created_at: now,
+                })
+                .await
+        }
+        .await
+        .unwrap();
     }
     let destination = RuntimeId::new();
     for runtime in [owner.owner_runtime_id, destination] {
@@ -93,10 +105,14 @@ async fn fixture_with_states(
             "observed_at":now, "expires_at":now + Duration::hours(1)
         }))
         .unwrap();
-        storage
-            .upsert_runtime_capabilities(&owner.tenant_id, &capabilities)
-            .await
-            .unwrap();
+        async {
+            storage
+                .continuity()?
+                .upsert_runtime_capabilities(&owner.tenant_id, &capabilities)
+                .await
+        }
+        .await
+        .unwrap();
     }
     for (ordinal, state) in (0_u128..).zip(states.iter().copied()) {
         let receipt = EffectReceipt {
@@ -120,7 +136,9 @@ async fn fixture_with_states(
             created_at: now,
             updated_at: now,
         };
-        storage.create_effect_receipt(&receipt).await.unwrap();
+        async { storage.continuity()?.create_effect_receipt(&receipt).await }
+            .await
+            .unwrap();
     }
     (storage, owner, destination)
 }
@@ -129,11 +147,15 @@ async fn fixture_with_states(
 async fn exact_effect_lookup_reaches_beyond_inventory_and_respects_scope() {
     let (storage, owner, _) = fixture(false).await;
     let id = EffectId::from_uuid(uuid::Uuid::from_u128(10_001));
-    let expected = storage
-        .get_effect_receipt(&owner.tenant_id, id)
-        .await
-        .unwrap()
-        .unwrap();
+    let expected = async {
+        storage
+            .continuity()?
+            .get_effect_receipt(&owner.tenant_id, id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let server = spawn_test_server_on(storage, None).await;
     let client = reqwest::Client::new();
     let path = |continuity_id| {
@@ -190,7 +212,7 @@ async fn exact_effect_lookup_reaches_beyond_inventory_and_respects_scope() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // This walkthrough compares the bounded page and exact read with the same evidence.
+#[allow(clippy::too_many_lines)] // Exercise provenance history and exact lookup against the same durable evidence.
 async fn exact_provenance_lookup_reads_beyond_the_rooted_window() {
     use orch8_engine::continuity::build_provenance_entry_with_summary;
 
@@ -207,15 +229,21 @@ async fn exact_provenance_lookup_reads_beyond_the_rooted_window() {
             previous,
             Utc::now(),
         );
-        storage.append_provenance(&entry).await.unwrap();
+        async { storage.continuity()?.append_provenance(&entry).await }
+            .await
+            .unwrap();
         previous = Some(entry.entry_sha256.clone());
         latest = Some(entry);
     }
     let latest = latest.unwrap();
-    let window = storage
-        .list_provenance(&owner.tenant_id, owner.continuity_id, 10_000)
-        .await
-        .unwrap();
+    let window = async {
+        storage
+            .continuity()?
+            .list_provenance(&owner.tenant_id, owner.continuity_id, 10_000)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(window.len(), 10_000);
     assert!(!window.iter().any(|entry| entry.id == latest.id));
     let server = spawn_test_server_on(storage, None).await;
@@ -326,10 +354,14 @@ async fn signed_receipt_export_reads_exact_execution_record_beyond_inventory() {
         .unwrap();
     let other = InstanceBuilder::for_sequence(&sequence).build();
     storage.create_instance(&other).await.unwrap();
-    let bounded = storage
-        .list_instance_effect_receipts(&owner.tenant_id, execution_id, 10_000)
-        .await
-        .unwrap();
+    let bounded = async {
+        storage
+            .continuity()?
+            .list_instance_effect_receipts(&owner.tenant_id, execution_id, 10_000)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(bounded.len(), 10_000);
     assert!(!bounded.iter().any(|row| row.id == receipt_id));
     let server = spawn_test_server_on(storage, None).await;
@@ -396,19 +428,27 @@ async fn signed_receipt_export_reads_exact_execution_record_beyond_inventory() {
 async fn resolve_unknowns(storage: &SqliteStorage, owner: &ContinuityExecution) {
     for ordinal in 10_000..10_021_u128 {
         let id = EffectId::from_uuid(uuid::Uuid::from_u128(ordinal + 1));
-        let mut receipt = storage
-            .get_effect_receipt(&owner.tenant_id, id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut receipt = async {
+            storage
+                .continuity()?
+                .get_effect_receipt(&owner.tenant_id, id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         receipt
             .transition(EffectState::Committed, Utc::now())
             .unwrap();
         assert!(
-            storage
-                .cas_effect_receipt(&owner.tenant_id, id, EffectState::Unknown, &receipt)
-                .await
-                .unwrap()
+            async {
+                storage
+                    .continuity()?
+                    .cas_effect_receipt(&owner.tenant_id, id, EffectState::Unknown, &receipt)
+                    .await
+            }
+            .await
+            .unwrap()
         );
     }
 }
@@ -442,19 +482,27 @@ async fn manual_invariants_cannot_certify_a_safe_prefix_of_a_larger_ledger() {
     // a Pass without dropping or shortening the complete receipt history.
     resolve_unknowns(&storage, &owner).await;
     let id = EffectId::from_uuid(uuid::Uuid::from_u128(10_022));
-    let mut duplicate = storage
-        .get_effect_receipt(&owner.tenant_id, id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut duplicate = async {
+        storage
+            .continuity()?
+            .get_effect_receipt(&owner.tenant_id, id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     duplicate
         .transition(EffectState::Compensated, Utc::now())
         .unwrap();
     assert!(
-        storage
-            .cas_effect_receipt(&owner.tenant_id, id, EffectState::Committed, &duplicate)
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .cas_effect_receipt(&owner.tenant_id, id, EffectState::Committed, &duplicate)
+                .await
+        }
+        .await
+        .unwrap()
     );
     let results: Vec<Value> = reqwest::Client::new()
         .post(format!(
@@ -481,7 +529,9 @@ async fn manual_invariants_cannot_certify_a_safe_prefix_of_a_larger_ledger() {
     unknown.id = EffectId::new();
     unknown.state = EffectState::Unknown;
     unknown.request_sha256 = "only-unknown-request".into();
-    storage.create_effect_receipt(&unknown).await.unwrap();
+    async { storage.continuity()?.create_effect_receipt(&unknown).await }
+        .await
+        .unwrap();
     let results: Vec<Value> = reqwest::Client::new()
         .post(format!(
             "{}/api/v1/continuity/executions/{}/invariants/evaluate",
@@ -554,19 +604,25 @@ async fn handoff_admission_rechecks_late_uncertainty_after_a_valid_preview() {
         .unwrap();
     assert_eq!(preview["compatible"], true);
     assert_eq!(preview["unresolved_effect_count"], 0);
-    let mut late = storage
-        .get_effect_receipt(
-            &owner.tenant_id,
-            EffectId::from_uuid(uuid::Uuid::from_u128(10_001)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let mut late = async {
+        storage
+            .continuity()?
+            .get_effect_receipt(
+                &owner.tenant_id,
+                EffectId::from_uuid(uuid::Uuid::from_u128(10_001)),
+            )
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     late.id = EffectId::new();
     late.state = EffectState::Unknown;
     late.created_at = Utc::now();
     late.updated_at = late.created_at;
-    storage.create_effect_receipt(&late).await.unwrap();
+    async { storage.continuity()?.create_effect_receipt(&late).await }
+        .await
+        .unwrap();
     let refused = client.post(format!("{}/api/v1/continuity/handoffs", server.base_url))
         .json(&json!({"tenant_id":owner.tenant_id,"continuity_id":owner.continuity_id,
             "destination_runtime_id":destination,"placement_decision_id":preview["placement_decision"]["id"],
@@ -575,11 +631,15 @@ async fn handoff_admission_rechecks_late_uncertainty_after_a_valid_preview() {
     assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
     assert!(refused.text().await.unwrap().contains("unresolved effects"));
     assert_eq!(
-        storage
-            .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         owner
     );
 }
@@ -763,11 +823,15 @@ async fn compensation_start_durably_fences_forward_execution() {
     );
     let run = post_value(&server, &path, &json!({"tenant_id":owner.tenant_id})).await;
     assert_eq!(run["state"], "planned");
-    let frozen = storage
-        .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let frozen = async {
+        storage
+            .continuity()?
+            .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(serde_json::to_value(frozen.state).unwrap(), "compensating");
     let instance = storage
         .get_instance(owner.current_instance_id)
@@ -778,27 +842,35 @@ async fn compensation_start_durably_fences_forward_execution() {
     assert!(instance.claimed_at.is_none());
     assert!(instance.next_fire_at.is_none());
     assert!(
-        !storage
-            .cas_continuity_owner(
-                &owner.tenant_id,
-                owner.continuity_id,
-                owner.epoch,
-                owner.owner_runtime_id,
-                &owner
-            )
-            .await
-            .unwrap()
+        !async {
+            storage
+                .continuity()?
+                .cas_continuity_owner(
+                    &owner.tenant_id,
+                    owner.continuity_id,
+                    owner.epoch,
+                    owner.owner_runtime_id,
+                    &owner,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     let completed = complete_single_rollback(&server, &owner, &run).await;
     assert_eq!(completed["state"], "completed");
     assert_eq!(
         serde_json::to_value(
-            storage
-                .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .state
+            async {
+                storage
+                    .continuity()?
+                    .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap()
+            .state
         )
         .unwrap(),
         "compensating"
@@ -1035,18 +1107,26 @@ async fn compensation_request_rejects_invalid_or_misspelled_intent_keys_without_
         );
     }
     assert!(
-        storage
-            .get_active_compensation_run(&owner.tenant_id, owner.continuity_id)
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            storage
+                .continuity()?
+                .get_active_compensation_run(&owner.tenant_id, owner.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
     assert_eq!(
-        storage
-            .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         owner
     );
 }
@@ -1073,19 +1153,32 @@ async fn compensation_request_scope_and_authorization_precede_replay() {
         current_instance_id: other_instance.id,
         ..owner.clone()
     };
-    storage.create_continuity_execution(&other).await.unwrap();
-    let mut effect = storage
-        .get_effect_receipt(
-            &owner.tenant_id,
-            EffectId::from_uuid(uuid::Uuid::from_u128(1)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&other)
+            .await
+    }
+    .await
+    .unwrap();
+    let mut effect = async {
+        storage
+            .continuity()?
+            .get_effect_receipt(
+                &owner.tenant_id,
+                EffectId::from_uuid(uuid::Uuid::from_u128(1)),
+            )
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     effect.id = EffectId::new();
     effect.continuity_id = other.continuity_id;
     effect.instance_id = other_instance.id;
-    storage.create_effect_receipt(&effect).await.unwrap();
+    async { storage.continuity()?.create_effect_receipt(&effect).await }
+        .await
+        .unwrap();
     let server = spawn_test_server_on(storage, None).await;
     let path = |id: ContinuityId| {
         format!(
@@ -1151,17 +1244,23 @@ async fn compensation_request_replays_its_saved_plan_after_evidence_changes() {
     );
     let body = json!({"tenant_id":owner.tenant_id,"request_id":uuid::Uuid::new_v4()});
     let created = post_value(&server, &path, &body).await;
-    let mut late = storage
-        .get_effect_receipt(
-            &owner.tenant_id,
-            EffectId::from_uuid(uuid::Uuid::from_u128(1)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let mut late = async {
+        storage
+            .continuity()?
+            .get_effect_receipt(
+                &owner.tenant_id,
+                EffectId::from_uuid(uuid::Uuid::from_u128(1)),
+            )
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     late.id = EffectId::new();
     late.state = EffectState::Unknown;
-    storage.create_effect_receipt(&late).await.unwrap();
+    async { storage.continuity()?.create_effect_receipt(&late).await }
+        .await
+        .unwrap();
     let replay = post_value(&server, &path, &body).await;
     assert_eq!(replay["id"], created["id"]);
     assert_eq!(replay["steps"], created["steps"]);
@@ -1212,12 +1311,16 @@ async fn compensation_start_retries_source_completion_during_admission() {
         InstanceState::Completed
     );
     assert_eq!(
-        storage
-            .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
+        async {
+            storage
+                .continuity()?
+                .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap()
+        .state,
         OwnershipState::Compensating
     );
 }
@@ -1247,7 +1350,11 @@ async fn compensation_version_exhaustion_rejects_claim_without_writing() {
           "lease_expires_at":null,"provider_receipt_id":null,"error":null,"updated_at":now}],
         "hazards":[],"residual_effects":[],"created_at":now,"updated_at":now,"completed_at":null
     })).unwrap();
-    assert!(storage.create_compensation_run(&run).await.unwrap());
+    assert!(
+        async { storage.continuity()?.create_compensation_run(&run).await }
+            .await
+            .unwrap()
+    );
     let response = client
         .post(format!(
             "{}/api/v1/continuity/compensations/{}/claim",
@@ -1265,11 +1372,15 @@ async fn compensation_version_exhaustion_rejects_claim_without_writing() {
             .unwrap()
             .contains("compensation version exhausted")
     );
-    let unchanged = storage
-        .get_compensation_run(&owner.tenant_id, run.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let unchanged = async {
+        storage
+            .continuity()?
+            .get_compensation_run(&owner.tenant_id, run.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
         serde_json::to_value(unchanged).unwrap(),
         serde_json::to_value(run).unwrap()
@@ -1306,7 +1417,7 @@ orch8_storage::backend_test!(async fn retired_legacy_completion_keeps_outcome_wi
     let quarantined = b.storage.get_instance(source.id).await.unwrap().unwrap();
     assert_eq!(quarantined.state,InstanceState::Paused);
     assert!(quarantined.claimed_at.is_none());
-    assert!(b.storage.get_continuity_execution_touching_instance(&source.tenant_id,source.id).await.unwrap().is_none());
+    assert!(async { b.storage.continuity()?.get_continuity_execution_touching_instance(&source.tenant_id,source.id).await }.await.unwrap().is_none());
     let server = spawn_test_server_on(b.storage.clone(), None).await;
     let client = reqwest::Client::new();
     let url = format!("{}/api/v1/workers/tasks/{}/complete", server.base_url, task.id);
@@ -1328,11 +1439,15 @@ orch8_storage::backend_test!(async fn retired_legacy_completion_keeps_outcome_wi
 async fn effect_resolution_rolls_back_when_provenance_cannot_commit() {
     let (storage, owner, _) = fixture_with_states(false, &[EffectState::Unknown]).await;
     let id = EffectId::from_uuid(uuid::Uuid::from_u128(1));
-    let original = storage
-        .get_effect_receipt(&owner.tenant_id, id)
-        .await
-        .unwrap()
-        .unwrap();
+    let original = async {
+        storage
+            .continuity()?
+            .get_effect_receipt(&owner.tenant_id, id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     sqlx::raw_sql("CREATE TRIGGER reject_resolution_provenance BEFORE INSERT ON provenance_entries BEGIN SELECT RAISE(ABORT,'injected provenance failure'); END;")
         .execute(storage.pool()).await.unwrap();
     let server = spawn_test_server_on(storage.clone(), None).await;
@@ -1346,10 +1461,14 @@ async fn effect_resolution_rolls_back_when_provenance_cannot_commit() {
         .unwrap();
     assert!(!response.status().is_success());
     assert_eq!(
-        storage
-            .get_effect_receipt(&owner.tenant_id, id)
-            .await
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .get_effect_receipt(&owner.tenant_id, id)
+                .await
+        }
+        .await
+        .unwrap(),
         Some(original),
         "failed provenance must not commit an unaudited operator resolution"
     );
@@ -1368,20 +1487,28 @@ async fn effect_resolution_rolls_back_when_provenance_cannot_commit() {
         "{}",
         response.text().await.unwrap()
     );
-    let receipt = storage
-        .get_effect_receipt(&owner.tenant_id, id)
-        .await
-        .unwrap()
-        .unwrap();
+    let receipt = async {
+        storage
+            .continuity()?
+            .get_effect_receipt(&owner.tenant_id, id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(receipt.state, EffectState::Committed);
     assert_eq!(
         receipt.provider_receipt_id.as_deref(),
         Some("provider-confirmed")
     );
-    let entries = storage
-        .list_provenance(&owner.tenant_id, owner.continuity_id, 10)
-        .await
-        .unwrap();
+    let entries = async {
+        storage
+            .continuity()?
+            .list_provenance(&owner.tenant_id, owner.continuity_id, 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].kind, "effect_resolved");
     assert!(
@@ -1394,17 +1521,25 @@ async fn effect_resolution_rolls_back_when_provenance_cannot_commit() {
 async fn effect_resolution_handles_a_receipt_timestamp_from_an_ahead_replica() {
     let (storage, owner, _) = fixture_with_states(false, &[EffectState::Unknown]).await;
     let id = EffectId::from_uuid(uuid::Uuid::from_u128(1));
-    let mut receipt = storage
-        .get_effect_receipt(&owner.tenant_id, id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut receipt = async {
+        storage
+            .continuity()?
+            .get_effect_receipt(&owner.tenant_id, id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     receipt.updated_at = Utc::now() + Duration::hours(1);
     assert!(
-        storage
-            .cas_effect_receipt(&owner.tenant_id, id, EffectState::Unknown, &receipt)
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .cas_effect_receipt(&owner.tenant_id, id, EffectState::Unknown, &receipt)
+                .await
+        }
+        .await
+        .unwrap()
     );
     let server = spawn_test_server_on(storage.clone(), None).await;
     let response = reqwest::Client::new()
@@ -1421,17 +1556,25 @@ async fn effect_resolution_handles_a_receipt_timestamp_from_an_ahead_replica() {
         "{}",
         response.text().await.unwrap()
     );
-    let settled = storage
-        .get_effect_receipt(&owner.tenant_id, id)
-        .await
-        .unwrap()
-        .unwrap();
+    let settled = async {
+        storage
+            .continuity()?
+            .get_effect_receipt(&owner.tenant_id, id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(settled.state, EffectState::Committed);
     assert!(settled.updated_at >= receipt.updated_at);
-    let chain = storage
-        .list_provenance(&owner.tenant_id, owner.continuity_id, 10)
-        .await
-        .unwrap();
+    let chain = async {
+        storage
+            .continuity()?
+            .list_provenance(&owner.tenant_id, owner.continuity_id, 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(chain.len(), 1);
     assert!(
         orch8_engine::continuity::verify_provenance_chain(&chain, Some(&chain[0].entry_sha256))

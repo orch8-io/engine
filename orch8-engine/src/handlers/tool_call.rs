@@ -140,9 +140,7 @@ pub async fn handle_tool_call(ctx: StepContext) -> Result<Value, StepError> {
                 details: None,
             });
         }
-        let bytes = ctx
-            .storage
-            .get_artifact(&u.key)
+        let bytes = async { ctx.storage.resources()?.get_artifact(&u.key).await }
             .await
             .map_err(|e| artifact_step_err("tool_call artifact fetch error", &e))?
             .ok_or_else(|| StepError::Permanent {
@@ -225,11 +223,14 @@ pub async fn handle_tool_call(ctx: StepContext) -> Result<Value, StepError> {
     // Store a successful binary response as a durable artifact and return its
     // ref. Error statuses fall through to the normal error mapping.
     if want_response_artifact && (200..400).contains(&status) {
-        let aref = ctx
-            .storage
-            .put_artifact(ctx.instance_id, &resp_content_type, body_bytes.clone())
-            .await
-            .map_err(|e| artifact_step_err("tool_call store artifact error", &e))?;
+        let aref = async {
+            ctx.storage
+                .resources()?
+                .put_artifact(ctx.instance_id, &resp_content_type, body_bytes.clone())
+                .await
+        }
+        .await
+        .map_err(|e| artifact_step_err("tool_call store artifact error", &e))?;
         return Ok(json!({ "tool_name": tool_name, "artifact": aref, "status": status }));
     }
 
@@ -744,7 +745,10 @@ mod net_tests {
         assert_eq!(out["artifact"]["size"], 8);
         // The stored bytes are retrievable.
         let key = out["artifact"]["key"].as_str().unwrap();
-        let bytes = storage.get_artifact(key).await.unwrap().unwrap();
+        let bytes = async { storage.resources()?.get_artifact(key).await }
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(bytes, b"\x89PNGDATA");
     }
 
@@ -755,14 +759,18 @@ mod net_tests {
             spawn_recording_mock(1, 200, "application/json", b"{}", Arc::clone(&received)).await;
         let (ctx, storage) = mk_ctx(json!({ "url": url, "method": "PUT" })).await;
         // Seed an artifact to upload.
-        let aref = storage
-            .put_artifact(
-                ctx.instance_id,
-                "image/png",
-                bytes::Bytes::from_static(b"RAWIMAGE"),
-            )
-            .await
-            .unwrap();
+        let aref = async {
+            storage
+                .resources()?
+                .put_artifact(
+                    ctx.instance_id,
+                    "image/png",
+                    bytes::Bytes::from_static(b"RAWIMAGE"),
+                )
+                .await
+        }
+        .await
+        .unwrap();
         let mut params = ctx.params.clone();
         params["body_artifact"] = serde_json::to_value(&aref).unwrap();
         let ctx2 = StepContext { params, ..ctx };
@@ -784,14 +792,18 @@ mod net_tests {
             "upload": { "mode": "multipart", "field": "media", "filename": "x.png" }
         }))
         .await;
-        let aref = storage
-            .put_artifact(
-                ctx.instance_id,
-                "image/png",
-                bytes::Bytes::from_static(b"MPDATA"),
-            )
-            .await
-            .unwrap();
+        let aref = async {
+            storage
+                .resources()?
+                .put_artifact(
+                    ctx.instance_id,
+                    "image/png",
+                    bytes::Bytes::from_static(b"MPDATA"),
+                )
+                .await
+        }
+        .await
+        .unwrap();
         let mut params = ctx.params.clone();
         params["body_artifact"] = serde_json::to_value(&aref).unwrap();
         let ctx2 = StepContext { params, ..ctx };
@@ -880,14 +892,18 @@ mod net_tests {
         }))
         .await;
         // A content_type that is not a valid MIME makes multipart construction fail.
-        let aref = storage
-            .put_artifact(
-                ctx.instance_id,
-                "not-a-valid-mime",
-                bytes::Bytes::from_static(b"DATA"),
-            )
-            .await
-            .unwrap();
+        let aref = async {
+            storage
+                .resources()?
+                .put_artifact(
+                    ctx.instance_id,
+                    "not-a-valid-mime",
+                    bytes::Bytes::from_static(b"DATA"),
+                )
+                .await
+        }
+        .await
+        .unwrap();
         let mut params = ctx.params.clone();
         params["body_artifact"] = serde_json::to_value(&aref).unwrap();
         let ctx2 = StepContext { params, ..ctx };

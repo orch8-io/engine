@@ -1,10 +1,12 @@
-use super::PostgresStorage;
-use crate::worker_invocation::{WorkerInvocation, dispatch_target};
-use orch8_types::{
-    continuity::EffectId,
-    error::StorageError,
-    ids::{BlockId, ExecutionNodeId, InstanceId, SequenceId, TenantId},
-};
+use crate::worker_invocation::WorkerInvocation;
+use crate::worker_invocation::dispatch_target;
+use orch8_types::continuity::EffectId;
+use orch8_types::error::StorageError;
+use orch8_types::ids::BlockId;
+use orch8_types::ids::ExecutionNodeId;
+use orch8_types::ids::InstanceId;
+use orch8_types::ids::SequenceId;
+use orch8_types::ids::TenantId;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -83,15 +85,6 @@ pub(super) async fn read_on(
     }
 
     Ok(record)
-}
-
-pub(super) async fn get(
-    store: &PostgresStorage,
-    tenant: &TenantId,
-    task_id: Uuid,
-) -> Result<Option<WorkerInvocation>, StorageError> {
-    let mut conn = store.pool.acquire().await?;
-    get_on(&mut conn, tenant, task_id).await
 }
 
 pub(super) async fn get_on(

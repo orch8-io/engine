@@ -1,13 +1,14 @@
 //! Resolution settlement and immutable report evidence share the native resolution transaction.
-use super::PostgresStorage;
-use crate::worker_resolution::{
-    ResolutionSource, WorkerResolutionEvidence, WorkerResolutionOutcome,
-};
-use orch8_types::{
-    error::StorageError,
-    ids::{BlockId, InstanceId, TenantId},
-    worker::{WorkerClaim, WorkerTaskResolution},
-};
+
+use crate::worker_resolution::ResolutionSource;
+use crate::worker_resolution::WorkerResolutionEvidence;
+use crate::worker_resolution::WorkerResolutionOutcome;
+use orch8_types::error::StorageError;
+use orch8_types::ids::BlockId;
+use orch8_types::ids::InstanceId;
+use orch8_types::ids::TenantId;
+use orch8_types::worker::WorkerClaim;
+use orch8_types::worker::WorkerTaskResolution;
 use sqlx::Row;
 use uuid::Uuid;
 fn invalid() -> StorageError {
@@ -101,24 +102,32 @@ pub(super) async fn record_on(
         .bind(i64::try_from(outcome.claim_epoch).map_err(|_|invalid())?).bind(&outcome.worker_id).bind(outcome.event.as_str())
         .bind(crate::worker_resolution::encode_record(&outcome)?).bind(outcome.resolved_at)
         .execute(&mut *conn).await?;
+    if let Some(report) = &evidence.report {
+        let claim = WorkerClaim::new(
+            source.worker_id.clone().ok_or_else(invalid)?,
+            source.claim_epoch,
+        );
+        report.validate_source(
+            &source.tenant,
+            source.task_id,
+            source.instance,
+            &source.block,
+            &source.handler,
+            &claim,
+            source.effect_id,
+            crate::worker_report::WorkerReportKind::Failed,
+        )?;
+        if resolution.event != orch8_types::worker::WorkerAttemptEventKind::Failed {
+            return Err(invalid());
+        }
+        super::worker_reports::insert_on(conn, report).await?;
+    }
     Ok(())
 }
 
-pub(super) async fn get(
-    store: &PostgresStorage,
-    tenant: Option<&TenantId>,
-    task_id: Uuid,
-    claim: Option<&WorkerClaim>,
-) -> Result<Option<WorkerResolutionOutcome>, StorageError> {
-    let Ok(epoch) = claim.map(|c| i64::try_from(c.claim_epoch)).transpose() else {
-        return Ok(None);
-    };
-    let row=sqlx::query("SELECT id,task_id,tenant_id,instance_id,claim_epoch,worker_id,kind,record FROM worker_resolution_outcomes WHERE task_id=$1 AND ($2::text IS NULL OR tenant_id=$2) AND ($3::bigint IS NULL OR (claim_epoch=$3 AND worker_id=$4)) ORDER BY created_at DESC,id DESC LIMIT 1")
-        .bind(task_id).bind(tenant.map(TenantId::as_str)).bind(epoch).bind(claim.map(|c|c.worker_id.as_str()))
-        .fetch_optional(&store.pool).await?;
-    row.as_ref().map(decode_row).transpose()
-}
-fn decode_row(row: &sqlx::postgres::PgRow) -> Result<WorkerResolutionOutcome, StorageError> {
+pub(super) fn decode_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<WorkerResolutionOutcome, StorageError> {
     let task_id: Uuid = row.get("task_id");
     let outcome = crate::worker_resolution::decode_record(row.get("record"))?;
     outcome.validate(
@@ -136,14 +145,6 @@ fn decode_row(row: &sqlx::postgres::PgRow) -> Result<WorkerResolutionOutcome, St
     Ok(outcome)
 }
 
-pub(super) async fn get_by_id(
-    store: &PostgresStorage,
-    tenant: &TenantId,
-    id: Uuid,
-) -> Result<Option<WorkerResolutionOutcome>, StorageError> {
-    let mut conn = store.pool.acquire().await?;
-    get_by_id_on(&mut conn, tenant, id).await
-}
 pub(super) async fn get_by_id_on(
     conn: &mut sqlx::PgConnection,
     tenant: &TenantId,

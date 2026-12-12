@@ -570,11 +570,13 @@ fn e_handoff_is_refused_while_the_phone_holds_the_step() {
 
         let tenant = TenantId::unchecked(&cloud.tenant);
         let execution = cloud
-            .block_on(
+            .block_on(async {
                 cloud
                     .storage
-                    .get_continuity_execution_by_instance(&tenant, InstanceId::from_uuid(instance)),
-            )
+                    .continuity()?
+                    .get_continuity_execution_by_instance(&tenant, InstanceId::from_uuid(instance))
+                    .await
+            })
             .unwrap()
             .expect("side-effecting steps enroll the instance");
 
@@ -648,11 +650,13 @@ fn e_handoff_is_refused_while_the_phone_holds_the_step() {
         cloud.wait_state(instance, "completed", LONG);
         assert_exactly_once(&cloud, instance, &device.ledger, &[EffectState::Committed]);
         let after = cloud
-            .block_on(
+            .block_on(async {
                 cloud
                     .storage
-                    .get_continuity_execution(&tenant, execution.continuity_id),
-            )
+                    .continuity()?
+                    .get_continuity_execution(&tenant, execution.continuity_id)
+                    .await
+            })
             .unwrap()
             .unwrap();
         assert_eq!(

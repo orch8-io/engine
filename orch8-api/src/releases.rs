@@ -1180,21 +1180,21 @@ async fn observe_variant(
 fn count_terminal_states(
     observations: impl IntoIterator<Item = InstanceState>,
 ) -> Result<VariantStats, ApiError> {
-    let mut stats = VariantStats::default();
+    let mut counts = VariantStats::default();
     for observed in observations {
         match observed {
-            InstanceState::Completed => stats.completed += 1,
-            InstanceState::Failed => stats.failed += 1,
-            InstanceState::Cancelled => stats.cancelled += 1,
+            InstanceState::Completed => counts.completed += 1,
+            InstanceState::Failed => counts.failed += 1,
+            InstanceState::Cancelled => counts.cancelled += 1,
             _ => {
                 return Err(ApiError::Conflict(
                     "invalid release gate observation".into(),
                 ));
             }
         }
-        stats.total += 1;
+        counts.total += 1;
     }
-    Ok(stats)
+    Ok(counts)
 }
 
 #[derive(Deserialize, ToSchema, Default)]

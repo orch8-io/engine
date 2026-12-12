@@ -142,11 +142,15 @@ async fn federation_inspection_leaves_the_envelope_available_for_one_acceptance(
         state: OwnershipState::Owned,
         updated_at: now,
     };
-    state
-        .storage
-        .create_continuity_execution(&execution)
-        .await
-        .unwrap();
+    async {
+        state
+            .storage
+            .continuity()?
+            .create_continuity_execution(&execution)
+            .await
+    }
+    .await
+    .unwrap();
     let signer = ed25519_dalek::SigningKey::from_bytes(&[21; 32]);
     let key = signer.verifying_key().to_bytes();
     let peer_id = FederationPeerId::new();
@@ -196,10 +200,12 @@ async fn federation_inspection_leaves_the_envelope_available_for_one_acceptance(
             .await
             .is_err()
     );
-    let provenance = || {
+    let provenance = || async {
         state
             .storage
+            .continuity()?
             .list_provenance(&tenant, execution.continuity_id, 10)
+            .await
     };
     assert!(provenance().await.unwrap().is_empty());
 
@@ -279,11 +285,15 @@ async fn federation_inspection_leaves_the_envelope_available_for_one_acceptance(
     }
     // Replay receipts expire independently of durable provenance.
     assert!(
-        state
-            .storage
-            .accept_federation_message(&second, digest, now + Duration::days(1),)
-            .await
-            .unwrap()
+        async {
+            state
+                .storage
+                .continuity()?
+                .accept_federation_message(&second, digest, now + Duration::days(1))
+                .await
+        }
+        .await
+        .unwrap()
     );
     let observed = super::federation_acceptance::read(
         State(state.clone()),
@@ -324,17 +334,25 @@ async fn federation_signing_returns_one_envelope_for_concurrent_retries() {
         state: OwnershipState::Owned,
         updated_at: now,
     };
-    state
-        .storage
-        .create_continuity_execution(&owner)
-        .await
-        .unwrap();
+    async {
+        state
+            .storage
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
     let runtime = capabilities();
-    state
-        .storage
-        .upsert_runtime_capabilities(&tenant, &runtime)
-        .await
-        .unwrap();
+    async {
+        state
+            .storage
+            .continuity()?
+            .upsert_runtime_capabilities(&tenant, &runtime)
+            .await
+    }
+    .await
+    .unwrap();
     let request = uuid::Uuid::now_v7();
     let peer = FederationPeerId::new();
     let input =
@@ -368,10 +386,14 @@ async fn federation_signing_returns_one_envelope_for_concurrent_retries() {
     .unwrap()
     .0;
     assert_eq!(record, saved);
-    let chain = state
-        .storage
-        .list_provenance(&tenant, owner.continuity_id, 10)
-        .await
-        .unwrap();
+    let chain = async {
+        state
+            .storage
+            .continuity()?
+            .list_provenance(&tenant, owner.continuity_id, 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(chain, vec![record.provenance]);
 }

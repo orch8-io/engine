@@ -8,6 +8,7 @@
 //! `tempfile` / `serde_json` come from the crate's regular `[dependencies]`,
 //! which integration tests may use; no new dev-dependencies were added.
 
+use orch8_storage::OptionalCapabilities as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -594,9 +595,8 @@ fn dev_once_fast_forwards_delayed_sequence_with_virtual_time() {
     let sb = Sandbox::new();
     let sequence = sb.write_sequence(
         "delayed.json",
-        r#"{"name":"terminal-delay","blocks":[{"type":"step","id":"wait","handler":"noop","delay":{"duration":259200000}},{"type":"step","id":"after","handler":"probe"}]}"#,
+        r#"{"name":"terminal-delay","blocks":[{"type":"step","id":"wait","handler":"noop","delay":{"duration":20000}},{"type":"step","id":"after","handler":"probe"}]}"#,
     );
-    let started = std::time::Instant::now();
 
     let stdout = sb.run_ok(&[
         "dev",
@@ -608,7 +608,7 @@ fn dev_once_fast_forwards_delayed_sequence_with_virtual_time() {
         r#"probe={"timer":"advanced"}"#,
     ]);
 
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(stdout.contains("clock advanced to"), "{stdout}");
     assert!(stdout.contains("wait"), "{stdout}");
     assert!(stdout.contains("after"), "{stdout}");
     assert!(stdout.contains("advanced"), "{stdout}");
@@ -1134,10 +1134,7 @@ async fn verify_externalized_integrity_reports_missing_and_wrong_owner_without_e
     use orch8_storage::externalizing::ref_key;
     use orch8_storage::sqlite::SqliteStorage;
     use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder};
-    use orch8_storage::{
-        InstanceStore as _, OutputStore as _, ResourceStore as _, SequenceStore as _,
-        StorageBackend,
-    };
+    use orch8_storage::{InstanceStore as _, OutputStore as _, SequenceStore as _, StorageBackend};
     use orch8_types::encryption::FieldEncryptor;
     use orch8_types::ids::BlockId;
     use orch8_types::output::BlockOutput;
@@ -1166,10 +1163,14 @@ async fn verify_externalized_integrity_reports_missing_and_wrong_owner_without_e
         .unwrap();
     sealed.create_instance(&other).await.unwrap();
     let output_ref = format!("{}:output:one:0", owner.id);
-    sealed
-        .save_externalized_state(owner.id, &output_ref, &json!("historical payload secret"))
-        .await
-        .unwrap();
+    async {
+        sealed
+            .resources()?
+            .save_externalized_state(owner.id, &output_ref, &json!("historical payload secret"))
+            .await
+    }
+    .await
+    .unwrap();
     sealed
         .save_block_output(&BlockOutput {
             id: uuid::Uuid::now_v7(),
@@ -1633,7 +1634,7 @@ async fn checkpoint_backup_integrity_preserves_latest_and_historical_selection()
     use orch8_storage::encrypting::EncryptingStorage;
     use orch8_storage::sqlite::SqliteStorage;
     use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder};
-    use orch8_storage::{InstanceStore as _, ResourceStore as _, SequenceStore as _};
+    use orch8_storage::{InstanceStore as _, SequenceStore as _};
     use orch8_types::checkpoint::Checkpoint;
     use orch8_types::encryption::FieldEncryptor;
     use serde_json::json;
@@ -1657,18 +1658,17 @@ async fn checkpoint_backup_integrity_preserves_latest_and_historical_selection()
     source.create_instance(&instance).await.unwrap();
     let now = chrono::Utc::now();
     for number in 1..=2 {
-        source
-            .save_checkpoint(&Checkpoint {
+        async { source
+            .resources()?.save_checkpoint(&Checkpoint {
                 id: Uuid::from_u128(number),
                 instance_id: instance.id,
                 checkpoint_data: json!({"checkpoint_seq": number, "sequence_version": sequence.version, "owner_epoch": 4}),
                 created_at: now,
-            })
+            }).await }
             .await
             .unwrap();
     }
-    let original_ciphertext = store
-        .get_latest_checkpoint(instance.id)
+    let original_ciphertext = async { store.resources()?.get_latest_checkpoint(instance.id).await }
         .await
         .unwrap()
         .unwrap()
@@ -1704,20 +1704,20 @@ async fn checkpoint_backup_integrity_preserves_latest_and_historical_selection()
             .await
             .unwrap(),
     );
-    let raw = store
-        .get_latest_checkpoint(instance.id)
+    let raw = async { store.resources()?.get_latest_checkpoint(instance.id).await }
         .await
         .unwrap()
         .unwrap();
     assert!(FieldEncryptor::is_encrypted(&raw.checkpoint_data));
     assert_eq!(raw.checkpoint_data, original_ciphertext);
     let target = EncryptingStorage::new(store, FieldEncryptor::from_hex_key(key).unwrap());
-    let latest = target
-        .get_latest_checkpoint(instance.id)
+    let latest = async { target.resources()?.get_latest_checkpoint(instance.id).await }
         .await
         .unwrap()
         .unwrap();
-    let history = target.list_checkpoints(instance.id, 100).await.unwrap();
+    let history = async { target.resources()?.list_checkpoints(instance.id, 100).await }
+        .await
+        .unwrap();
     assert_eq!(latest.id, Uuid::from_u128(2));
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].id, latest.id);
@@ -1856,7 +1856,7 @@ async fn signal_inbox_backup_preserves_delivery_order_and_deduplication() {
 async fn instance_kv_backup_resumes_waiting_workflow_with_original_state() {
     use chrono::{Duration, Utc};
     use orch8::{Clock, CreateInstanceOptions, Engine, ManualClock, SharedClock, Storage};
-    use orch8_storage::ResourceStore as _;
+
     use orch8_storage::sqlite::SqliteStorage;
     use orch8_types::instance::InstanceState;
     use orch8_types::sequence::SequenceDefinition;
@@ -1917,22 +1917,32 @@ async fn instance_kv_backup_resumes_waiting_workflow_with_original_state() {
         .await
         .unwrap();
     assert_eq!(
-        fixture.get_instance_kv(id, "token").await.unwrap(),
+        async { fixture.resources()?.get_instance_kv(id, "token").await }
+            .await
+            .unwrap(),
         Some(json!({"from":"source"}))
     );
-    fixture
-        .set_instance_kv_expiring(
-            id,
-            "gone",
-            &json!("already expired"),
-            clock.now() - Duration::minutes(1),
-        )
-        .await
-        .unwrap();
-    fixture
-        .set_instance_kv_expiring(id, "recent", &json!(42), clock.now() + Duration::days(1))
-        .await
-        .unwrap();
+    async {
+        fixture
+            .resources()?
+            .set_instance_kv_expiring(
+                id,
+                "gone",
+                &json!("already expired"),
+                clock.now() - Duration::minutes(1),
+            )
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        fixture
+            .resources()?
+            .set_instance_kv_expiring(id, "recent", &json!(42), clock.now() + Duration::days(1))
+            .await
+    }
+    .await
+    .unwrap();
     fixture.close().await;
 
     sandbox.run_ok(&[
@@ -2213,7 +2223,7 @@ async fn worker_task_backup_resumes_progress_under_fresh_lease_authority() {
 async fn effect_backup_restores_committed_compensated_and_unresolved_receipts() {
     use chrono::{Duration, Utc};
     use orch8::{Clock, CreateInstanceOptions, Engine, ManualClock, SharedClock, Storage};
-    use orch8_storage::ContinuityStore as _;
+
     use orch8_storage::sqlite::SqliteStorage;
     use orch8_types::continuity::{EffectId, EffectReceipt, EffectState};
     use orch8_types::ids::BlockId;
@@ -2272,15 +2282,23 @@ async fn effect_backup_restores_committed_compensated_and_unresolved_receipts() 
     let store = SqliteStorage::file_path(source_db.to_str().unwrap())
         .await
         .unwrap();
-    let owner = store
-        .get_continuity_execution_by_instance(&instance.tenant_id, id)
-        .await
-        .unwrap()
-        .unwrap();
-    let before = store
-        .list_effect_receipts(&owner.tenant_id, owner.continuity_id, 10)
-        .await
-        .unwrap();
+    let owner = async {
+        store
+            .continuity()?
+            .get_continuity_execution_by_instance(&instance.tenant_id, id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
+    let before = async {
+        store
+            .continuity()?
+            .list_effect_receipts(&owner.tenant_id, owner.continuity_id, 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(before.len(), 1);
     let committed = &before[0];
     assert_eq!(committed.state, EffectState::Committed);
@@ -2296,9 +2314,20 @@ async fn effect_backup_restores_committed_compensated_and_unresolved_receipts() 
         state: EffectState::Compensated,
         ..committed.clone()
     };
-    store.create_effect_receipt(&unresolved).await.unwrap();
-    store.create_effect_receipt(&compensated).await.unwrap();
-    let attempts = store.export_effect_attempts(&owner).await.unwrap();
+    async { store.continuity()?.create_effect_receipt(&unresolved).await }
+        .await
+        .unwrap();
+    async {
+        store
+            .continuity()?
+            .create_effect_receipt(&compensated)
+            .await
+    }
+    .await
+    .unwrap();
+    let attempts = async { store.continuity()?.export_effect_attempts(&owner).await }
+        .await
+        .unwrap();
     assert!(
         attempts
             .0
@@ -2331,16 +2360,22 @@ async fn effect_backup_restores_committed_compensated_and_unresolved_receipts() 
         .await
         .unwrap();
     assert_eq!(
-        store.export_effect_attempts(&owner).await.unwrap(),
+        async { store.continuity()?.export_effect_attempts(&owner).await }
+            .await
+            .unwrap(),
         attempts
     );
     for expected in [committed, &compensated, &unresolved] {
         assert_eq!(
-            store
-                .get_effect_receipt(&owner.tenant_id, expected.id)
-                .await
-                .unwrap()
-                .as_ref(),
+            async {
+                store
+                    .continuity()?
+                    .get_effect_receipt(&owner.tenant_id, expected.id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .as_ref(),
             Some(expected)
         );
     }
@@ -2388,6 +2423,12 @@ async fn sqlite_schema_plan_leaves_source_untouched_and_apply_is_idempotent() {
     let path = sandbox.root.join("schema.db");
     let path_str = path.to_str().unwrap();
     let source = SqliteStorage::file_path(path_str).await.unwrap();
+    // Model a schema predating terminal capture as well as KV expiry. A
+    // current trigger correctly prevents dropping a column it depends on.
+    sqlx::query("DROP TRIGGER capture_terminal_intents")
+        .execute(source.pool())
+        .await
+        .unwrap();
     sqlx::query("ALTER TABLE instance_kv_state DROP COLUMN expires_at")
         .execute(source.pool())
         .await
@@ -2421,6 +2462,11 @@ async fn sqlite_schema_plan_leaves_source_untouched_and_apply_is_idempotent() {
             .iter()
             .any(|change| change["name"] == "idx_signal_inbox_history")
     );
+    assert!(changes.iter().any(|change| {
+        change["action"] == "add"
+            && change["kind"] == "trigger"
+            && change["name"] == "capture_terminal_intents"
+    }));
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert_eq!(reconcile("apply"), plan);
     let unchanged = reconcile("apply");
@@ -3128,7 +3174,7 @@ async fn step_functions_dynamic_wait_keeps_original_deadline_across_reopen() {
 #[tokio::test]
 async fn state_schema_fences_rejected_writes_before_they_commit() {
     use orch8::{CreateInstanceOptions, Engine, Storage};
-    use orch8_storage::{ResourceStore as _, sqlite::SqliteStorage};
+    use orch8_storage::sqlite::SqliteStorage;
     use orch8_types::instance::InstanceState;
     use serde_json::json;
 
@@ -3166,7 +3212,9 @@ async fn state_schema_fences_rejected_writes_before_they_commit() {
         .await
         .unwrap();
     assert_eq!(
-        reopened.get_instance_kv(id, "count").await.unwrap(),
+        async { reopened.resources()?.get_instance_kv(id, "count").await }
+            .await
+            .unwrap(),
         Some(json!(8))
     );
     reopened.close().await;

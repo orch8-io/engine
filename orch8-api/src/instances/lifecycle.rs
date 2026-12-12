@@ -372,7 +372,7 @@ pub(crate) async fn create_instance_scoped(
             .await
     };
     match created {
-        Ok(()) => {}
+        Ok(()) => orch8_engine::scheduler_wake::notify(&state.storage),
         Err(err @ StorageError::Conflict(_)) => {
             if let Some(id) =
                 concurrent_idempotency_winner(state, &instance.tenant_id, effective_idem.as_deref())
@@ -652,6 +652,9 @@ pub async fn create_instances_batch(
             .map_err(|e| ApiError::from_storage(e, "instances"))?
     };
 
+    if count > 0 {
+        orch8_engine::scheduler_wake::notify(&state.storage);
+    }
     Ok((StatusCode::CREATED, Json(CountResponse { count })))
 }
 
@@ -888,15 +891,17 @@ pub async fn update_state(
     // the transition lands within a tick). Parent wake-up, worker-task purge
     // and hooks all happen there.
     if req.state == InstanceState::Cancelled {
-        return match orch8_storage::lifecycle::request_cancel(state.storage.as_ref(), instance_id)
+        if orch8_storage::lifecycle::request_cancel(state.storage.as_ref(), instance_id)
             .await
             .map_err(|e| ApiError::from_storage(e, "instance"))?
+            == orch8_storage::lifecycle::CancelRequest::Terminal
         {
-            orch8_storage::lifecycle::CancelRequest::Terminal => Err(ApiError::Conflict(format!(
+            return Err(ApiError::Conflict(format!(
                 "instance {id} changed state concurrently; re-read and retry"
-            ))),
-            _ => Ok(StatusCode::OK),
-        };
+            )));
+        }
+        orch8_engine::scheduler_wake::notify(&state.storage);
+        return Ok(StatusCode::OK);
     }
 
     // CAS on the state we validated against: an unconditional write here
@@ -914,6 +919,7 @@ pub async fn update_state(
         )));
     }
 
+    orch8_engine::scheduler_wake::notify(&state.storage);
     // If this instance is a SubSequence child and the external transition
     // drove it to a terminal state, wake the parent so its SubSequence node
     // can observe the child's final state on the next tick. Without this,
@@ -1035,14 +1041,15 @@ pub async fn retry_instance(
     }
     require_mutable_history(&state, &instance).await?;
 
-    // CAS-claimed retry (Failed → Paused → reset → Scheduled) so a concurrent
-    // retry can never wipe the execution tree of the run another retry just
-    // started. Shared with batch/DLQ/diagnosis/gRPC retry paths.
+    // The guarded retry commits cleanup and scheduling together. This
+    // operation is shared with batch, DLQ, diagnosis and gRPC retries.
     match orch8_storage::lifecycle::retry_failed_instance(state.storage.as_ref(), instance_id)
         .await
         .map_err(|e| ApiError::from_storage(e, "instance"))?
     {
-        orch8_storage::lifecycle::RetryOutcome::Retried => {}
+        orch8_storage::lifecycle::RetryOutcome::Retried => {
+            orch8_engine::scheduler_wake::notify(&state.storage);
+        }
         orch8_storage::lifecycle::RetryOutcome::NotFailed => {
             return Err(ApiError::Conflict(format!(
                 "instance {id} is no longer failed (concurrent transition)"
@@ -1289,85 +1296,19 @@ pub async fn resume_from_block(
         None
     };
 
-    // Delete the stale execution tree so the evaluator rebuilds it from
-    // scratch (same mechanics as `retry_instance`). Earlier blocks keep
-    // their outputs and are memoized on the re-run.
-    state
-        .storage
-        .delete_execution_tree(instance_id)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "execution_tree"))?;
-
-    let outputs_deleted = state
-        .storage
-        .delete_block_outputs_batch(instance_id, &wipe_ids)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "block_outputs"))?;
-
-    // Clear any effect receipts recorded for the wiped blocks. Wiping
-    // `block_outputs` resets `compute_attempt` back to 0 for these blocks,
-    // so without this a stale (often `unknown`) receipt from the wiped
-    // attempt would still be sitting in `effect_receipts` and
-    // `EffectGuard::begin`'s per-attempt lookup would block the fresh
-    // re-run before the handler even gets a chance to run again.
-    state
-        .storage
-        .delete_effect_receipts_for_blocks(&instance.tenant_id, instance_id, &wipe_ids)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "effect_receipts"))?;
-
-    // Purge stale worker_tasks rows for the wiped blocks — the
-    // `UNIQUE(instance_id, block_id)` constraint would otherwise swallow the
-    // re-run's dispatch via `ON CONFLICT DO NOTHING` and strand the instance
-    // in Waiting (same purge the loop/for_each iteration reset performs).
-    let wipe_strs: Vec<String> = wipe_ids.iter().map(|b| b.as_str().to_owned()).collect();
-    state
-        .storage
-        .cancel_worker_tasks_for_blocks(instance_id.into_uuid(), &wipe_strs)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "worker_tasks"))?;
-
-    // Children the wiped sub-sequence blocks spawned belong to the run being
-    // redone: mark them so the rebuilt tree spawns fresh ones instead of
-    // adopting them (L3-05 adoption is for DLQ retry, not for an explicit
-    // "run this block again").
-    let wiped_children = state
-        .storage
-        .get_child_instances(instance_id)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "instances"))?;
-    for child in wiped_children.iter().filter(|c| {
-        c.metadata
-            .get("_parent_block_id")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|b| wipe_ids.iter().any(|w| w.as_str() == b))
-    }) {
-        state
-            .storage
-            .merge_instance_metadata(
-                child.id,
-                &serde_json::json!({ orch8_engine::evaluator::SUPERSEDED_CHILD_KEY: true }),
-            )
-            .await
-            .map_err(|e| ApiError::from_storage(e, "instance"))?;
-    }
-
-    if let Some(context) = patched_context {
-        state
-            .storage
-            .update_instance_context(instance_id, &context)
-            .await
-            .map_err(|e| ApiError::from_storage(e, "instance"))?;
-    }
-
-    // Enqueue injected signals BEFORE the wake transition so they are
-    // already pending when the instance becomes claimable — the atomic
-    // alternative to the racy "resume, then signal" two-call pattern.
-    // Plain `enqueue_signal` (not `_if_active`): the instance may still be
-    // in a terminal state here; it is about to be revived.
+    // Cleanup, context/reset, injected signals and the wake share one guarded commit.
+    // A racing cancellation or another resume leaves all prior evidence intact.
+    let mut context = patched_context.unwrap_or_else(|| instance.context.clone());
+    context.runtime.run_id = Some(Uuid::now_v7().to_string());
+    context.runtime.total_steps_executed = 0;
+    context.runtime.current_step = None;
+    context.runtime.current_step_started_at = None;
+    context.runtime.started_at = None;
     let signals_enqueued = req.signals.len();
-    for injected in req.signals {
-        let signal = orch8_types::signal::Signal {
+    let signals = req
+        .signals
+        .into_iter()
+        .map(|injected| orch8_types::signal::Signal {
             id: Uuid::now_v7(),
             instance_id,
             signal_type: injected.signal_type,
@@ -1375,28 +1316,31 @@ pub async fn resume_from_block(
             delivered: false,
             created_at: Utc::now(),
             delivered_at: None,
-        };
-        state
-            .storage
-            .enqueue_signal(&signal)
-            .await
-            .map_err(|e| ApiError::from_storage(e, "signal"))?;
-    }
-
-    // A resume is a new execution run. Reset run-scoped budget/timing fields
-    // after applying the optional context patch so the patch cannot write the
-    // old runtime counters back over the reset.
-    state
+        })
+        .collect();
+    let result = state
         .storage
-        .reset_instance_run(instance_id, &Uuid::now_v7().to_string())
+        .apply_instance_tx(&orch8_types::instance_tx::InstanceTx {
+            instance_id,
+            tenant_id: instance.tenant_id.clone(),
+            operation_id: Uuid::now_v7(),
+            expect: orch8_types::instance_tx::TxExpectation::State(instance.state),
+            expected_updated_at: Some(instance.updated_at),
+            claim_token: None,
+            changes: vec![orch8_types::instance_tx::InstanceChange::Resume {
+                blocks: wipe_ids,
+                context,
+                signals,
+            }],
+            events: vec![(
+                orch8_types::instance_tx::InstanceEventKind::Resumed,
+                serde_json::json!({"block_id": block_id}),
+            )],
+        })
         .await
         .map_err(|e| ApiError::from_storage(e, "instance"))?;
-
-    state
-        .storage
-        .update_instance_state(instance_id, InstanceState::Scheduled, Some(Utc::now()))
-        .await
-        .map_err(|e| ApiError::from_storage(e, "instance"))?;
+    orch8_engine::scheduler_wake::notify(&state.storage);
+    let outputs_deleted = result.outputs_deleted;
 
     tracing::info!(
         instance_id = %instance_id,

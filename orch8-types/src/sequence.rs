@@ -198,6 +198,62 @@ pub enum BlockDefinition {
     Saga(Box<SagaDef>),
 }
 
+/// Invoke `f` for each child block slice of a composite, in the order
+/// execution-tree construction assigns branch indices. The first argument is
+/// the branch index recorded on child nodes: `Some(i)` for branching composites,
+/// `None` for single-body composites (Loop/ForEach/CancellationScope) whose
+/// children carry no branch index. `Step` and `SubSequence` are leaves — a
+/// `SubSequence`'s blocks live in the invoked sequence, not inline.
+pub fn for_each_child_slice<'a>(
+    block: &'a BlockDefinition,
+    f: &mut impl FnMut(Option<usize>, &'a [BlockDefinition]),
+) {
+    match block {
+        BlockDefinition::Step(_) | BlockDefinition::SubSequence(_) => {}
+        BlockDefinition::Parallel(p) => {
+            for (i, branch) in p.branches.iter().enumerate() {
+                f(Some(i), branch);
+            }
+        }
+        BlockDefinition::Race(r) => {
+            for (i, branch) in r.branches.iter().enumerate() {
+                f(Some(i), branch);
+            }
+        }
+        BlockDefinition::Loop(l) => f(None, &l.body),
+        BlockDefinition::ForEach(fe) => f(None, &fe.body),
+        BlockDefinition::Router(r) => {
+            for (i, route) in r.routes.iter().enumerate() {
+                f(Some(i), &route.blocks);
+            }
+            if let Some(default) = &r.default {
+                f(Some(r.routes.len()), default);
+            }
+        }
+        BlockDefinition::TryCatch(tc) => {
+            f(Some(0), &tc.try_block);
+            f(Some(1), &tc.catch_block);
+            if let Some(finally) = &tc.finally_block {
+                f(Some(2), finally);
+            }
+        }
+        BlockDefinition::ABSplit(ab) => {
+            for (i, variant) in ab.variants.iter().enumerate() {
+                f(Some(i), &variant.blocks);
+            }
+        }
+        BlockDefinition::CancellationScope(cs) => f(None, &cs.blocks),
+        BlockDefinition::Saga(sg) => {
+            for (i, step) in sg.steps.iter().enumerate() {
+                f(Some(i * 2), std::slice::from_ref(&*step.action));
+                if let Some(comp) = &step.compensation {
+                    f(Some(i * 2 + 1), std::slice::from_ref(&**comp));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct StepDef {
     pub id: BlockId,
@@ -2595,6 +2651,86 @@ fn validate_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_slices_preserve_every_variant_branch_indices_and_order() {
+        use serde_json::json;
+        let a = json!({"type":"step","id":"a","handler":"noop"});
+        let b = json!({"type":"step","id":"b","handler":"noop"});
+        let cases = vec![
+            (a.clone(), vec![]),
+            (
+                json!({"type":"sub_sequence","id":"sub","sequence_name":"other"}),
+                vec![],
+            ),
+            (
+                json!({"type":"parallel","id":"p","branches":[[a,b],[]]}),
+                vec![(Some(0), vec!["a", "b"]), (Some(1), vec![])],
+            ),
+            (
+                json!({"type":"race","id":"r","branches":[[b],[a]]}),
+                vec![(Some(0), vec!["b"]), (Some(1), vec!["a"])],
+            ),
+            (
+                json!({"type":"loop","id":"l","condition":"true","body":[a,b]}),
+                vec![(None, vec!["a", "b"])],
+            ),
+            (
+                json!({"type":"for_each","id":"f","collection":"data.items","body":[b,a]}),
+                vec![(None, vec!["b", "a"])],
+            ),
+            (
+                json!({"type":"router","id":"r","routes":[{"condition":"true","blocks":[a]}],"default":[b]}),
+                vec![(Some(0), vec!["a"]), (Some(1), vec!["b"])],
+            ),
+            (json!({"type":"router","id":"r","routes":[]}), vec![]),
+            (
+                json!({"type":"try_catch","id":"t","try_block":[a],"catch_block":[],"finally_block":[b]}),
+                vec![
+                    (Some(0), vec!["a"]),
+                    (Some(1), vec![]),
+                    (Some(2), vec!["b"]),
+                ],
+            ),
+            (
+                json!({"type":"try_catch","id":"t","try_block":[],"catch_block":[]}),
+                vec![(Some(0), vec![]), (Some(1), vec![])],
+            ),
+            (
+                json!({"type":"ab_split","id":"ab","variants":[{"name":"control","weight":1,"blocks":[b]},{"name":"test","weight":1,"blocks":[a]}]}),
+                vec![(Some(0), vec!["b"]), (Some(1), vec!["a"])],
+            ),
+            (
+                json!({"type":"cancellation_scope","id":"cs","blocks":[a,b]}),
+                vec![(None, vec!["a", "b"])],
+            ),
+            (
+                json!({"type":"saga","id":"sg","steps":[{"id":"one","action":a},{"id":"two","action":b,"compensation":a}]}),
+                vec![
+                    (Some(0), vec!["a"]),
+                    (Some(2), vec!["b"]),
+                    (Some(3), vec!["a"]),
+                ],
+            ),
+        ];
+        for (value, expected) in cases {
+            let block: BlockDefinition = serde_json::from_value(value.clone()).unwrap();
+            let mut actual = Vec::new();
+            for_each_child_slice(&block, &mut |index, children| {
+                actual.push((
+                    index,
+                    children
+                        .iter()
+                        .map(|child| match child {
+                            BlockDefinition::Step(step) => step.id.as_str(),
+                            _ => panic!("expected a step"),
+                        })
+                        .collect::<Vec<_>>(),
+                ));
+            });
+            assert_eq!(actual, expected, "{value}");
+        }
+    }
 
     /// Build `depth` nested Loop blocks, innermost wrapping a single step, so
     /// validation must recurse `depth` levels.

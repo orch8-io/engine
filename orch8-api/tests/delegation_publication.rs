@@ -1,7 +1,8 @@
 //! Grant redemption, mailbox exposure and recovery evidence are one transaction.
 use chrono::Utc;
 use orch8_api::test_harness::{BackendTestServer, spawn_test_server_on};
-use orch8_storage::{ContinuityStore, InstanceStore};
+use orch8_storage::InstanceStore;
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::{
     StorageBackend,
     testing::{
@@ -80,13 +81,19 @@ async fn fixture_with_hooks(
         state: OwnershipState::Owned,
         updated_at: now,
     };
-    s.create_continuity_execution(&owner).await.unwrap();
+    async { s.continuity()?.create_continuity_execution(&owner).await }
+        .await
+        .unwrap();
     for runtime in [source, destination] {
         let mut caps:RuntimeCapabilities=serde_json::from_value(json!({"runtime_id":runtime,"kind":"server","trust":"registered","handlers":["noop","orch8.delegation"],"observed_at":now,"expires_at":now+chrono::Duration::minutes(2)})).unwrap();
         caps.delegation_protocol = Some(protocol_claims::ready_protocol());
-        s.upsert_runtime_capabilities(&owner.tenant_id, &caps)
-            .await
-            .unwrap();
+        async {
+            s.continuity()?
+                .upsert_runtime_capabilities(&owner.tenant_id, &caps)
+                .await
+        }
+        .await
+        .unwrap();
     }
     let mut sub = SequenceBuilder::new(owner.tenant_id.as_str())
         .step("work", "noop")
@@ -219,11 +226,15 @@ async fn fault(b: &TestBackend, table: &str, suppress: bool, install: bool) {
 }
 async fn assert_empty(s: &dyn StorageBackend, f: &Fixture) {
     assert_eq!(
-        s.get_continuation_grant(&f.owner.tenant_id, f.grant_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
+        async {
+            s.continuity()?
+                .get_continuation_grant(&f.owner.tenant_id, f.grant_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap()
+        .state,
         ContinuationGrantState::Active,
         "publication failure spent the only grant"
     );
@@ -240,16 +251,24 @@ async fn assert_empty(s: &dyn StorageBackend, f: &Fixture) {
         .is_empty()
     );
     assert!(
-        s.list_effect_receipts(&f.owner.tenant_id, f.owner.continuity_id, 100)
-            .await
-            .unwrap()
-            .is_empty()
+        async {
+            s.continuity()?
+                .list_effect_receipts(&f.owner.tenant_id, f.owner.continuity_id, 100)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_empty()
     );
     assert!(
-        s.get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            s.continuity()?
+                .get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
     if f.mode != Mode::Hosted {
         assert!(
@@ -257,10 +276,14 @@ async fn assert_empty(s: &dyn StorageBackend, f: &Fixture) {
             "failed publication leaked a proxy"
         );
         assert!(
-            s.get_continuity_execution_by_instance(&f.owner.tenant_id, f.anchor())
-                .await
-                .unwrap()
-                .is_none(),
+            async {
+                s.continuity()?
+                    .get_continuity_execution_by_instance(&f.owner.tenant_id, f.anchor())
+                    .await
+            }
+            .await
+            .unwrap()
+            .is_none(),
             "failed publication leaked proxy ownership"
         );
     }
@@ -273,6 +296,7 @@ async fn assert_empty(s: &dyn StorageBackend, f: &Fixture) {
 }
 async fn failure_matrix(b: TestBackend) {
     let server = spawn_test_server_on(b.storage.clone(), Some(ROOT)).await;
+    let continuity = b.storage.continuity().unwrap();
     for mode in [Mode::Hosted, Mode::Remote, Mode::Inline] {
         let mut tables = vec![
             ("worker_tasks", false),
@@ -300,8 +324,7 @@ async fn failure_matrix(b: TestBackend) {
         }
         for (table, suppress) in tables {
             let f = fixture(b.storage.as_ref(), &server, mode).await;
-            let before = b
-                .storage
+            let before = continuity
                 .list_provenance(&f.owner.tenant_id, f.owner.continuity_id, 100)
                 .await
                 .unwrap();
@@ -347,7 +370,7 @@ async fn failure_matrix(b: TestBackend) {
                 "failed publication leaked private input"
             );
             assert_eq!(
-                b.storage
+                continuity
                     .list_provenance(&f.owner.tenant_id, f.owner.continuity_id, 100)
                     .await
                     .unwrap(),
@@ -410,28 +433,39 @@ async fn concurrent_publication(b: TestBackend) {
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
-    let scope = b
-        .storage
-        .get_continuity_execution_by_instance(&f.owner.tenant_id, f.anchor())
+    let scope = async {
+        b.storage
+            .continuity()?
+            .get_continuity_execution_by_instance(&f.owner.tenant_id, f.anchor())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        async {
+            b.storage
+                .continuity()?
+                .list_effect_receipts(&f.owner.tenant_id, scope.continuity_id, 100)
+                .await
+        }
         .await
         .unwrap()
-        .unwrap();
-    assert_eq!(
-        b.storage
-            .list_effect_receipts(&f.owner.tenant_id, scope.continuity_id, 100)
-            .await
-            .unwrap()
-            .len(),
+        .len(),
         1
     );
     assert_eq!(
-        b.storage
-            .list_provenance(&f.owner.tenant_id, f.owner.continuity_id, 100)
-            .await
-            .unwrap()
-            .iter()
-            .filter(|entry| entry.kind == "device_delegation")
-            .count(),
+        async {
+            b.storage
+                .continuity()?
+                .list_provenance(&f.owner.tenant_id, f.owner.continuity_id, 100)
+                .await
+        }
+        .await
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.kind == "device_delegation")
+        .count(),
         1
     );
 }
@@ -463,16 +497,20 @@ async fn cold_retry(b: TestBackend) {
         next.owner_runtime_id = RuntimeId::new();
         next.current_instance_id = InstanceId::new();
         assert!(
-            b.storage
-                .cas_continuity_owner(
-                    &f.owner.tenant_id,
-                    f.owner.continuity_id,
-                    f.owner.epoch,
-                    f.owner.owner_runtime_id,
-                    &next
-                )
-                .await
-                .unwrap()
+            async {
+                b.storage
+                    .continuity()?
+                    .cas_continuity_owner(
+                        &f.owner.tenant_id,
+                        f.owner.continuity_id,
+                        f.owner.epoch,
+                        f.owner.owner_runtime_id,
+                        &next,
+                    )
+                    .await
+            }
+            .await
+            .unwrap()
         );
         assert_eq!(
             accepted(&server, &f.request).await,
@@ -492,23 +530,30 @@ orch8_storage::backend_test!(async fn publication_receipt_survives_hot_native_cl
 async fn inline_requires_live_grant(b: TestBackend) {
     let server = spawn_test_server_on(b.storage.clone(), Some(ROOT)).await;
     let f = fixture(b.storage.as_ref(), &server, Mode::Inline).await;
-    let mut revoked = b
-        .storage
-        .get_continuation_grant(&f.owner.tenant_id, f.grant_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut revoked = async {
+        b.storage
+            .continuity()?
+            .get_continuation_grant(&f.owner.tenant_id, f.grant_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     revoked.state = ContinuationGrantState::Revoked;
     assert!(
-        b.storage
-            .cas_continuation_grant_state(
-                &f.owner.tenant_id,
-                f.grant_id,
-                ContinuationGrantState::Active,
-                &revoked
-            )
-            .await
-            .unwrap()
+        async {
+            b.storage
+                .continuity()?
+                .cas_continuation_grant_state(
+                    &f.owner.tenant_id,
+                    f.grant_id,
+                    ContinuationGrantState::Active,
+                    &revoked,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     assert_eq!(
         claim(&server, &f.request).await.status(),
@@ -536,12 +581,15 @@ async fn delivery(b: TestBackend) {
             serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone())
                 .unwrap();
         for runtime in [f.owner.owner_runtime_id, destination] {
-            let capabilities = b
-                .storage
-                .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
-                .await
-                .unwrap()
-                .unwrap();
+            let capabilities = async {
+                b.storage
+                    .continuity()?
+                    .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap();
             let response = reqwest::Client::new().post(format!("{}/workers/tasks/poll", server.v1_url())).header("x-api-key",ROOT)
                 .json(&json!({"tenant_id":f.owner.tenant_id,"handler_name":"orch8.delegation","worker_id":runtime,"capabilities":capabilities,"limit":100})).send().await.unwrap();
             assert!(
@@ -695,12 +743,15 @@ async fn tampered_payload(b: TestBackend) {
         .await;
     let destination: RuntimeId =
         serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone()).unwrap();
-    let capabilities = b
-        .storage
-        .get_runtime_capability(&f.owner.tenant_id, destination, Utc::now())
-        .await
-        .unwrap()
-        .unwrap();
+    let capabilities = async {
+        b.storage
+            .continuity()?
+            .get_runtime_capability(&f.owner.tenant_id, destination, Utc::now())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let response=reqwest::Client::new().post(format!("{}/workers/tasks/poll",server.v1_url())).header("x-api-key",ROOT)
         .json(&json!({"handler_name":"orch8.delegation","worker_id":destination,"capabilities":capabilities,"limit":10})).send().await.unwrap();
     if response.status().is_success() {
@@ -767,12 +818,15 @@ async fn receipt_integrity(b: TestBackend) {
     }
     let f = fixture(b.storage.as_ref(), &server, Mode::Remote).await;
     accepted(&server, &f.request).await;
-    let before = b
-        .storage
-        .get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
-        .await
-        .unwrap()
-        .unwrap();
+    let before = async {
+        b.storage
+            .continuity()?
+            .get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     match &b.raw {
         RawPool::Postgres(pool) => {
             assert!(
@@ -837,11 +891,15 @@ async fn receipt_integrity(b: TestBackend) {
         assert!(refused, "unknown/downgraded publication codec was accepted");
     }
     assert_eq!(
-        b.storage
-            .get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            b.storage
+                .continuity()?
+                .get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         before
     );
 }
@@ -879,21 +937,29 @@ async fn sqlite_71_upgrade_and_reopen_retains_the_publication_receipt() {
     let server = spawn_test_server_on(storage.clone(), Some(ROOT)).await;
     let f = fixture(storage.as_ref(), &server, Mode::Inline).await;
     let first = accepted(&server, &f.request).await;
-    let receipt = storage
-        .get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
-        .await
-        .unwrap()
-        .unwrap();
+    let receipt = async {
+        storage
+            .continuity()?
+            .get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     drop(server);
     storage.pool().close().await;
     drop(storage);
     let storage = Arc::new(SqliteStorage::file(path).await.unwrap());
     assert_eq!(
-        storage
-            .get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         receipt
     );
     sqlx::query("DELETE FROM task_instances WHERE id=?1")

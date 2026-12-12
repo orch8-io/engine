@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 use std::{fmt::Write as _, time::Duration};
 
 use anyhow::{Context, Result};

@@ -1,5 +1,4 @@
 use axum::{Json, extract::State, http::StatusCode};
-use orch8_storage::worker_outcome::WorkerCompletion;
 use serde::Deserialize;
 use utoipa::ToSchema;
 
@@ -34,69 +33,23 @@ pub(crate) async fn complete(
     let task_id = binding.task_id;
     let owner = binding.tenant_id.clone();
     let claim = binding.claim.clone();
-
-    if storage
-        .get_worker_accepted_outcome(Some(&owner), task_id, &claim)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "worker callback"))?
-        .is_none()
-    {
-        let task = storage
-            .get_worker_task(task_id)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "worker callback"))?
-            .ok_or_else(|| ApiError::NotFound("worker callback".into()))?;
-        let instance = storage
-            .get_instance(task.instance_id)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "worker callback"))?
-            .filter(|instance| instance.tenant_id == owner)
-            .ok_or_else(|| ApiError::NotFound("worker callback".into()))?;
-        super::enforce_ownership_fence(&state, &owner, &task, &claim, "callback").await?;
-        let projected = orch8_storage::worker_outcome::project_worker_completion_context(
-            storage,
-            &instance,
-            &task,
-            &claim,
-            &request.output,
-        )
-        .await
-        .map_err(|error| ApiError::from_storage(error, "worker callback"))?;
-        projected.check_size(state.max_context_bytes)?;
-
-        let completion = WorkerCompletion::for_callback(request.output.clone(), binding);
-        let committed = storage
-            .accept_worker_completion(task_id, &claim, &completion)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "worker callback"))?;
-        if committed {
-            orch8_engine::provenance::record_worker_output_provenance(
-                storage,
-                state.provenance_signer(),
-                &owner,
-                &task,
-                &request.output,
-            )
-            .await;
-        } else if storage
-            .get_worker_accepted_outcome(Some(&owner), task_id, &claim)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "worker callback"))?
-            .is_none()
-        {
-            return Err(ApiError::Conflict(
-                "worker callback claim changed or expired".into(),
-            ));
-        }
-    }
-    orch8_engine::delegation::integrate_completed_worker_outcome(
-        storage,
-        &owner,
-        task_id,
-        &claim,
-        state.max_context_bytes,
+    let command = orch8_engine::worker_completion::CompleteCommand {
+        report: orch8_engine::worker_completion::WorkerReport {
+            tenant: Some(&owner),
+            task_id,
+            claim: &claim,
+        },
+        output: Ok(request.output),
+        logs: &[],
+        bound_browser: false,
+        traceparent: None,
+    };
+    orch8_engine::worker_completion::complete_callback(
+        &super::worker_completion_services(&state),
+        command,
+        binding,
     )
     .await
-    .map_err(ApiError::from)?;
+    .map_err(super::worker_command_error)?;
     Ok(StatusCode::OK)
 }
