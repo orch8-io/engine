@@ -162,24 +162,24 @@ fn skip_non_business_days(
         return dt;
     };
     let mut date = local.date();
+    let resolve = |date: NaiveDate| {
+        let candidate = date.and_time(local.time());
+        tz.from_local_datetime(&candidate)
+            .earliest()
+            .or_else(|| chrono_tz::GapInfo::new(&candidate, &tz).and_then(|gap| gap.end))
+    };
 
     // Advance in local calendar days so the target keeps its wall-clock time
     // across offset changes. Bound the search over long holiday calendars.
-    for _ in 0..=30 {
+    for _ in 0..30 {
         let days = match date.weekday() {
             Weekday::Sat => 2,
             Weekday::Sun => 1,
             _ if holidays.contains(&date) => 1,
             _ if date == local.date() => return dt,
             _ => {
-                let candidate = date.and_time(local.time());
-                if let Some(valid) = tz.from_local_datetime(&candidate).earliest() {
+                if let Some(valid) = resolve(date).filter(|valid| valid.date_naive() == date) {
                     return valid.with_timezone(&Utc);
-                }
-                if let Some(end) = chrono_tz::GapInfo::new(&candidate, &tz).and_then(|gap| gap.end)
-                    && end.date_naive() == date
-                {
-                    return end.with_timezone(&Utc);
                 }
                 // An offset change can skip the rest of a day. Check the
                 // next date against the business calendar before scheduling.
@@ -187,10 +187,11 @@ fn skip_non_business_days(
             }
         };
         let Some(next) = date.checked_add_days(Days::new(days)) else {
-            break;
+            return DateTime::<Utc>::MAX_UTC;
         };
         date = next;
     }
 
-    DateTime::<Utc>::MAX_UTC
+    // Preserve the finite deadline reached after the bounded search.
+    resolve(date).map_or(DateTime::<Utc>::MAX_UTC, |valid| valid.with_timezone(&Utc))
 }
