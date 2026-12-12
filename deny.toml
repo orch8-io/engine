@@ -1,5 +1,10 @@
 [advisories]
 ignore = [
+    # The 5.x dependency is patched. async-nats still requires nkeys 0.4,
+    # which selects curve25519-dalek 4.1.3. Its AVX-512 backend requires
+    # nightly Rust. The pinned stable toolchain uses the unaffected backends.
+    # Remove when the upstream NATS dependency can resolve to a patched release.
+    { id = "RUSTSEC-2026-0620", reason = "Unpatched NATS transitive dependency's affected backend is unavailable on the pinned stable toolchain." },
     { id = "RUSTSEC-2026-0543", reason = "Maintenance advisory. Public timestamps and SQLx types still use chrono. Remove after migrating the workspace and its transitive dependencies." },
     { id = "RUSTSEC-2026-0555", reason = "Maintenance advisory. Cron and send windows still use chrono-tz for IANA time zones. Remove after migrating time zone handling." },
     { id = "RUSTSEC-2026-0542", reason = "Maintenance advisory. The object_store dependency still requires humantime. Remove when object_store can resolve without it." },
