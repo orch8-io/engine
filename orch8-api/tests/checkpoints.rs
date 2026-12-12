@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use orch8_api::test_harness::{TestServerOptions, spawn_test_server, spawn_test_server_with};
-use orch8_storage::{CheckpointStore, ContinuityStore, sqlite::SqliteStorage};
+use orch8_storage::{ContinuityStore, ResourceStore, sqlite::SqliteStorage};
 use orch8_types::{
     continuity::{ContinuityExecution, ContinuityId, ExecutionEpoch, OwnershipState, RuntimeId},
     ids::{InstanceId, TenantId},
