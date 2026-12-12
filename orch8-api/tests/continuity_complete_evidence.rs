@@ -190,6 +190,7 @@ async fn exact_effect_lookup_reaches_beyond_inventory_and_respects_scope() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // This walkthrough compares the bounded page and exact read with the same evidence.
 async fn exact_provenance_lookup_reads_beyond_the_rooted_window() {
     use orch8_engine::continuity::build_provenance_entry_with_summary;
 
@@ -202,7 +203,7 @@ async fn exact_provenance_lookup_reads_beyond_the_rooted_window() {
             &owner,
             "package_identity",
             None,
-            &"a".repeat(64),
+            "a".repeat(64),
             previous,
             Utc::now(),
         );
@@ -295,7 +296,7 @@ async fn exact_provenance_lookup_reads_beyond_the_rooted_window() {
     assert_eq!(acknowledgement["previous_sha256"], latest.entry_sha256);
     assert_eq!(acknowledgement["kind"], "terminal_outcome");
     let entry: Value = client
-        .get(format!("{path}/entries/{}", entry_id))
+        .get(format!("{path}/entries/{entry_id}"))
         .header("X-Tenant-Id", tenant)
         .query(&[("tenant_id", tenant)])
         .send()
