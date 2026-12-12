@@ -47,6 +47,7 @@ backend_test!(async fn compatibility_writers_append_atomic_contiguous_routing_on
 
 backend_test!(async fn explicit_instance_tx_suppresses_bridge_duplicates_and_rollback_clears_marker(b) {
     let sequence=SequenceBuilder::new("explicit-events").build();b.storage.create_sequence(&sequence).await.unwrap();let instance=InstanceBuilder::for_sequence(&sequence).build();b.storage.create_instance(&instance).await.unwrap();
+    let instance = b.storage.get_instance(instance.id).await.unwrap().unwrap();
     let saved=output(instance.id);let mut context=instance.context.clone();context.data=json!({"secret":"inside-command"});
     let command=InstanceTx { instance_id:instance.id,tenant_id:instance.tenant_id.clone(),operation_id:Uuid::now_v7(),expect:TxExpectation::State(InstanceState::Scheduled),expected_updated_at:Some(instance.updated_at),claim_token:None,
         changes:vec![InstanceChange::Output(saved.clone()),InstanceChange::Context(context),InstanceChange::State { state:InstanceState::Paused,next_fire_at:None }],events:vec![(InstanceEventKind::OutputSaved,json!({"block_id":"step"})),(InstanceEventKind::StateChanged,json!({"to":"paused"}))] };

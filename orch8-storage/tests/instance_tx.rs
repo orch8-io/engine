@@ -16,6 +16,7 @@ backend_test!(async fn postgres_resume_supersession_preserves_a_concurrent_child
     let child=InstanceBuilder::for_sequence(&sequence).parent(parent.id).metadata(json!({"_parent_block_id":"step"})).build();
     b.storage.create_instance(&parent).await.unwrap();
     b.storage.create_instance(&child).await.unwrap();
+    let parent = b.storage.get_instance(parent.id).await.unwrap().unwrap();
     let mut editor=b.pg_pool().begin().await.unwrap();
     sqlx::query("SELECT id FROM task_instances WHERE id=$1 FOR UPDATE").bind(child.id.into_uuid()).fetch_one(&mut *editor).await.unwrap();
     let xid: i64=sqlx::query_scalar("SELECT txid_current()::bigint").fetch_one(&mut *editor).await.unwrap();
@@ -121,6 +122,7 @@ backend_test!(async fn resume_then_merge_preserves_new_run_and_context_on_every_
     instance.context.runtime.total_steps_executed=5;
     instance.context.data=json!({"old":true});
     b.storage.create_instance(&instance).await.unwrap();
+    let instance = b.storage.get_instance(instance.id).await.unwrap().unwrap();
     let mut context=instance.context.clone();
     context.runtime.run_id=Some("new-run".into());
     context.runtime.total_steps_executed=0;
@@ -168,6 +170,7 @@ backend_test!(async fn cancelled_resume_keeps_outputs_and_context_and_concurrent
         output: json!({"evidence":"keep"}), output_ref: None, output_size: 19, attempt: 0, created_at: Utc::now(),
     };
     b.storage.save_block_output(&output).await.unwrap();
+    let instance = b.storage.get_instance(instance.id).await.unwrap().unwrap();
     let command = InstanceTx {
         instance_id: instance.id, tenant_id: instance.tenant_id.clone(), operation_id: Uuid::now_v7(),
         expect: TxExpectation::State(InstanceState::Paused), expected_updated_at: Some(instance.updated_at), claim_token: None,
@@ -212,8 +215,11 @@ backend_test!(async fn version_expectation_observes_legacy_snapshot_writes(b) {
 backend_test!(async fn instance_tx_is_atomic_replayable_and_scoped(b) {
     let sequence = SequenceBuilder::new("tx-tenant").step("step", "noop").build();
     b.storage.create_sequence(&sequence).await.unwrap();
-    let instance = InstanceBuilder::for_sequence(&sequence).build();
+    let mut instance = InstanceBuilder::for_sequence(&sequence).build();
+    instance.updated_at = chrono::DateTime::from_timestamp(1_800_000_000, 123_456_789).unwrap();
     b.storage.create_instance(&instance).await.unwrap();
+    // Match the stored timestamp precision when constructing an exact guard.
+    let instance = b.storage.get_instance(instance.id).await.unwrap().unwrap();
     let command = InstanceTx {
         instance_id: instance.id,
         tenant_id: instance.tenant_id.clone(),
