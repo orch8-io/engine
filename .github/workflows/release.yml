@@ -257,7 +257,7 @@ jobs:
     name: Docker ${{ matrix.platform }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [build, rolling-postgres]
+    needs: [verify-assets, rolling-postgres]
     strategy:
       matrix:
         include:
@@ -541,7 +541,7 @@ jobs:
   xcframework:
     name: XCFramework
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     needs: [ios, bindings]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -575,6 +575,11 @@ jobs:
 
           cp LICENSE build/Orch8Mobile.xcframework/LICENSE
           ./scripts/check-xcframework.sh build/Orch8Mobile.xcframework
+
+      - name: Test release XCFramework on an iOS simulator
+        run: |
+          ditto build/Orch8Mobile.xcframework packages/swift/Orch8Mobile.xcframework
+          bash scripts/check-swift-simulator.sh
 
       - name: Package XCFramework
         run: |
@@ -692,17 +697,35 @@ jobs:
     with:
       version: ${{ github.ref_name }}
 
-  # -- GitHub Release --------------------------------------------------------
-  release:
-    name: GitHub Release
+  # -- Release publication ---------------------------------------------------
+  verify-assets:
+    name: Verify release assets
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [build, build-windows, docker-manifest, xcframework, aar, bindings-archive, node-native-musl]
+    permissions:
+      contents: read
+    needs: [build, build-windows, xcframework, aar, bindings-archive, node-native-musl]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: "{binaries-*,xcframework,aar,bindings-archive,node-native-musl-*}"
+          merge-multiple: true
+      - name: Check asset inventory and SHA-256 sidecars
+        run: python3 scripts/check-release-assets.py artifacts "$GITHUB_REF_NAME"
 
+  release:
+    name: GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [verify-assets, docker-manifest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
@@ -718,20 +741,8 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
-          files: |
-            artifacts/Cargo.lock.sha256
-            artifacts/orch8-*.tar.gz
-            artifacts/orch8-*.tar.gz.sha256
-            artifacts/orch8-*.zip
-            artifacts/orch8-*.zip.sha256
-            artifacts/Orch8Mobile-*.xcframework.zip
-            artifacts/Orch8Mobile-*.xcframework.zip.sha256
-            artifacts/orch8-mobile-*.aar
-            artifacts/orch8-mobile-*.aar.sha256
-            artifacts/orch8-bindings-*.zip
-            artifacts/orch8-bindings-*.zip.sha256
-            artifacts/Orch8KmpBridge-*.swift
-            artifacts/Orch8KmpBridge-*.swift.sha256
+          fail_on_unmatched_files: true
+          files: artifacts/*
 
   # -- Mobile package channels ----------------------------------------------
   # orch8-mobile-swift (SwiftPM), CocoaPods trunk, and orch8-io/maven

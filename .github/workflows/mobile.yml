@@ -12,6 +12,7 @@ on:
       - "orch8-publisher/**"
       - "packages/**"
       - "scripts/check-sdk-versions.sh"
+      - "scripts/check-swift-simulator.sh"
       - "scripts/check-kmp-apple-bridge.sh"
       - "scripts/check-kmp-native-host.sh"
       - "scripts/check-apple-bridge-lifecycle.sh"
@@ -37,6 +38,7 @@ on:
       - "orch8-publisher/**"
       - "packages/**"
       - "scripts/check-sdk-versions.sh"
+      - "scripts/check-swift-simulator.sh"
       - "scripts/check-kmp-apple-bridge.sh"
       - "scripts/check-kmp-native-host.sh"
       - "scripts/check-apple-bridge-lifecycle.sh"
@@ -461,23 +463,7 @@ jobs:
       # The package is iOS-only (binary XCFramework), so `swift test` on the
       # macOS host cannot link it: run the tests on an iOS simulator.
       - name: Test on an iOS simulator
-        working-directory: packages/swift
-        env:
-          ORCH8_MOBILE_LOCAL_XCFRAMEWORK: "1"
-        run: |
-          UDID="$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          devs = json.load(sys.stdin)["devices"]
-          for runtime, items in sorted(devs.items(), reverse=True):
-              if "iOS" not in runtime:
-                  continue
-              for d in items:
-                  if d["name"].startswith("iPhone") and d["isAvailable"]:
-                      print(d["udid"]); sys.exit(0)
-          sys.exit("no iPhone simulator available")
-          ')"
-          xcodebuild test -scheme Orch8Mobile -destination "platform=iOS Simulator,id=${UDID}" \
-            SWIFT_STRICT_CONCURRENCY=complete SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+        run: bash scripts/check-swift-simulator.sh
 
   flutter-tests:
     name: Flutter analyze and test

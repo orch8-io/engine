@@ -10,14 +10,29 @@ final class AsyncTokenProviderTests: XCTestCase {
         }
     }
 
-    func testServesInitialTokenAndRefreshesThroughTheClosure() throws {
+    private func refreshOnHostQueue(_ provider: AsyncTokenProvider) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            // The UniFFI callback blocks a host thread while the Swift fetch runs.
+            DispatchQueue.global().async {
+                continuation.resume(with: Result { try provider.refreshToken() })
+            }
+        }
+    }
+
+    func testServesInitialTokenAndRefreshesThroughTheClosure() async throws {
         let tokens = Tokens()
         let provider = AsyncTokenProvider(initialToken: "dst_first", timeout: 30, budget: TokenFetchBudget(capacity: 2)) { try await tokens.pop() }
         XCTAssertEqual(provider.currentToken(), "dst_first")
-        XCTAssertEqual(try provider.refreshToken(), "dst_second")
+        let refreshed = try await refreshOnHostQueue(provider)
+        XCTAssertEqual(refreshed, "dst_second")
         XCTAssertEqual(provider.currentToken(), "dst_second")
         // The closure throws: the refresh fails and the cached token stays.
-        XCTAssertThrowsError(try provider.refreshToken())
+        do {
+            _ = try await refreshOnHostQueue(provider)
+            XCTFail("a failed fetch must not return a token")
+        } catch MobileError.Engine(let detail) {
+            XCTAssertEqual(detail, "token provider failed")
+        }
         XCTAssertEqual(provider.currentToken(), "dst_second")
     }
 
