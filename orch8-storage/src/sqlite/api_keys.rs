@@ -99,10 +99,10 @@ pub(super) async fn inventory_page(
     limit: u32,
 ) -> Result<Vec<ApiKeyMetadata>, StorageError> {
     let rows: Vec<ApiKeyMetadataRow> = sqlx::query_as(
-        r#"SELECT id, tenant_id, name, capabilities_json, created_at, last_used_at, expires_at, revoked
+        r"SELECT id, tenant_id, name, capabilities_json, created_at, last_used_at, expires_at, revoked
            FROM api_keys WHERE tenant_id = ?1 AND id COLLATE BINARY >= COALESCE(?2, '')
             AND (?2 IS NULL OR id COLLATE BINARY <> ?2)
-          ORDER BY id COLLATE BINARY LIMIT ?3"#,
+          ORDER BY id COLLATE BINARY LIMIT ?3",
     )
     .bind(tenant_id.as_str())
     .bind(after)
