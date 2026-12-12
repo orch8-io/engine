@@ -179,52 +179,10 @@ jobs:
             orch8-*.tar.gz.sha256
 
   build-windows:
-    name: Build x86_64-pc-windows-msvc
-    runs-on: windows-latest
-    timeout-minutes: 45
     needs: [verify]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
-        with:
-          toolchain: "1.97.0"
-          targets: x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
-        with:
-          key: x86_64-pc-windows-msvc
-      - name: Install protoc
-        shell: pwsh
-        run: choco install protoc --no-progress -y
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: dashboard/package-lock.json
-      - name: Build dashboard
-        working-directory: dashboard
-        run: npm ci --no-audit --no-fund && npm run build
-      - name: Build
-        run: cargo build --locked --release --target x86_64-pc-windows-msvc --bin orch8-server --bin orch8
-      - name: Package
-        shell: pwsh
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $target = "x86_64-pc-windows-msvc"
-          $dir = "orch8-$tag-$target"
-          New-Item -ItemType Directory $dir | Out-Null
-          Copy-Item "target/$target/release/orch8-server.exe" $dir
-          Copy-Item "target/$target/release/orch8.exe" $dir
-          Copy-Item LICENSE $dir
-          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
-          $hash = (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $dir.zip" | Set-Content "$dir.zip.sha256"
-      - name: Upload artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: binaries-x86_64-pc-windows-msvc
-          path: |
-            orch8-*.zip
-            orch8-*.zip.sha256
+    uses: ./.github/workflows/windows-distribution.yml
+    with:
+      tag: ${{ github.ref_name }}
 
   # -- Docker image (uses pre-built binaries, no QEMU compilation) -----------
   rolling-postgres:

@@ -164,6 +164,9 @@ jobs:
           python -m pip install 'mypy==1.19.1'
           python -m mypy --strict packages/python-native/tests/typing/embedded_api.py
 
+  build-windows:
+    uses: ./.github/workflows/windows-distribution.yml
+
   test:
     name: Unit Tests
     runs-on: ubuntu-24.04
