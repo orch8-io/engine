@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to wake schedulers. List flat-workflow approvals when their step is active.
 - Share completion and failure policy across HTTP and gRPC workers. Preserve
   checkpoint and receipt identity through retries and reject stale leases.
+- Release native SQLite ownership after a failed initialization so an immediate
+  retry can reopen the database.
 - Add capability-specific storage interfaces and deprecate legacy gRPC
   management RPCs while retaining their wire definitions.
 
