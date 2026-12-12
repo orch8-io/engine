@@ -1,7 +1,8 @@
 //! Portable recovery publishes identity, outcomes and policy in one transaction.
 use chrono::Utc;
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::{
-    ContinuityStore as _, StorageBackend,
+    StorageBackend,
     portable_effects::CapsuleEffectImport,
     restore::InstanceSnapshot,
     testing::{
@@ -118,15 +119,19 @@ async fn import(
     storage: &dyn StorageBackend,
     f: &Fixture,
 ) -> Result<InstanceId, orch8_types::error::StorageError> {
-    storage
-        .import_capsule_recovery(
-            f.capsule,
-            f.runtime,
-            &f.snapshot,
-            &f.checkpoint,
-            Some(&f.effects),
-        )
-        .await
+    async {
+        storage
+            .continuity()?
+            .import_capsule_recovery(
+                f.capsule,
+                f.runtime,
+                &f.snapshot,
+                &f.checkpoint,
+                Some(&f.effects),
+            )
+            .await
+    }
+    .await
 }
 fn other_candidate(f: &Fixture) -> Fixture {
     let mut next = f.clone();
@@ -174,10 +179,14 @@ async fn advance_receipt(storage: &dyn StorageBackend, f: &Fixture) -> EffectRec
             receipt.provider_receipt_id = Some("provider-confirmed".into());
         }
         assert!(
-            storage
-                .cas_effect_receipt(&receipt.tenant_id, receipt.id, previous, &receipt)
-                .await
-                .unwrap()
+            async {
+                storage
+                    .continuity()?
+                    .cas_effect_receipt(&receipt.tenant_id, receipt.id, previous, &receipt)
+                    .await
+            }
+            .await
+            .unwrap()
         );
     }
     receipt
@@ -230,13 +239,13 @@ orch8_storage::backend_test!(async fn invalid_portable_evidence_never_publishes_
 orch8_storage::backend_test!(async fn redelivery_preserves_advanced_outcomes_and_rejects_digest_or_schema_conflicts(b) {
     let f=fixture(b.storage.as_ref()).await;let id=import(b.storage.as_ref(),&f).await.unwrap();
     let advanced=advance_receipt(b.storage.as_ref(),&f).await;
-    let owner=b.storage.get_continuity_execution(&f.effects.source.tenant_id,f.effects.source.continuity_id).await.unwrap().unwrap();
+    let owner=async { b.storage.continuity()?.get_continuity_execution(&f.effects.source.tenant_id,f.effects.source.continuity_id).await }.await.unwrap().unwrap();
     let accepted=ContinuityExecution{current_instance_id:id,owner_runtime_id:f.runtime,epoch:owner.epoch.checked_next().unwrap(),state:OwnershipState::Owned,updated_at:Utc::now(),..owner.clone()};
-    assert!(b.storage.cas_continuity_owner(&owner.tenant_id,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&accepted).await.unwrap());
+    assert!(async { b.storage.continuity()?.cas_continuity_owner(&owner.tenant_id,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&accepted).await }.await.unwrap());
     let mut replay=other_candidate(&f);assert_eq!(import(b.storage.as_ref(),&replay).await.unwrap(),id);
-    assert_eq!(b.storage.get_effect_receipt(&advanced.tenant_id,advanced.id).await.unwrap().unwrap(),advanced);
+    assert_eq!(async { b.storage.continuity()?.get_effect_receipt(&advanced.tenant_id,advanced.id).await }.await.unwrap().unwrap(),advanced);
     replay.effects.manifest_sha256="b".repeat(64);assert!(import(b.storage.as_ref(),&replay).await.is_err());
-    assert!(b.storage.import_capsule_snapshot(f.capsule,f.runtime,&replay.snapshot,&replay.checkpoint).await.is_err(),"legacy import must not bypass a 1.2 recovery proof");
+    assert!(async { b.storage.continuity()?.import_capsule_snapshot(f.capsule,f.runtime,&replay.snapshot,&replay.checkpoint).await }.await.is_err(),"legacy import must not bypass a 1.2 recovery proof");
     assert!(b.storage.get_instance(replay.snapshot.instance.id).await.unwrap().is_none());
     assert_eq!(count(&b,"task_instances").await,1);assert_eq!(count(&b,"capsule_effect_imports").await,1);
 });
@@ -251,11 +260,11 @@ orch8_storage::backend_test!(async fn concurrent_imports_publish_one_complete_de
 
 orch8_storage::backend_test!(async fn existing_advanced_origin_evidence_is_preserved_but_substitution_rolls_back(b) {
     let mut f=fixture(b.storage.as_ref()).await;
-    b.storage.create_continuity_execution(&f.effects.source).await.unwrap();b.storage.create_effect_receipt(&f.effects.state.receipts[0]).await.unwrap();
+    async { b.storage.continuity()?.create_continuity_execution(&f.effects.source).await }.await.unwrap();async { b.storage.continuity()?.create_effect_receipt(&f.effects.state.receipts[0]).await }.await.unwrap();
     let advanced=advance_receipt(b.storage.as_ref(),&f).await;
     f.effects.state.receipts[0].updated_at=advanced.updated_at+chrono::Duration::days(1);
     import(b.storage.as_ref(),&f).await.unwrap();
-    assert_eq!(b.storage.get_effect_receipt(&advanced.tenant_id,advanced.id).await.unwrap().unwrap(),advanced);
+    assert_eq!(async { b.storage.continuity()?.get_effect_receipt(&advanced.tenant_id,advanced.id).await }.await.unwrap().unwrap(),advanced);
     let mut changed=other_candidate(&f);changed.capsule=CapsuleId::new();changed.effects.manifest.capsule_id=changed.capsule;changed.effects.state.receipts[0].request_sha256="substituted".into();
     assert!(import(b.storage.as_ref(),&changed).await.is_err());assert!(b.storage.get_instance(changed.snapshot.instance.id).await.unwrap().is_none());
     assert_eq!(count(&b,"task_instances").await,1);assert_eq!(count(&b,"capsule_effect_imports").await,1);
@@ -264,46 +273,46 @@ orch8_storage::backend_test!(async fn existing_advanced_origin_evidence_is_prese
 orch8_storage::backend_test!(async fn foreign_receipt_identity_collision_cannot_cross_tenant_boundaries(b) {
     let f=fixture(b.storage.as_ref()).await;
     let mut foreign=f.effects.source.clone();foreign.tenant_id=TenantId::unchecked("foreign");foreign.continuity_id=ContinuityId::new();foreign.current_instance_id=InstanceId::new();
-    b.storage.create_continuity_execution(&foreign).await.unwrap();
+    async { b.storage.continuity()?.create_continuity_execution(&foreign).await }.await.unwrap();
     let mut receipt=f.effects.state.receipts[0].clone();receipt.tenant_id=foreign.tenant_id.clone();receipt.continuity_id=foreign.continuity_id;receipt.instance_id=foreign.current_instance_id;
-    b.storage.create_effect_receipt(&receipt).await.unwrap();
+    async { b.storage.continuity()?.create_effect_receipt(&receipt).await }.await.unwrap();
     assert!(import(b.storage.as_ref(),&f).await.is_err());assert!(b.storage.get_instance(f.snapshot.instance.id).await.unwrap().is_none());
-    assert_eq!(b.storage.get_effect_receipt(&foreign.tenant_id,receipt.id).await.unwrap().unwrap(),receipt);
-    assert!(b.storage.get_continuity_execution(&f.effects.source.tenant_id,f.effects.source.continuity_id).await.unwrap().is_none());
+    assert_eq!(async { b.storage.continuity()?.get_effect_receipt(&foreign.tenant_id,receipt.id).await }.await.unwrap().unwrap(),receipt);
+    assert!(async { b.storage.continuity()?.get_continuity_execution(&f.effects.source.tenant_id,f.effects.source.continuity_id).await }.await.unwrap().is_none());
     assert_eq!(count(&b,"capsule_effect_imports").await,0);
 });
 
 orch8_storage::backend_test!(async fn conflicting_local_policy_or_target_namespace_is_rejected_atomically(b) {
     let f=fixture(b.storage.as_ref()).await;
     let mut local=f.effects.state.commit_guards[0].clone();local.rule=InvariantRule::EffectAtMostOnce{kind:EffectKind::Http};
-    b.storage.create_workflow_invariant(&local).await.unwrap();
+    async { b.storage.invariants()?.create_workflow_invariant(&local).await }.await.unwrap();
     assert!(import(b.storage.as_ref(),&f).await.is_err());assert!(b.storage.get_instance(f.snapshot.instance.id).await.unwrap().is_none());
     assert_eq!(count(&b,"capsule_effect_imports").await,0);assert_eq!(count(&b,"effect_receipts").await,0);
     let mut other=other_candidate(&f);other.effects.state.commit_guards.clear();other.capsule=CapsuleId::new();other.effects.manifest.capsule_id=other.capsule;
-    b.storage.create_continuity_execution(&other.effects.source).await.unwrap();
+    async { b.storage.continuity()?.create_continuity_execution(&other.effects.source).await }.await.unwrap();
     let conflicting=ContinuityExecution{continuity_id:ContinuityId::new(),current_instance_id:other.snapshot.instance.id,..other.effects.source.clone()};
-    b.storage.create_continuity_execution(&conflicting).await.unwrap();
+    async { b.storage.continuity()?.create_continuity_execution(&conflicting).await }.await.unwrap();
     assert!(import(b.storage.as_ref(),&other).await.is_err());assert!(b.storage.get_instance(other.snapshot.instance.id).await.unwrap().is_none());assert_eq!(count(&b,"capsule_effect_imports").await,0);
 });
 
 orch8_storage::backend_test!(async fn outcome_merge_preserves_resolution_and_refuses_incomparable_or_conflicting_receipts(b) {
     for case in 0..4 {
         let mut f=fixture(b.storage.as_ref()).await;
-        b.storage.create_continuity_execution(&f.effects.source).await.unwrap();
+        async { b.storage.continuity()?.create_continuity_execution(&f.effects.source).await }.await.unwrap();
         let mut existing=f.effects.state.receipts[0].clone();
         existing.state=if case==0 {EffectState::Prepared} else {EffectState::Committed};
         if case>=2 {existing.provider_receipt_id=Some("known-provider".into());}
-        b.storage.create_effect_receipt(&existing).await.unwrap();
+        async { b.storage.continuity()?.create_effect_receipt(&existing).await }.await.unwrap();
         let incoming=&mut f.effects.state.receipts[0];
         incoming.state=if case==2 {EffectState::Verified} else {EffectState::Committed};
         incoming.provider_receipt_id=Some(if case==3 {"substituted-provider"} else {"known-provider"}.into());
         let result=import(b.storage.as_ref(),&f).await;
         if case<2 {
-            result.unwrap();let stored=b.storage.get_effect_receipt(&existing.tenant_id,existing.id).await.unwrap().unwrap();
+            result.unwrap();let stored=async { b.storage.continuity()?.get_effect_receipt(&existing.tenant_id,existing.id).await }.await.unwrap().unwrap();
             assert_eq!(stored.state,EffectState::Committed);assert_eq!(stored.provider_receipt_id.as_deref(),Some("known-provider"));assert_eq!(stored.instance_id,existing.instance_id);
         } else {
             assert!(result.is_err());assert!(b.storage.get_instance(f.snapshot.instance.id).await.unwrap().is_none());
-            assert_eq!(b.storage.get_effect_receipt(&existing.tenant_id,existing.id).await.unwrap().unwrap(),existing);
+            assert_eq!(async { b.storage.continuity()?.get_effect_receipt(&existing.tenant_id,existing.id).await }.await.unwrap().unwrap(),existing);
         }
     }
 });
@@ -417,19 +426,25 @@ async fn sqlite_reopen_preserves_import_proof_aliases_and_frozen_guards() {
     let mut accepted = f.effects.source.clone();
     accepted.current_instance_id = imported;
     accepted.epoch = accepted.epoch.checked_next().unwrap();
-    let (bindings, resets) = store.export_effect_attempts(&accepted).await.unwrap();
-    assert_eq!(bindings, f.effects.state.active_attempts);
-    assert_eq!(resets, f.effects.state.reset_blocks);
-    let guards = store
-        .load_effect_guards(
-            &accepted.tenant_id,
-            accepted.continuity_id,
-            f.snapshot.instance.sequence_id,
-            1,
-            None,
-        )
+    let (bindings, resets) = async { store.continuity()?.export_effect_attempts(&accepted).await }
         .await
         .unwrap();
+    assert_eq!(bindings, f.effects.state.active_attempts);
+    assert_eq!(resets, f.effects.state.reset_blocks);
+    let guards = async {
+        store
+            .continuity()?
+            .load_effect_guards(
+                &accepted.tenant_id,
+                accepted.continuity_id,
+                f.snapshot.instance.sequence_id,
+                1,
+                None,
+            )
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(guards, f.effects.state.commit_guards);
     let mut changed = f.clone();
     changed.effects.manifest_sha256 = "b".repeat(64);
@@ -469,22 +484,26 @@ async fn activate(
     storage: &dyn StorageBackend,
     f: &Fixture,
 ) -> Result<(), orch8_types::error::StorageError> {
-    storage
-        .activate_capsule_import(
-            &f.effects.source.tenant_id,
-            f.capsule,
-            f.runtime,
-            f.snapshot.instance.id,
-            Utc::now(),
-        )
-        .await
+    async {
+        storage
+            .continuity()?
+            .activate_capsule_import(
+                &f.effects.source.tenant_id,
+                f.capsule,
+                f.runtime,
+                f.snapshot.instance.id,
+                Utc::now(),
+            )
+            .await
+    }
+    .await
 }
 
 orch8_storage::backend_test!(async fn activation_refuses_persisted_source_identity_reuse(b) {
     let f = fixture(b.storage.as_ref()).await;
     import(b.storage.as_ref(), &f).await.unwrap();
     let tenant = &f.effects.source.tenant_id;
-    let before = b.storage.get_continuity_execution(tenant, f.effects.source.continuity_id).await.unwrap().unwrap();
+    let before = async { b.storage.continuity()?.get_continuity_execution(tenant, f.effects.source.continuity_id).await }.await.unwrap().unwrap();
     // Simulate a capsule persisted by admission code that allowed source UUID
     // reuse. Activation must independently fence such legacy recovery state.
     let mut manifest = f.effects.manifest.clone();
@@ -503,9 +522,9 @@ orch8_storage::backend_test!(async fn activation_refuses_persisted_source_identi
         }
     }
     assert!(activate(b.storage.as_ref(), &f).await.is_err());
-    assert_eq!(b.storage.get_continuity_execution(tenant, before.continuity_id).await.unwrap().unwrap(), before);
+    assert_eq!(async { b.storage.continuity()?.get_continuity_execution(tenant, before.continuity_id).await }.await.unwrap().unwrap(), before);
     assert_eq!(b.storage.get_instance(f.snapshot.instance.id).await.unwrap().unwrap().state, InstanceState::Paused);
-    assert_eq!(b.storage.list_continuity_locations(tenant, before.continuity_id, 100).await.unwrap().len(), 1);
+    assert_eq!(async { b.storage.continuity()?.list_continuity_locations(tenant, before.continuity_id, 100).await }.await.unwrap().len(), 1);
 });
 
 orch8_storage::backend_test!(async fn activation_retries_preserve_progress_claims_and_completed_ownership(b) {
@@ -524,27 +543,27 @@ orch8_storage::backend_test!(async fn activation_retries_preserve_progress_claim
         activate(b.storage.as_ref(),&f).await.unwrap();
         assert_eq!(serde_json::to_value(&before).unwrap(),serde_json::to_value(b.storage.get_instance(id).await.unwrap().unwrap()).unwrap(),"retry changed {state}");
     }
-    let owner=b.storage.get_continuity_execution(tenant,f.effects.source.continuity_id).await.unwrap().unwrap();
+    let owner=async { b.storage.continuity()?.get_continuity_execution(tenant,f.effects.source.continuity_id).await }.await.unwrap().unwrap();
     let mut completed=owner.clone();completed.state=OwnershipState::Completed;
-    assert!(b.storage.cas_continuity_owner(tenant,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&completed).await.unwrap());
+    assert!(async { b.storage.continuity()?.cas_continuity_owner(tenant,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&completed).await }.await.unwrap());
     activate(b.storage.as_ref(),&f).await.unwrap();
-    assert_eq!(b.storage.get_continuity_execution(tenant,owner.continuity_id).await.unwrap().unwrap(),completed);
-    assert_eq!(b.storage.list_continuity_locations(tenant,owner.continuity_id,100).await.unwrap().len(),2);
+    assert_eq!(async { b.storage.continuity()?.get_continuity_execution(tenant,owner.continuity_id).await }.await.unwrap().unwrap(),completed);
+    assert_eq!(async { b.storage.continuity()?.list_continuity_locations(tenant,owner.continuity_id,100).await }.await.unwrap().len(),2);
 });
 
 orch8_storage::backend_test!(async fn activation_schedule_failure_rolls_back_ownership_and_location(b) {
     let f=fixture(b.storage.as_ref()).await;import(b.storage.as_ref(),&f).await.unwrap();
     let tenant=&f.effects.source.tenant_id;
-    let owner=b.storage.get_continuity_execution(tenant,f.effects.source.continuity_id).await.unwrap().unwrap();
+    let owner=async { b.storage.continuity()?.get_continuity_execution(tenant,f.effects.source.continuity_id).await }.await.unwrap().unwrap();
     match &b.raw {
         RawPool::Sqlite(pool)=>{sqlx::query("CREATE TRIGGER fail_capsule_schedule BEFORE UPDATE OF state ON task_instances WHEN NEW.state='scheduled' BEGIN SELECT RAISE(ABORT,'injected schedule failure'); END").execute(pool).await.unwrap();}
         #[cfg(feature="postgres")]
         RawPool::Postgres(pool)=>{sqlx::raw_sql("CREATE FUNCTION fail_capsule_schedule() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.state::text='scheduled' THEN RAISE EXCEPTION 'injected schedule failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_capsule_schedule BEFORE UPDATE OF state ON task_instances FOR EACH ROW EXECUTE FUNCTION fail_capsule_schedule();").execute(pool).await.unwrap();}
     }
     assert!(activate(b.storage.as_ref(),&f).await.is_err());
-    assert_eq!(b.storage.get_continuity_execution(tenant,owner.continuity_id).await.unwrap().unwrap(),owner);
+    assert_eq!(async { b.storage.continuity()?.get_continuity_execution(tenant,owner.continuity_id).await }.await.unwrap().unwrap(),owner);
     assert_eq!(b.storage.get_instance(f.snapshot.instance.id).await.unwrap().unwrap().state,InstanceState::Paused);
-    assert_eq!(b.storage.list_continuity_locations(tenant,owner.continuity_id,100).await.unwrap().len(),1);
+    assert_eq!(async { b.storage.continuity()?.list_continuity_locations(tenant,owner.continuity_id,100).await }.await.unwrap().len(),1);
     match &b.raw {
         RawPool::Sqlite(pool)=>{sqlx::query("DROP TRIGGER fail_capsule_schedule").execute(pool).await.unwrap();}
         #[cfg(feature="postgres")]
@@ -556,28 +575,28 @@ orch8_storage::backend_test!(async fn activation_schedule_failure_rolls_back_own
 orch8_storage::backend_test!(async fn concurrent_capsule_activation_accepts_once_without_rescheduling(b) {
     let f=fixture(b.storage.as_ref()).await;import(b.storage.as_ref(),&f).await.unwrap();
     let tasks=(0..16).map(|n| {let storage=b.storage.clone();let f=f.clone();tokio::spawn(async move {
-        storage.activate_capsule_import(&f.effects.source.tenant_id,f.capsule,f.runtime,f.snapshot.instance.id,Utc::now()+chrono::Duration::seconds(n)).await.unwrap();
+        async { storage.continuity()?.activate_capsule_import(&f.effects.source.tenant_id,f.capsule,f.runtime,f.snapshot.instance.id,Utc::now()+chrono::Duration::seconds(n)).await }.await.unwrap();
     })}).collect::<Vec<_>>();
     for task in tasks {task.await.unwrap();}
-    let owner=b.storage.get_continuity_execution(&f.effects.source.tenant_id,f.effects.source.continuity_id).await.unwrap().unwrap();
+    let owner=async { b.storage.continuity()?.get_continuity_execution(&f.effects.source.tenant_id,f.effects.source.continuity_id).await }.await.unwrap().unwrap();
     let instance=b.storage.get_instance(f.snapshot.instance.id).await.unwrap().unwrap();
     assert_eq!(owner.epoch,f.effects.source.epoch.checked_next().unwrap());
     assert_eq!(owner.owner_runtime_id,f.runtime);assert_eq!(owner.state,OwnershipState::Owned);
     assert_eq!(instance.state,InstanceState::Scheduled);assert_eq!(instance.next_fire_at,Some(instance.updated_at));
     // PostgreSQL stores microseconds in SQL while the JSON owner retains nanos.
     assert_eq!(instance.updated_at.timestamp_micros(),owner.updated_at.timestamp_micros());
-    assert_eq!(b.storage.list_continuity_locations(&owner.tenant_id,owner.continuity_id,100).await.unwrap().len(),2);
+    assert_eq!(async { b.storage.continuity()?.list_continuity_locations(&owner.tenant_id,owner.continuity_id,100).await }.await.unwrap().len(),2);
 });
 
 orch8_storage::backend_test!(async fn activation_refuses_wrong_scope_missing_proof_and_pending_running_instance(b) {
     let f=fixture(b.storage.as_ref()).await;import(b.storage.as_ref(),&f).await.unwrap();
     let tenant=&f.effects.source.tenant_id;let id=f.snapshot.instance.id;
     for (t,c,r,i) in [(TenantId::unchecked("foreign"),f.capsule,f.runtime,id),(tenant.clone(),CapsuleId::new(),f.runtime,id),(tenant.clone(),f.capsule,RuntimeId::new(),id),(tenant.clone(),f.capsule,f.runtime,InstanceId::new())] {
-        assert!(b.storage.activate_capsule_import(&t,c,r,i,Utc::now()).await.is_err());
+        assert!(async { b.storage.continuity()?.activate_capsule_import(&t,c,r,i,Utc::now()).await }.await.is_err());
     }
     b.storage.update_instance_state(id,InstanceState::Running,None).await.unwrap();
     assert!(activate(b.storage.as_ref(),&f).await.is_err());
-    let owner=b.storage.get_continuity_execution(tenant,f.effects.source.continuity_id).await.unwrap().unwrap();
+    let owner=async { b.storage.continuity()?.get_continuity_execution(tenant,f.effects.source.continuity_id).await }.await.unwrap().unwrap();
     assert_eq!(owner.state,OwnershipState::Transferring);assert_eq!(owner.epoch,f.effects.source.epoch);
     b.storage.update_instance_state(id,InstanceState::Paused,None).await.unwrap();
     match &b.raw {
@@ -592,14 +611,14 @@ orch8_storage::backend_test!(async fn activation_refuses_wrong_scope_missing_pro
 orch8_storage::backend_test!(async fn old_activation_cannot_reverse_a_subsequent_ownership_transfer(b) {
     let f=fixture(b.storage.as_ref()).await;import(b.storage.as_ref(),&f).await.unwrap();activate(b.storage.as_ref(),&f).await.unwrap();
     let tenant=&f.effects.source.tenant_id;
-    let current=b.storage.get_continuity_execution(tenant,f.effects.source.continuity_id).await.unwrap().unwrap();
+    let current=async { b.storage.continuity()?.get_continuity_execution(tenant,f.effects.source.continuity_id).await }.await.unwrap().unwrap();
     let mut transferring=current.clone();transferring.state=OwnershipState::Transferring;
-    assert!(b.storage.cas_continuity_owner(tenant,current.continuity_id,current.epoch,current.owner_runtime_id,&transferring).await.unwrap());
+    assert!(async { b.storage.continuity()?.cas_continuity_owner(tenant,current.continuity_id,current.epoch,current.owner_runtime_id,&transferring).await }.await.unwrap());
     assert!(activate(b.storage.as_ref(),&f).await.is_err());
     let next=ContinuityExecution {epoch:current.epoch.checked_next().unwrap(),owner_runtime_id:RuntimeId::new(),state:OwnershipState::Owned,..transferring.clone()};
-    assert!(b.storage.cas_continuity_owner(tenant,current.continuity_id,current.epoch,current.owner_runtime_id,&next).await.unwrap());
+    assert!(async { b.storage.continuity()?.cas_continuity_owner(tenant,current.continuity_id,current.epoch,current.owner_runtime_id,&next).await }.await.unwrap());
     assert!(activate(b.storage.as_ref(),&f).await.is_err());
-    assert_eq!(b.storage.get_continuity_execution(tenant,current.continuity_id).await.unwrap().unwrap(),next);
+    assert_eq!(async { b.storage.continuity()?.get_continuity_execution(tenant,current.continuity_id).await }.await.unwrap().unwrap(),next);
 });
 
 #[tokio::test]
@@ -616,12 +635,18 @@ async fn activation_never_schedules_a_registered_account_without_catalog_admissi
             .await
             .unwrap();
         assert!(activate(b.storage.as_ref(), &f).await.is_err());
-        let owner = b
-            .storage
-            .get_continuity_execution(&f.effects.source.tenant_id, f.effects.source.continuity_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let owner = async {
+            b.storage
+                .continuity()?
+                .get_continuity_execution(
+                    &f.effects.source.tenant_id,
+                    f.effects.source.continuity_id,
+                )
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(owner.state, OwnershipState::Transferring);
         assert_eq!(owner.epoch, f.effects.source.epoch);
         assert_eq!(
@@ -648,8 +673,8 @@ orch8_storage::backend_test!(async fn lost_activation_acknowledgement_does_not_r
     let before=b.storage.get_instance(f.snapshot.instance.id).await.unwrap().unwrap();
     activate(storage.as_ref(),&f).await.unwrap();
     assert_eq!(serde_json::to_value(&before).unwrap(),serde_json::to_value(b.storage.get_instance(before.id).await.unwrap().unwrap()).unwrap());
-    let owner=b.storage.get_continuity_execution(&f.effects.source.tenant_id,f.effects.source.continuity_id).await.unwrap().unwrap();
+    let owner=async { b.storage.continuity()?.get_continuity_execution(&f.effects.source.tenant_id,f.effects.source.continuity_id).await }.await.unwrap().unwrap();
     assert_eq!(owner.epoch,f.effects.source.epoch.checked_next().unwrap());
     assert_eq!(owner.owner_runtime_id,f.runtime);
-    assert_eq!(b.storage.list_continuity_locations(&owner.tenant_id,owner.continuity_id,100).await.unwrap().len(),2);
+    assert_eq!(async { b.storage.continuity()?.list_continuity_locations(&owner.tenant_id,owner.continuity_id,100).await }.await.unwrap().len(),2);
 });

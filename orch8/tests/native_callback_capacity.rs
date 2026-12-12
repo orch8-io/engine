@@ -1,11 +1,12 @@
 //! Logical step timeouts must not return physical foreign-call admission.
+use orch8_storage::OptionalCapabilities as _;
 #[allow(dead_code)]
 #[path = "../../packages/native-common/durable.rs"]
 mod durable;
 #[path = "../../packages/native-common/runtime.rs"]
 mod host_runtime;
 
-use orch8_storage::{ContinuityStore, InstanceStore};
+use orch8_storage::InstanceStore;
 use orch8_types::{continuity::EffectState, ids::TenantId};
 use serde_json::{Value, json};
 use std::{
@@ -236,10 +237,14 @@ async fn timeout_keeps_capacity_and_excess_work_preserves_its_prepared_attempt()
                 !instance.state.is_terminal(),
                 "excess work must stay deferred"
             );
-            let receipts = reader
-                .list_instance_effect_receipts(&TenantId::new("default").unwrap(), id, 8)
-                .await
-                .unwrap();
+            let receipts = async {
+                reader
+                    .continuity()?
+                    .list_instance_effect_receipts(&TenantId::new("default").unwrap(), id, 8)
+                    .await
+            }
+            .await
+            .unwrap();
             if instance.state == orch8::InstanceState::Scheduled && receipts.len() == 1 {
                 break receipts;
             }
@@ -262,10 +267,14 @@ async fn timeout_keeps_capacity_and_excess_work_preserves_its_prepared_attempt()
     )
     .unwrap();
     assert_eq!(result["state"], "completed");
-    let after = reader
-        .list_instance_effect_receipts(&TenantId::new("default").unwrap(), id, 8)
-        .await
-        .unwrap();
+    let after = async {
+        reader
+            .continuity()?
+            .list_instance_effect_receipts(&TenantId::new("default").unwrap(), id, 8)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].id, before[0].id);
     assert_eq!(after[0].attempt, before[0].attempt);

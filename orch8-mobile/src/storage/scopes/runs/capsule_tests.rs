@@ -9,9 +9,10 @@ use orch8_engine::capsule::{
     CapsuleExportRequest, CapsuleServiceError, export_paused_capsule_manifest,
     export_paused_capsule_manifest_with_mobile_access,
 };
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::{
-    ContinuityStore, InstanceStore, MobileInstanceAccess, ResourceStore, StorageBackend,
-    artifacts::ObjectArtifactStore, sqlite::SqliteStorage, testing::faulty::FaultStorage,
+    InstanceStore, MobileInstanceAccess, StorageBackend, artifacts::ObjectArtifactStore,
+    sqlite::SqliteStorage, testing::faulty::FaultStorage,
 };
 use orch8_types::{
     checkpoint::Checkpoint,
@@ -57,15 +58,19 @@ async fn fixture_in(
         .update_instance_state(instance.id, InstanceState::Paused, None)
         .await
         .unwrap();
-    sqlite
-        .save_checkpoint(&Checkpoint {
-            id: uuid::Uuid::now_v7(),
-            instance_id: instance.id,
-            checkpoint_data: serde_json::json!({"completed_blocks":[]}),
-            created_at: Utc::now(),
-        })
-        .await
-        .unwrap();
+    async {
+        sqlite
+            .resources()?
+            .save_checkpoint(&Checkpoint {
+                id: uuid::Uuid::now_v7(),
+                instance_id: instance.id,
+                checkpoint_data: serde_json::json!({"completed_blocks":[]}),
+                created_at: Utc::now(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let owner = ContinuityExecution {
         continuity_id: ContinuityId::new(),
         tenant_id: instance.tenant_id,
@@ -75,7 +80,14 @@ async fn fixture_in(
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    sqlite.create_continuity_execution(&owner).await.unwrap();
+    async {
+        sqlite
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
     let request = CapsuleExportRequest {
         continuity: owner,
         destination_runtime_id: Some(RuntimeId::new()),
@@ -152,14 +164,18 @@ async fn scoped_capture_requires_the_exact_current_account_and_catalog() {
         .unwrap();
     assert_eq!(count, 0);
     assert_eq!(
-        f.sqlite
-            .get_continuity_execution(
-                &f.request.continuity.tenant_id,
-                f.request.continuity.continuity_id
-            )
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            f.sqlite
+                .continuity()?
+                .get_continuity_execution(
+                    &f.request.continuity.tenant_id,
+                    f.request.continuity.continuity_id,
+                )
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         f.request.continuity
     );
     let manifest = export(f.sqlite.as_ref(), f.request.clone(), &f.access)
@@ -198,11 +214,15 @@ async fn retirement_winning_before_capture_creates_no_cut_or_artifact() {
         .unwrap();
     assert_eq!(count, 0);
     assert!(
-        f.sqlite
-            .list_artifacts(f.request.continuity.current_instance_id)
-            .await
-            .unwrap()
-            .is_empty()
+        async {
+            f.sqlite
+                .resources()?
+                .list_artifacts(f.request.continuity.current_instance_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_empty()
     );
 }
 async fn retire_during_publication(cancel: bool) {
@@ -239,11 +259,15 @@ async fn retire_during_publication(cancel: bool) {
         Err(CapsuleServiceError::OwnershipMismatch)
     ));
     assert!(
-        f.sqlite
-            .list_artifacts(f.request.continuity.current_instance_id)
-            .await
-            .unwrap()
-            .is_empty()
+        async {
+            f.sqlite
+                .resources()?
+                .list_artifacts(f.request.continuity.current_instance_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_empty()
     );
     let cleanup: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM capsule_artifact_retirements")
         .fetch_one(f.sqlite.pool())
@@ -251,15 +275,19 @@ async fn retire_during_publication(cancel: bool) {
         .unwrap();
     assert_eq!(cleanup, 1);
     assert_eq!(
-        f.sqlite
-            .get_continuity_execution(
-                &f.request.continuity.tenant_id,
-                f.request.continuity.continuity_id
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
+        async {
+            f.sqlite
+                .continuity()?
+                .get_continuity_execution(
+                    &f.request.continuity.tenant_id,
+                    f.request.continuity.continuity_id,
+                )
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap()
+        .state,
         OwnershipState::Transferring
     );
 }
@@ -288,17 +316,25 @@ async fn retiring_one_account_keeps_another_accounts_transport_and_authority() {
         .await
         .unwrap();
     assert!(
-        !alice
-            .sqlite
-            .capsule_cut_publishable(&a.tenant_id, a.capsule_id)
-            .await
-            .unwrap()
+        !async {
+            alice
+                .sqlite
+                .continuity()?
+                .capsule_cut_publishable(&a.tenant_id, a.capsule_id)
+                .await
+        }
+        .await
+        .unwrap()
     );
     assert!(
-        bob.sqlite
-            .capsule_cut_publishable(&b.tenant_id, b.capsule_id)
-            .await
-            .unwrap()
+        async {
+            bob.sqlite
+                .continuity()?
+                .capsule_cut_publishable(&b.tenant_id, b.capsule_id)
+                .await
+        }
+        .await
+        .unwrap()
     );
     orch8_engine::gc::collect_retired_capsule_artifacts(
         alice.sqlite.as_ref(),
@@ -308,19 +344,27 @@ async fn retiring_one_account_keeps_another_accounts_transport_and_authority() {
     .await
     .unwrap();
     assert!(
-        alice
-            .sqlite
-            .get_artifact(&a.payload_artifact.key)
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            alice
+                .sqlite
+                .resources()?
+                .get_artifact(&a.payload_artifact.key)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
     assert!(
-        bob.sqlite
-            .get_artifact(&b.payload_artifact.key)
-            .await
-            .unwrap()
-            .is_some()
+        async {
+            bob.sqlite
+                .resources()?
+                .get_artifact(&b.payload_artifact.key)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_some()
     );
     let retry = export(bob.sqlite.as_ref(), bob.request, &bob.access)
         .await
@@ -345,11 +389,14 @@ async fn later_verified_acceptance_reconciles_retired_transport_without_resuming
         state: OwnershipState::Owned,
         ..f.request.continuity.clone()
     };
-    let receipt = f
-        .sqlite
-        .acknowledge_capsule_cut(&accepted.tenant_id, manifest.capsule_id, &accepted)
-        .await
-        .unwrap();
+    let receipt = async {
+        f.sqlite
+            .continuity()?
+            .acknowledge_capsule_cut(&accepted.tenant_id, manifest.capsule_id, &accepted)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(receipt.accepted_owner, accepted);
     assert_eq!(receipt.manifest, manifest);
     assert_eq!(
@@ -362,18 +409,26 @@ async fn later_verified_acceptance_reconciles_retired_transport_without_resuming
         InstanceState::Cancelled
     );
     assert_eq!(
-        f.sqlite
-            .get_continuity_execution(&accepted.tenant_id, accepted.continuity_id)
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            f.sqlite
+                .continuity()?
+                .get_continuity_execution(&accepted.tenant_id, accepted.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         accepted
     );
     assert_eq!(
-        f.sqlite
-            .acknowledge_capsule_cut(&accepted.tenant_id, manifest.capsule_id, &accepted)
-            .await
-            .unwrap(),
+        async {
+            f.sqlite
+                .continuity()?
+                .acknowledge_capsule_cut(&accepted.tenant_id, manifest.capsule_id, &accepted)
+                .await
+        }
+        .await
+        .unwrap(),
         receipt
     );
 }

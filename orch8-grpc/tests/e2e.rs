@@ -1,5 +1,9 @@
 //! gRPC end-to-end smoke tests.
 
+// Compatibility coverage intentionally invokes deprecated management RPCs.
+#![allow(deprecated)]
+
+use orch8_storage::OptionalCapabilities as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -11,7 +15,7 @@ use orch8_grpc::proto::{
 use orch8_grpc::{Orch8ServiceServer, service::Orch8GrpcService};
 use orch8_storage::WorkerStore;
 use orch8_storage::sqlite::SqliteStorage;
-use orch8_storage::{ContinuityStore, InstanceStore, ResourceStore, SignalStore};
+use orch8_storage::{InstanceStore, SignalStore};
 use orch8_types::continuity::RuntimeTrustLevel;
 use orch8_types::ids::InstanceId;
 use orch8_types::instance::InstanceState;
@@ -456,7 +460,14 @@ async fn admitted_worker_effect(
         state: OwnershipState::Owned,
         updated_at: now,
     };
-    storage.create_continuity_execution(&owner).await.unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
     let fence = storage
         .prepare_worker_dispatch(
             &instance,
@@ -704,14 +715,18 @@ async fn grpc_runtime_session_persists_capabilities_streams_commands_and_drains(
             .unwrap()
             .is_empty()
     );
-    let persisted = storage
-        .list_runtime_capabilities(
-            &orch8_types::ids::TenantId::unchecked("test"),
-            chrono::Utc::now() - chrono::Duration::minutes(1),
-            10,
-        )
-        .await
-        .unwrap();
+    let persisted = async {
+        storage
+            .continuity()?
+            .list_runtime_capabilities(
+                &orch8_types::ids::TenantId::unchecked("test"),
+                chrono::Utc::now() - chrono::Duration::minutes(1),
+                10,
+            )
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(persisted.len(), 1);
     assert_eq!(persisted[0].runtime_id.to_string(), runtime_id.to_string());
     assert_eq!(persisted[0].trust, RuntimeTrustLevel::Registered);
@@ -736,14 +751,18 @@ async fn grpc_artifact_transfer_resumes_with_chunk_acknowledgements() {
     let original: Vec<u8> = (0_u32..10_000)
         .map(|value| u8::try_from(value % 251).unwrap())
         .collect();
-    let artifact = storage
-        .put_artifact(
-            instance_id,
-            "application/octet-stream",
-            original.clone().into(),
-        )
-        .await
-        .unwrap();
+    let artifact = async {
+        storage
+            .resources()?
+            .put_artifact(
+                instance_id,
+                "application/octet-stream",
+                original.clone().into(),
+            )
+            .await
+    }
+    .await
+    .unwrap();
 
     let (ack_sender, outbound_frames) = tokio::sync::mpsc::channel(2);
     ack_sender
@@ -884,10 +903,14 @@ async fn open_artifact_transfer(
         .unwrap();
     create_seq_and_instance(&mut client, seq_id, inst_id).await;
     let instance_id = InstanceId::from_uuid(uuid::Uuid::parse_str(inst_id).unwrap());
-    let artifact = storage
-        .put_artifact(instance_id, "application/octet-stream", bytes.into())
-        .await
-        .unwrap();
+    let artifact = async {
+        storage
+            .resources()?
+            .put_artifact(instance_id, "application/octet-stream", bytes.into())
+            .await
+    }
+    .await
+    .unwrap();
     let (sender, outbound) = tokio::sync::mpsc::channel(4);
     sender
         .send(orch8_grpc::proto::ArtifactTransferClient {
@@ -1013,16 +1036,20 @@ async fn grpc_compensation_fence_accepts_worker_outcome_without_forward_propagat
         ..owner.clone()
     };
     assert!(
-        storage
-            .cas_continuity_owner(
-                &owner.tenant_id,
-                owner.continuity_id,
-                owner.epoch,
-                owner.owner_runtime_id,
-                &fenced
-            )
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .cas_continuity_owner(
+                    &owner.tenant_id,
+                    owner.continuity_id,
+                    owner.epoch,
+                    owner.owner_runtime_id,
+                    &fenced,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     // Keep the ordinary state live to exercise the durable ownership gate,
     // rather than relying on the existing paused/terminal short circuit.
@@ -1047,12 +1074,16 @@ async fn grpc_compensation_fence_accepts_worker_outcome_without_forward_propagat
         WorkerTaskState::Completed
     );
     assert_eq!(
-        storage
-            .get_effect_receipt(&owner.tenant_id, effect.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
+        async {
+            storage
+                .continuity()?
+                .get_effect_receipt(&owner.tenant_id, effect.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap()
+        .state,
         EffectState::Committed
     );
     let after = storage.get_instance(id).await.unwrap().unwrap();
@@ -1060,11 +1091,15 @@ async fn grpc_compensation_fence_accepts_worker_outcome_without_forward_propagat
     assert_eq!(after.context.data, instance.context.data);
     assert!(storage.get_all_outputs(id).await.unwrap().is_empty());
     assert_eq!(
-        storage
-            .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         fenced
     );
 }

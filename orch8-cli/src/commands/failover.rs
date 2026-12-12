@@ -64,7 +64,9 @@ pub async fn run(cmd: FailoverCmd) -> Result<()> {
         .context("--database-url (or ORCH8_DATABASE_URL) is required")?;
     let storage = open(&url).await?;
     match cmd.action {
-        FailoverAction::Status => match storage.get_region_fence().await? {
+        FailoverAction::Status => match async { storage.continuity()?.get_region_fence().await }
+            .await?
+        {
             Some(fence) => println!("{}", serde_json::to_string_pretty(&fence)?),
             None => {
                 println!("no region fence installed (run `orch8 failover promote --region <r>`)");

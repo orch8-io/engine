@@ -107,15 +107,19 @@ async fn apply(
             let id = instance(slot);
             let exists = backend.get_instance(id).await.unwrap().is_some();
             if exists {
-                backend
-                    .save_checkpoint(&Checkpoint {
-                        id: Uuid::from_u128(u128::from(number) + 2000),
-                        instance_id: id,
-                        checkpoint_data: json!({"checkpoint_seq":number}),
-                        created_at: now,
-                    })
-                    .await
-                    .unwrap();
+                async {
+                    backend
+                        .resources()?
+                        .save_checkpoint(&Checkpoint {
+                            id: Uuid::from_u128(u128::from(number) + 2000),
+                            instance_id: id,
+                            checkpoint_data: json!({"checkpoint_seq":number}),
+                            created_at: now,
+                        })
+                        .await
+                }
+                .await
+                .unwrap();
             }
             json!(exists)
         }
@@ -149,8 +153,12 @@ async fn durable_state(backend: &dyn StorageBackend) -> Value {
             .list_signal_history_page(id, None, 100)
             .await
             .unwrap();
-        let history = backend.list_checkpoints(id, 100).await.unwrap();
-        let latest = backend.get_latest_checkpoint(id).await.unwrap();
+        let history = async { backend.resources()?.list_checkpoints(id, 100).await }
+            .await
+            .unwrap();
+        let latest = async { backend.resources()?.get_latest_checkpoint(id).await }
+            .await
+            .unwrap();
         rows.push(json!({
             "instance": task.map(|task| json!({
                 "state":task.state,

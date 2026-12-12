@@ -10,11 +10,15 @@ use orch8_types::delegation_definition::{
 pub(super) async fn capabilities(b: &TestBackend, f: &Fixture) -> RuntimeCapabilities {
     let runtime: RuntimeId =
         serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone()).unwrap();
-    b.storage
-        .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
-        .await
-        .unwrap()
-        .unwrap()
+    async {
+        b.storage
+            .continuity()?
+            .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap()
 }
 pub(super) async fn poll_raw(
     server: &BackendTestServer,

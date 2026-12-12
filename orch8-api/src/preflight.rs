@@ -197,11 +197,15 @@ async fn collect_pinned_wasm_modules(
         let Ok(Some(digest)) = WasmArtifactDigest::from_source(&source) else {
             continue;
         };
-        if state
-            .storage
-            .get_shared_wasm_module(tenant_id.as_str(), &digest, MAX_SHARED_WASM_BYTES as u64)
-            .await
-            .is_ok_and(|bytes| bytes.is_some())
+        if async {
+            state
+                .storage
+                .resources()?
+                .get_shared_wasm_module(tenant_id.as_str(), &digest, MAX_SHARED_WASM_BYTES as u64)
+                .await
+        }
+        .await
+        .is_ok_and(|bytes| bytes.is_some())
         {
             inventory
                 .plugins

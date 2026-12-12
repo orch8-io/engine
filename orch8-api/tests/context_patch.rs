@@ -1,4 +1,5 @@
 use orch8_api::test_harness::spawn_test_server;
+use orch8_storage::OptionalCapabilities as _;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
@@ -25,7 +26,7 @@ async fn create_with_schema(
 
 #[tokio::test]
 async fn marker_shaped_json_round_trips_beside_a_real_legacy_reference() {
-    use orch8_storage::{InstanceStore, ResourceStore, externalizing::literal_payload};
+    use orch8_storage::{InstanceStore, externalizing::literal_payload};
     use orch8_types::ids::InstanceId;
 
     let server = spawn_test_server().await;
@@ -49,11 +50,15 @@ async fn marker_shaped_json_round_trips_beside_a_real_legacy_reference() {
     assert_eq!(literal_payload(&stored.data["nested"][0]), Some(&literal));
     stored.data["legacy"] = literal.clone();
     let payload = json!({"resolved":true});
-    server
-        .storage
-        .save_externalized_state(owner, "same-instance", &payload)
-        .await
-        .unwrap();
+    async {
+        server
+            .storage
+            .resources()?
+            .save_externalized_state(owner, "same-instance", &payload)
+            .await
+    }
+    .await
+    .unwrap();
     server
         .storage
         .update_instance_context(owner, &stored)
@@ -71,9 +76,7 @@ async fn sequence_externalizes_nested_value_and_pointer_patch_preserves_its_ref(
     use orch8_engine::{
         handlers::HandlerRegistry, scheduler::tick_once, sequence_cache::SequenceCache,
     };
-    use orch8_storage::{
-        InstanceStore, OutputStore, ResourceStore, StorageBackend, externalizing::ref_key,
-    };
+    use orch8_storage::{InstanceStore, OutputStore, StorageBackend, externalizing::ref_key};
     use orch8_types::{
         config::SchedulerConfig,
         ids::{BlockId, InstanceId},
@@ -116,11 +119,15 @@ async fn sequence_externalizes_nested_value_and_pointer_patch_preserves_its_ref(
     let marker = &before.context.data["report"]["body"];
     let reference = ref_key(marker, false).unwrap();
     assert_eq!(
-        server
-            .storage
-            .get_externalized_state(owner, reference)
-            .await
-            .unwrap(),
+        async {
+            server
+                .storage
+                .resources()?
+                .get_externalized_state(owner, reference)
+                .await
+        }
+        .await
+        .unwrap(),
         Some(json!(body))
     );
     assert_eq!(
@@ -146,12 +153,16 @@ async fn sequence_externalizes_nested_value_and_pointer_patch_preserves_its_ref(
     assert_eq!(after.context.data["report"]["body"], *marker);
     assert_eq!(after.context.data["report"]["title"], "published");
     assert_eq!(
-        server
-            .storage
-            .list_externalized_entries(owner, None, 10)
-            .await
-            .unwrap()
-            .len(),
+        async {
+            server
+                .storage
+                .resources()?
+                .list_externalized_entries(owner, None, 10)
+                .await
+        }
+        .await
+        .unwrap()
+        .len(),
         1
     );
     assert_eq!(

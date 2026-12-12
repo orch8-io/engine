@@ -1,4 +1,5 @@
 //! Capsule binding and all recovery rows publish together, or not at all.
+
 use chrono::{Duration, Utc};
 use orch8_storage::{
     restore::InstanceSnapshot,
@@ -23,7 +24,7 @@ orch8_storage::backend_test!(async fn capsule_snapshot_rolls_back_tree_payloads_
     b.storage.create_sequence(&sequence).await.unwrap();
     let foreign=InstanceBuilder::for_sequence(&sequence).build();
     b.storage.create_instance(&foreign).await.unwrap();
-    b.storage.save_externalized_state(foreign.id,"occupied",&json!({"foreign":"preserved"})).await.unwrap();
+    async { b.storage.resources()?.save_externalized_state(foreign.id,"occupied",&json!({"foreign":"preserved"})).await }.await.unwrap();
     let mut instance=InstanceBuilder::for_sequence(&sequence).build();
     instance.state=InstanceState::Paused;
     let at=chrono::DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
@@ -36,20 +37,20 @@ orch8_storage::backend_test!(async fn capsule_snapshot_rolls_back_tree_payloads_
     // Child-before-parent input must still restore in topological order.
     let mut snapshot=InstanceSnapshot{instance:instance.clone(),nodes:vec![child,root],outputs:vec![output],payloads:vec![entry.clone(),conflict]};
     let capsule=CapsuleId::new();let runtime=RuntimeId::new();
-    assert!(b.storage.import_capsule_snapshot(capsule,runtime,&snapshot,&checkpoint).await.is_err());
+    assert!(async { b.storage.continuity()?.import_capsule_snapshot(capsule,runtime,&snapshot,&checkpoint).await }.await.is_err());
     assert!(b.storage.get_instance(instance.id).await.unwrap().is_none());
     assert!(b.storage.get_execution_tree(instance.id).await.unwrap().is_empty());
-    assert!(b.storage.get_externalized_state(instance.id,"new-payload").await.unwrap().is_none());
-    assert!(b.storage.get_latest_checkpoint(instance.id).await.unwrap().is_none());
-    assert!(!b.storage.is_capsule_import_instance(&instance.tenant_id,capsule,runtime,instance.id).await.unwrap());
-    assert_eq!(b.storage.get_externalized_state(foreign.id,"occupied").await.unwrap(),Some(json!({"foreign":"preserved"})));
+    assert!(async { b.storage.resources()?.get_externalized_state(instance.id,"new-payload").await }.await.unwrap().is_none());
+    assert!(async { b.storage.resources()?.get_latest_checkpoint(instance.id).await }.await.unwrap().is_none());
+    assert!(!async { b.storage.continuity()?.is_capsule_import_instance(&instance.tenant_id,capsule,runtime,instance.id).await }.await.unwrap());
+    assert_eq!(async { b.storage.resources()?.get_externalized_state(foreign.id,"occupied").await }.await.unwrap(),Some(json!({"foreign":"preserved"})));
     snapshot.payloads.pop();
-    assert_eq!(b.storage.import_capsule_snapshot(capsule,runtime,&snapshot,&checkpoint).await.unwrap(),instance.id);
+    assert_eq!(async { b.storage.continuity()?.import_capsule_snapshot(capsule,runtime,&snapshot,&checkpoint).await }.await.unwrap(),instance.id);
     let nodes=b.storage.get_execution_tree(instance.id).await.unwrap();
     assert_eq!(nodes.len(),2);
     assert!(nodes.iter().any(|node|node.parent_id==Some(snapshot.nodes[1].id)&&node.state==NodeState::Completed));
-    assert_eq!(b.storage.get_externalized_state(instance.id,"new-payload").await.unwrap(),Some(entry.payload.clone()));
-    assert_eq!(b.storage.list_externalized_entries(instance.id,None,100).await.unwrap(),vec![entry.clone()]);
+    assert_eq!(async { b.storage.resources()?.get_externalized_state(instance.id,"new-payload").await }.await.unwrap(),Some(entry.payload.clone()));
+    assert_eq!(async { b.storage.resources()?.list_externalized_entries(instance.id,None,100).await }.await.unwrap(),vec![entry.clone()]);
     assert_eq!(b.storage.get_all_outputs(instance.id).await.unwrap()[0].output,json!("completed"));
     let stored:serde_json::Value=match &b.raw {
         RawPool::Sqlite(pool)=>{let text:String=sqlx::query_scalar("SELECT payload FROM externalized_state WHERE ref_key = ?").bind("new-payload").fetch_one(pool).await.unwrap();serde_json::from_str(&text).unwrap()},
@@ -58,9 +59,9 @@ orch8_storage::backend_test!(async fn capsule_snapshot_rolls_back_tree_payloads_
     };
     assert_eq!(orch8_types::encryption::FieldEncryptor::is_encrypted(&stored),b.kind.is_encrypted());
     // Existing destination state wins over valid replayed source state.
-    b.storage.save_externalized_state(instance.id,"new-payload",&json!({"destination":"newer"})).await.unwrap();
-    assert_eq!(b.storage.import_capsule_snapshot(capsule,runtime,&snapshot,&checkpoint).await.unwrap(),instance.id);
-    assert_eq!(b.storage.get_externalized_state(instance.id,"new-payload").await.unwrap(),Some(json!({"destination":"newer"})));
+    async { b.storage.resources()?.save_externalized_state(instance.id,"new-payload",&json!({"destination":"newer"})).await }.await.unwrap();
+    assert_eq!(async { b.storage.continuity()?.import_capsule_snapshot(capsule,runtime,&snapshot,&checkpoint).await }.await.unwrap(),instance.id);
+    assert_eq!(async { b.storage.resources()?.get_externalized_state(instance.id,"new-payload").await }.await.unwrap(),Some(json!({"destination":"newer"})));
 });
 
 orch8_storage::backend_test!(async fn capsule_snapshot_rejects_invalid_graph_before_publication(b) {
@@ -74,7 +75,7 @@ orch8_storage::backend_test!(async fn capsule_snapshot_rejects_invalid_graph_bef
     let mut foreign=node.clone();foreign.instance_id=orch8_types::ids::InstanceId::new();
     for nodes in [vec![missing],vec![cyclic],vec![foreign],vec![node.clone(),node]] {
         let snapshot=InstanceSnapshot{instance:instance.clone(),nodes,outputs:vec![],payloads:vec![]};
-        assert!(b.storage.import_capsule_snapshot(CapsuleId::new(),RuntimeId::new(),&snapshot,&checkpoint).await.is_err());
+        assert!(async { b.storage.continuity()?.import_capsule_snapshot(CapsuleId::new(),RuntimeId::new(),&snapshot,&checkpoint).await }.await.is_err());
         assert!(b.storage.get_instance(instance.id).await.unwrap().is_none());
         assert!(b.storage.get_execution_tree(instance.id).await.unwrap().is_empty());
     }

@@ -261,9 +261,8 @@ mod tests {
     async fn in_memory_storage_connects_with_artifacts_disabled_by_default() {
         let backend = Storage::sqlite_in_memory().connect().await.unwrap();
 
-        assert!(!backend.artifacts_enabled());
-        let error = backend
-            .get_artifact("missing/key")
+        assert!(!backend.resources().unwrap().artifacts_enabled());
+        let error = async { backend.resources()?.get_artifact("missing/key").await }
             .await
             .expect_err("disabled artifacts must fail loudly");
         assert!(error.to_string().contains("not configured"));
@@ -278,17 +277,24 @@ mod tests {
             .unwrap();
         let instance_id = orch8_types::ids::InstanceId::new();
 
-        assert!(backend.artifacts_enabled());
-        let artifact = backend
-            .put_artifact(
-                instance_id,
-                "application/octet-stream",
-                bytes::Bytes::from_static(b"artifact payload"),
-            )
-            .await
-            .unwrap();
+        assert!(backend.resources().unwrap().artifacts_enabled());
+        let artifact = async {
+            backend
+                .resources()?
+                .put_artifact(
+                    instance_id,
+                    "application/octet-stream",
+                    bytes::Bytes::from_static(b"artifact payload"),
+                )
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(
-            backend.get_artifact(&artifact.key).await.unwrap().unwrap(),
+            async { backend.resources()?.get_artifact(&artifact.key).await }
+                .await
+                .unwrap()
+                .unwrap(),
             b"artifact payload"
         );
     }
@@ -306,14 +312,18 @@ mod tests {
             .connect()
             .await
             .unwrap();
-        let artifact = backend
-            .put_artifact(
-                instance_id,
-                "text/plain",
-                bytes::Bytes::from_static(b"persistent"),
-            )
-            .await
-            .unwrap();
+        let artifact = async {
+            backend
+                .resources()?
+                .put_artifact(
+                    instance_id,
+                    "text/plain",
+                    bytes::Bytes::from_static(b"persistent"),
+                )
+                .await
+        }
+        .await
+        .unwrap();
         drop(backend);
 
         let reopened = Storage::sqlite(&database)
@@ -321,9 +331,12 @@ mod tests {
             .connect()
             .await
             .unwrap();
-        assert!(reopened.artifacts_enabled());
+        assert!(reopened.resources().unwrap().artifacts_enabled());
         assert_eq!(
-            reopened.get_artifact(&artifact.key).await.unwrap().unwrap(),
+            async { reopened.resources()?.get_artifact(&artifact.key).await }
+                .await
+                .unwrap()
+                .unwrap(),
             b"persistent"
         );
 

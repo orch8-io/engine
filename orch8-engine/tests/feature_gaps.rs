@@ -401,7 +401,9 @@ async fn save_output_complete_node_and_transition_is_atomic() {
     };
     storage.create_sequence(&seq).await.unwrap();
 
-    let instance = mk_instance(seq.id);
+    let mut instance = mk_instance(seq.id);
+    // This unclaimed external-completion adapter operates on a parked instance.
+    instance.state = InstanceState::Waiting;
     storage.create_instance(&instance).await.unwrap();
 
     let node = ExecutionNode {

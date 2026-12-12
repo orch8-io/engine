@@ -302,10 +302,14 @@ async fn cache_key_caches_step_output() {
         .unwrap();
     assert_eq!(output.output["data"], "first_run");
 
-    let cached = storage
-        .get_instance_kv(inst.id, "_cache:my-cache-key")
-        .await
-        .unwrap();
+    let cached = async {
+        storage
+            .resources()?
+            .get_instance_kv(inst.id, "_cache:my-cache-key")
+            .await
+    }
+    .await
+    .unwrap();
     assert!(cached.is_some(), "cache entry should exist in KV state");
     assert_eq!(cached.unwrap()["data"], "first_run");
 }
@@ -317,14 +321,18 @@ async fn cache_key_serves_from_cache_on_second_instance() {
     let instance_id = InstanceId::new();
     let seq_id = SequenceId::new();
 
-    storage
-        .set_instance_kv(
-            instance_id,
-            "_cache:reuse-key",
-            &json!({"cached": true, "val": 777}),
-        )
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .set_instance_kv(
+                instance_id,
+                "_cache:reuse-key",
+                &json!({"cached": true, "val": 777}),
+            )
+            .await
+    }
+    .await
+    .unwrap();
 
     let seq = mk_sequence(vec![mk_step_cached(
         "c2",

@@ -1,13 +1,14 @@
 #![cfg(feature = "wasm")]
 
+use orch8_storage::OptionalCapabilities as _;
 use std::path::Path;
 use std::sync::Arc;
 
 use chrono::{TimeDelta, Utc};
 use orch8_engine::{handlers::wasm_plugin::pin_sequence_modules, testing::TestEngine};
 use orch8_storage::{
-    AdminStore as _, OutputStore as _, ResourceStore as _, SequenceStore as _,
-    artifacts::ObjectArtifactStore, sqlite::SqliteStorage,
+    AdminStore as _, OutputStore as _, SequenceStore as _, artifacts::ObjectArtifactStore,
+    sqlite::SqliteStorage,
 };
 use orch8_types::{
     ids::{BlockId, InstanceId, TenantId},
@@ -75,8 +76,9 @@ async fn mounted_artifacts_keep_a_suspended_revision_pinned_through_alias_update
         let bytes = module(value);
         (WasmArtifactDigest::for_bytes(&bytes), bytes)
     });
+    let resources = first.resources().unwrap();
     for (digest, bytes) in [&old, &new, &orphan] {
-        first
+        resources
             .put_shared_wasm_module(tenant.as_str(), digest, bytes.clone().into())
             .await
             .unwrap();
@@ -128,14 +130,14 @@ async fn mounted_artifacts_keep_a_suspended_revision_pinned_through_alias_update
 
     let before_grace = Utc::now() - TimeDelta::minutes(1);
     assert!(
-        first
+        resources
             .collect_unused_wasm_modules(&tenant, before_grace, 8, true)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        first
+        resources
             .collect_unused_wasm_modules(&tenant, before_grace, 8, true)
             .await
             .unwrap()
@@ -143,14 +145,14 @@ async fn mounted_artifacts_keep_a_suspended_revision_pinned_through_alias_update
     );
     let after_grace = Utc::now() + TimeDelta::minutes(1);
     assert_eq!(
-        first
+        resources
             .collect_unused_wasm_modules(&tenant, after_grace, 8, true)
             .await
             .unwrap(),
         [orphan.0.as_str()]
     );
     assert!(
-        first
+        resources
             .get_shared_wasm_module(tenant.as_str(), &orphan.0, 1024)
             .await
             .unwrap()

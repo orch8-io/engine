@@ -724,20 +724,28 @@ fn grpc_complete_fail_release_settle_effects_like_http() {
             );
             let tenant = orch8_types::ids::TenantId::unchecked(&cloud.tenant);
             let chain = cloud.block_on(async {
-                let execution = cloud
-                    .storage
-                    .get_continuity_execution_by_instance(
-                        &tenant,
-                        orch8_types::ids::InstanceId::from_uuid(instance),
-                    )
-                    .await
-                    .unwrap()
-                    .expect("side-effecting steps enroll the instance");
-                cloud
-                    .storage
-                    .list_provenance(&tenant, execution.continuity_id, 100)
-                    .await
-                    .unwrap()
+                let execution = async {
+                    cloud
+                        .storage
+                        .continuity()?
+                        .get_continuity_execution_by_instance(
+                            &tenant,
+                            orch8_types::ids::InstanceId::from_uuid(instance),
+                        )
+                        .await
+                }
+                .await
+                .unwrap()
+                .expect("side-effecting steps enroll the instance");
+                async {
+                    cloud
+                        .storage
+                        .continuity()?
+                        .list_provenance(&tenant, execution.continuity_id, 100)
+                        .await
+                }
+                .await
+                .unwrap()
             });
             assert!(
                 chain.iter().any(|entry| entry.kind == "remote_step_output"

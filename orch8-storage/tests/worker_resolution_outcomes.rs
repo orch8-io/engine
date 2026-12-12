@@ -1,4 +1,5 @@
 //! Durable uncertainty and native resolution must share one exact-claim transaction.
+
 use chrono::Utc;
 use orch8_storage::{
     StorageBackend,
@@ -164,11 +165,12 @@ orch8_storage::backend_test!(async fn failed_report_survives_retry_and_native_gc
             RawPool::Postgres(pool)=>sqlx::query_scalar("SELECT record::text FROM worker_resolution_outcomes WHERE task_id=$1").bind(task.id).fetch_one(pool).await.unwrap(),
         };assert!(!raw.contains("FAILURE_PRIVATE_CANARY"));
     }
-    let mut receipt=s.get_effect_receipt(&tenant,task.effect_id.unwrap()).await.unwrap().unwrap();
+    let mut receipt=async { s.continuity()?.get_effect_receipt(&tenant,task.effect_id.unwrap()).await }.await.unwrap().unwrap();
     receipt.transition(EffectState::Abandoned,Utc::now()).unwrap();
-    assert!(s.cas_effect_receipt(&tenant,receipt.id,EffectState::Unknown,&receipt).await.unwrap());
+    assert!(async { s.continuity()?.cas_effect_receipt(&tenant,receipt.id,EffectState::Unknown,&receipt).await }.await.unwrap());
     s.update_instance_state(task.instance_id,InstanceState::Cancelled,None).await.unwrap();
-    assert_eq!(s.purge_terminal_instances(&[task.instance_id]).await.unwrap(),1);
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(s).await;
+    assert_eq!(async { s.resources()?.purge_terminal_instances(&[task.instance_id]).await }.await.unwrap(),1);
     assert_eq!(s.get_worker_resolution_outcome(Some(&tenant),task.id,Some(&claim)).await.unwrap().unwrap(),report);
 });
 
@@ -182,7 +184,7 @@ orch8_storage::backend_test!(async fn resolution_journal_failure_restores_receip
     }
     assert!(s.resolve_worker_task(&resolution).await.is_err());
     assert_eq!(s.get_worker_task(task.id).await.unwrap().unwrap().state,WorkerTaskState::Claimed);
-    assert_eq!(s.get_effect_receipt(&tenant,task.effect_id.unwrap()).await.unwrap().unwrap().state,EffectState::Dispatched);
+    assert_eq!(async { s.continuity()?.get_effect_receipt(&tenant,task.effect_id.unwrap()).await }.await.unwrap().unwrap().state,EffectState::Dispatched);
     assert_eq!(s.get_execution_tree(task.instance_id).await.unwrap().iter().find(|n|n.id==node).unwrap().state,NodeState::Waiting);
     assert!(s.get_worker_resolution_outcome(Some(&tenant),task.id,Some(&claim)).await.unwrap().is_none());
 });
@@ -197,7 +199,7 @@ orch8_storage::backend_test!(async fn retry_failure_after_journaling_rolls_back_
     }
     assert!(s.resolve_worker_task(&resolution).await.is_err());
     assert_eq!(s.get_worker_task(task.id).await.unwrap().unwrap().state,WorkerTaskState::Claimed);
-    assert_eq!(s.get_effect_receipt(&tenant,task.effect_id.unwrap()).await.unwrap().unwrap().state,EffectState::Dispatched);
+    assert_eq!(async { s.continuity()?.get_effect_receipt(&tenant,task.effect_id.unwrap()).await }.await.unwrap().unwrap().state,EffectState::Dispatched);
     assert!(s.get_worker_resolution_outcome(Some(&tenant),task.id,Some(&claim)).await.unwrap().is_none());
 });
 
@@ -254,7 +256,7 @@ orch8_storage::backend_test!(async fn claimed_work_cannot_be_certified_abandoned
         assert_eq!(s.get_worker_task(task.id).await.unwrap().unwrap().state,WorkerTaskState::Claimed);
         assert!(s.get_worker_resolution_outcome(Some(&tenant),task.id,Some(&claim)).await.unwrap().is_none());
         if let Some(effect)=task.effect_id {
-            assert_eq!(s.get_effect_receipt(&tenant,effect).await.unwrap().unwrap().state,EffectState::Dispatched);
+            assert_eq!(async { s.continuity()?.get_effect_receipt(&tenant,effect).await }.await.unwrap().unwrap().state,EffectState::Dispatched);
         }
     }
 });
@@ -490,7 +492,7 @@ orch8_storage::backend_test!(async fn retained_failure_application_is_atomic_ide
     assert!(s.claim_worker_resolution_recovery_page(1).await.unwrap().is_empty());
     assert_eq!(s.get_instance(task.instance_id).await.unwrap().unwrap().state,InstanceState::Paused);
     assert!(s.claim_worker_tasks(&task.handler_name,"other-worker",1).await.unwrap().is_empty());
-    assert_eq!(s.get_effect_receipt(&report.tenant_id,task.effect_id.unwrap()).await.unwrap().unwrap().state,EffectState::Unknown);
+    assert_eq!(async { s.continuity()?.get_effect_receipt(&report.tenant_id,task.effect_id.unwrap()).await }.await.unwrap().unwrap().state,EffectState::Unknown);
     assert_eq!(s.get_worker_resolution_outcome_by_id(&report.tenant_id,report.id).await.unwrap().unwrap(),report);
     match &b.raw {
         RawPool::Sqlite(pool) => {
@@ -518,9 +520,9 @@ orch8_storage::backend_test!(async fn retained_failure_application_refuses_chang
     assert_eq!(s.apply_worker_resolution_integration(&plan).await.unwrap(),A::ReconciliationRequired);
     parent.context.runtime.run_id=original;
     s.update_instance_context(task.instance_id,&parent.context).await.unwrap();
-    let mut effect=s.get_effect_receipt(&report.tenant_id,task.effect_id.unwrap()).await.unwrap().unwrap();
+    let mut effect=async { s.continuity()?.get_effect_receipt(&report.tenant_id,task.effect_id.unwrap()).await }.await.unwrap().unwrap();
     effect.transition(EffectState::Abandoned,Utc::now()).unwrap();
-    assert!(s.cas_effect_receipt(&report.tenant_id,effect.id,EffectState::Unknown,&effect).await.unwrap());
+    assert!(async { s.continuity()?.cas_effect_receipt(&report.tenant_id,effect.id,EffectState::Unknown,&effect).await }.await.unwrap());
     assert_eq!(s.apply_worker_resolution_integration(&plan).await.unwrap(),A::ReconciliationRequired);
     assert_eq!(s.get_instance(task.instance_id).await.unwrap().unwrap().state,InstanceState::Paused);
     assert_eq!(s.get_execution_tree(task.instance_id).await.unwrap().iter().find(|n|n.id==node).unwrap().state,NodeState::Waiting);

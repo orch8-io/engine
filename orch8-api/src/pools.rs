@@ -125,7 +125,7 @@ pub(crate) async fn create_pool(
         created_at: now,
         updated_at: now,
     };
-    state.storage.create_resource_pool(&pool).await?;
+    async { state.storage.resources()?.create_resource_pool(&pool).await }.await?;
     Ok((axum::http::StatusCode::CREATED, Json(pool)))
 }
 
@@ -147,7 +147,14 @@ pub(crate) async fn list_pools(
 ) -> Result<Json<Vec<ResourcePool>>, ApiError> {
     let tenant_id = crate::auth::scoped_tenant_id(&tenant_ctx, query.tenant_id.as_deref())
         .unwrap_or_else(|| TenantId::unchecked(""));
-    let pools = state.storage.list_resource_pools(&tenant_id).await?;
+    let pools = async {
+        state
+            .storage
+            .resources()?
+            .list_resource_pools(&tenant_id)
+            .await
+    }
+    .await?;
     Ok(Json(pools))
 }
 
@@ -161,9 +168,7 @@ pub(crate) async fn get_pool(
     tenant_ctx: crate::auth::OptionalTenant,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ResourcePool>, ApiError> {
-    let pool = state
-        .storage
-        .get_resource_pool(id)
+    let pool = async { state.storage.resources()?.get_resource_pool(id).await }
         .await?
         .ok_or_else(|| ApiError::NotFound("pool not found".into()))?;
     crate::auth::enforce_tenant_access(&tenant_ctx, &pool.tenant_id, &format!("pool {id}"))?;
@@ -180,13 +185,11 @@ pub(crate) async fn delete_pool(
     tenant_ctx: crate::auth::OptionalTenant,
     Path(id): Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let pool = state
-        .storage
-        .get_resource_pool(id)
+    let pool = async { state.storage.resources()?.get_resource_pool(id).await }
         .await?
         .ok_or_else(|| ApiError::NotFound("pool not found".into()))?;
     crate::auth::enforce_tenant_access(&tenant_ctx, &pool.tenant_id, &format!("pool {id}"))?;
-    state.storage.delete_resource_pool(id).await?;
+    async { state.storage.resources()?.delete_resource_pool(id).await }.await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -200,13 +203,18 @@ pub(crate) async fn list_resources(
     tenant_ctx: crate::auth::OptionalTenant,
     Path(pool_id): Path<Uuid>,
 ) -> Result<Json<Vec<PoolResource>>, ApiError> {
-    let pool = state
-        .storage
-        .get_resource_pool(pool_id)
+    let pool = async { state.storage.resources()?.get_resource_pool(pool_id).await }
         .await?
         .ok_or_else(|| ApiError::NotFound("pool not found".into()))?;
     crate::auth::enforce_tenant_access(&tenant_ctx, &pool.tenant_id, &format!("pool {pool_id}"))?;
-    let resources = state.storage.list_pool_resources(pool_id).await?;
+    let resources = async {
+        state
+            .storage
+            .resources()?
+            .list_pool_resources(pool_id)
+            .await
+    }
+    .await?;
     Ok(Json(resources))
 }
 
@@ -234,9 +242,7 @@ pub(crate) async fn add_resource(
         req.warmup_days,
         req.warmup_start_cap,
     )?;
-    let pool = state
-        .storage
-        .get_resource_pool(pool_id)
+    let pool = async { state.storage.resources()?.get_resource_pool(pool_id).await }
         .await?
         .ok_or_else(|| ApiError::NotFound("pool not found".into()))?;
     crate::auth::enforce_tenant_access(&tenant_ctx, &pool.tenant_id, &format!("pool {pool_id}"))?;
@@ -264,7 +270,14 @@ pub(crate) async fn add_resource(
         warmup_start_cap: req.warmup_start_cap,
         created_at: Utc::now(),
     };
-    state.storage.add_pool_resource(&resource).await?;
+    async {
+        state
+            .storage
+            .resources()?
+            .add_pool_resource(&resource)
+            .await
+    }
+    .await?;
     Ok((axum::http::StatusCode::CREATED, Json(resource)))
 }
 
@@ -280,13 +293,18 @@ pub(crate) async fn update_resource(
     Path((pool_id, resource_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateResourceRequest>,
 ) -> Result<Json<PoolResource>, ApiError> {
-    let pool = state
-        .storage
-        .get_resource_pool(pool_id)
+    let pool = async { state.storage.resources()?.get_resource_pool(pool_id).await }
         .await?
         .ok_or_else(|| ApiError::NotFound("pool not found".into()))?;
     crate::auth::enforce_tenant_access(&tenant_ctx, &pool.tenant_id, &format!("pool {pool_id}"))?;
-    let resources = state.storage.list_pool_resources(pool_id).await?;
+    let resources = async {
+        state
+            .storage
+            .resources()?
+            .list_pool_resources(pool_id)
+            .await
+    }
+    .await?;
     let mut resource = resources
         .into_iter()
         .find(|r| r.id == resource_id)
@@ -326,7 +344,14 @@ pub(crate) async fn update_resource(
         resource.warmup_start_cap,
     )?;
 
-    state.storage.update_pool_resource(&resource).await?;
+    async {
+        state
+            .storage
+            .resources()?
+            .update_pool_resource(&resource)
+            .await
+    }
+    .await?;
     Ok(Json(resource))
 }
 
@@ -340,9 +365,7 @@ pub(crate) async fn delete_resource(
     tenant_ctx: crate::auth::OptionalTenant,
     Path((pool_id, resource_id)): Path<(Uuid, Uuid)>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let pool = state
-        .storage
-        .get_resource_pool(pool_id)
+    let pool = async { state.storage.resources()?.get_resource_pool(pool_id).await }
         .await?
         .ok_or_else(|| ApiError::NotFound("pool not found".into()))?;
     crate::auth::enforce_tenant_access(&tenant_ctx, &pool.tenant_id, &format!("pool {pool_id}"))?;
@@ -352,19 +375,47 @@ pub(crate) async fn delete_resource(
     // another pool must 404 and stay untouched (cross-pool guard).
     // Idempotency is preserved for ids that are genuinely gone: re-deleting
     // an already-deleted resource returns 204.
-    let resources = state.storage.list_pool_resources(pool_id).await?;
+    let resources = async {
+        state
+            .storage
+            .resources()?
+            .list_pool_resources(pool_id)
+            .await
+    }
+    .await?;
     if resources.iter().any(|r| r.id == resource_id) {
-        state.storage.delete_pool_resource(resource_id).await?;
+        async {
+            state
+                .storage
+                .resources()?
+                .delete_pool_resource(resource_id)
+                .await
+        }
+        .await?;
         return Ok(axum::http::StatusCode::NO_CONTENT);
     }
     // Not in this pool: distinguish "already gone" (idempotent 204) from
     // "belongs to a different pool" (404).
-    let sibling_pools = state.storage.list_resource_pools(&pool.tenant_id).await?;
+    let sibling_pools = async {
+        state
+            .storage
+            .resources()?
+            .list_resource_pools(&pool.tenant_id)
+            .await
+    }
+    .await?;
     for sibling in sibling_pools {
         if sibling.id == pool_id {
             continue;
         }
-        let other = state.storage.list_pool_resources(sibling.id).await?;
+        let other = async {
+            state
+                .storage
+                .resources()?
+                .list_pool_resources(sibling.id)
+                .await
+        }
+        .await?;
         if other.iter().any(|r| r.id == resource_id) {
             return Err(ApiError::NotFound("resource not found".into()));
         }

@@ -3174,7 +3174,7 @@ dependencies = [
 
 [[package]]
 name = "orch8"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "axum",
  "bytes",
@@ -3198,7 +3198,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-api"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3238,7 +3238,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-cli"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3277,7 +3277,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-e2e"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "axum",
  "chrono",
@@ -3305,7 +3305,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-engine"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -3361,15 +3361,17 @@ dependencies = [
 
 [[package]]
 name = "orch8-grpc"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "chrono",
  "ed25519-dalek 3.0.0",
+ "metrics",
  "orch8-engine",
  "orch8-storage",
  "orch8-types",
  "prost",
+ "prost-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3386,7 +3388,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-mobile"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3415,7 +3417,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-publisher"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3439,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-push"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3462,7 +3464,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-server"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3504,7 +3506,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-storage"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -3538,7 +3540,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-types"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -3562,7 +3564,7 @@ dependencies = [
 
 [[package]]
 name = "orch8-wasm"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",

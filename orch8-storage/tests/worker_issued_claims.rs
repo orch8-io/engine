@@ -1,4 +1,5 @@
 //! Claim provenance must commit with the lease and survive independent history GC.
+
 use chrono::Utc;
 use orch8_storage::{
     StorageBackend,
@@ -146,7 +147,8 @@ orch8_storage::backend_test!(async fn issued_principal_and_original_admission_su
         assert!(s.get_worker_issued_claim(Some(&TenantId::unchecked("foreign")),held.id,&claim).await.unwrap().is_none());
         s.delete_worker_task(held.id).await.unwrap();
         s.update_instance_state(held.instance_id,InstanceState::Cancelled,None).await.unwrap();
-        assert_eq!(s.purge_terminal_instances(&[held.instance_id]).await.unwrap(),1);
+        orch8_storage::testing::fixtures::acknowledge_terminal_policies(s).await;
+        assert_eq!(async { s.resources()?.purge_terminal_instances(&[held.instance_id]).await }.await.unwrap(),1);
         assert_eq!(s.get_worker_issued_claim(None,held.id,&claim).await.unwrap(),Some(issued.clone()));
         assert_eq!(s.get_worker_issued_claim(Some(&tenant),held.id,&claim).await.unwrap(),Some(issued));
     }

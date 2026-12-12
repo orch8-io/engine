@@ -510,7 +510,9 @@ impl Modify for EmbedSecurity {
         description = "Durable task sequencing engine — REST API.\n\n\
             All versioned endpoints are available under the `/api/v1` prefix \
             (canonical) and also at the bare path for backward compatibility. \
-            Bare-path responses carry Deprecation, Sunset, and successor-version +            Link headers. Health and metrics endpoints remain at the root +            (`/health/*`, `/metrics`).",
+            Bare-path responses carry Deprecation, Sunset, and successor-version \
+            Link headers. Health and metrics endpoints remain at the root \
+            (`/health/*`, `/metrics`).",
         version = "1.0.0",
         license(name = "BUSL-1.1"),
     ),
@@ -584,6 +586,7 @@ impl Modify for EmbedSecurity {
         crate::instances::get_checkpoint,
         crate::instances::prune_checkpoints,
         crate::instances::list_audit_log,
+        crate::instances::list_instance_events,
         crate::instances::inject_blocks,
         // Diagnosis
         crate::continuity::effect_review::list_review,

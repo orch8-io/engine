@@ -18,9 +18,8 @@
  *     confidence;
  *   - after POST …/circuit-breakers/{handler}/reset the warning is gone.
  *
- * Persistence of the Open transition (and its deletion on reset) is
- * fire-and-forget in the breaker registry, so diagnosis assertions poll
- * briefly instead of assuming the store caught up synchronously.
+ * The scheduler can claim worker report accounting before the request does.
+ * Wait for the registry to open, then poll diagnosis for the persisted evidence.
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -64,7 +63,7 @@ async function openBreakerViaFailures(
   tenantId: string,
   seqId: string,
   workerId: string,
-): Promise<void> {
+) {
   for (let i = 0; i < FAILURE_THRESHOLD; i++) {
     const { id } = await client.createInstance({
       sequence_id: seqId,
@@ -77,6 +76,15 @@ async function openBreakerViaFailures(
     await client.failWorkerTask(tasks[0]!.id, workerId, "transient boom", true);
     await client.waitForState(id, "failed", { timeoutMs: 10_000 });
   }
+
+  const deadline = Date.now() + 10_000;
+  let breaker = await client.getCircuitBreaker(handler, tenantId);
+  while (breaker.state !== "open" && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    breaker = await client.getCircuitBreaker(handler, tenantId);
+  }
+  assert.equal(breaker.state, "open", `expected ${handler} to open after worker report accounting`);
+  return breaker;
 }
 
 describe("Execution Doctor — open circuit breaker evidence", () => {
@@ -116,10 +124,7 @@ describe("Execution Doctor — open circuit breaker evidence", () => {
     assert.equal(probeTasks.length, 1, "expected the probe worker task");
     assert.equal(probeTasks[0]!.instance_id, probe.id);
 
-    await openBreakerViaFailures(handler, tenantId, seq.id, workerId);
-
-    const breaker = await client.getCircuitBreaker(handler, tenantId);
-    assert.equal(breaker.state, "open");
+    const breaker = await openBreakerViaFailures(handler, tenantId, seq.id, workerId);
     assert.equal(breaker.failure_threshold, FAILURE_THRESHOLD);
     assert.ok(
       breaker.failure_count >= FAILURE_THRESHOLD,
@@ -184,8 +189,6 @@ describe("Execution Doctor — open circuit breaker evidence", () => {
     // open breaker, so it has no worker task for the handler — the finding
     // classifies as a low-confidence health warning, not direct evidence.
     await openBreakerViaFailures(handler, tenantId, seq.id, workerId);
-    const breaker = await client.getCircuitBreaker(handler, tenantId);
-    assert.equal(breaker.state, "open");
 
     const { id } = await client.createInstance({
       sequence_id: seq.id,

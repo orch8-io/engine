@@ -85,7 +85,7 @@ async fn record_decision(
     if let Some(c) = comment.filter(|c| !c.trim().is_empty()) {
         payload["comment"] = serde_json::Value::String(c.chars().take(MAX_COMMENT_CHARS).collect());
     }
-    let signal = Signal {
+    let mut signal = Signal {
         id: Uuid::now_v7(),
         instance_id: token.instance_id,
         signal_type: SignalType::Custom(format!("human_input:{}", token.block_id.as_str())),
@@ -94,6 +94,25 @@ async fn record_decision(
         created_at: Utc::now(),
         delivered_at: None,
     };
+    let captured_wait = state
+        .storage
+        .get_current_await(&instance.tenant_id, instance.id, &token.block_id)
+        .await
+        .map_err(|e| ApiError::from_storage(e, "await"))?;
+    if let Some(wait) = captured_wait {
+        if token.created_at < wait.registered_at {
+            return Err(ApiError::Conflict(
+                "approval belongs to an earlier gate activation".into(),
+            ));
+        }
+        // Bind precisely the generation validated above. A later activation
+        // cannot retag this response while it waits to enqueue.
+        signal.payload["await_id"] = serde_json::json!(wait.id);
+        signal.payload["await_generation"] = serde_json::json!(wait.generation);
+    } else {
+        // A token with no registered wait cannot be rebound to a future gate.
+        signal.created_at = token.created_at;
+    }
     state
         .storage
         .enqueue_signal_if_active(&signal)
@@ -121,6 +140,7 @@ async fn record_decision(
             )
             .await;
     }
+    orch8_engine::scheduler_wake::notify(&state.storage);
     let entry = orch8_types::audit::AuditLogEntry {
         id: Uuid::now_v7(),
         instance_id: token.instance_id,
@@ -533,3 +553,7 @@ mod tests {
         assert!(!verify_slack_signature(secret, ts, "v1=00", body, now));
     }
 }
+
+#[cfg(test)]
+#[path = "approval_action_await_tests.rs"]
+mod await_identity_tests;

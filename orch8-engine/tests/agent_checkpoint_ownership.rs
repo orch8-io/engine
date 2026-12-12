@@ -45,10 +45,10 @@ backend_test!(async fn stale_agent_cannot_clear_successor_checkpoint(b) {
     let successor=b.storage.claim_due_instances(Utc::now()+chrono::Duration::seconds(1),1,0).await.unwrap().pop().unwrap().claimed_at.unwrap();
     assert_ne!(old,successor);
     let checkpoint=json!({"messages":[],"iteration":1,"tool_calls_made":0,"owner":"successor"});
-    b.storage.set_instance_kv(ctx.instance_id,"__agent__:work",&checkpoint).await.unwrap();
+    async { b.storage.resources()?.set_instance_kv(ctx.instance_id,"__agent__:work",&checkpoint).await }.await.unwrap();
     let id=ctx.instance_id;
     let result=handle_agent(ctx).await;
-    assert_eq!(b.storage.get_instance_kv(id,"__agent__:work").await.unwrap(),Some(checkpoint),"stale agent must not erase successor progress");
+    assert_eq!(async { b.storage.resources()?.get_instance_kv(id,"__agent__:work").await }.await.unwrap(),Some(checkpoint),"stale agent must not erase successor progress");
     assert!(matches!(result,Err(StepError::ClaimLost)));
 });
 backend_test!(async fn failed_agent_checkpoint_load_is_not_a_fresh_start(b) {
@@ -66,10 +66,10 @@ backend_test!(async fn failed_agent_checkpoint_load_is_not_a_fresh_start(b) {
 backend_test!(async fn corrupt_agent_checkpoint_is_preserved_for_explicit_recovery(b) {
     let ctx=context(b.storage.clone()).await;
     let checkpoint=json!({"messages":[],"iteration":"broken","tool_calls_made":0});
-    b.storage.set_instance_kv(ctx.instance_id,"__agent__:work",&checkpoint).await.unwrap();
+    async { b.storage.resources()?.set_instance_kv(ctx.instance_id,"__agent__:work",&checkpoint).await }.await.unwrap();
     let id=ctx.instance_id;
     assert!(matches!(handle_agent(ctx).await,Err(StepError::Permanent{..})));
-    assert_eq!(b.storage.get_instance_kv(id,"__agent__:work").await.unwrap(),Some(checkpoint));
+    assert_eq!(async { b.storage.resources()?.get_instance_kv(id,"__agent__:work").await }.await.unwrap(),Some(checkpoint));
 });
 
 backend_test!(async fn checkpoint_load_failure_before_agent_admission_can_retry_same_effect(b) {
@@ -78,18 +78,18 @@ backend_test!(async fn checkpoint_load_failure_before_agent_admission_can_retry_
     use orch8_types::continuity::EffectState;
     let ctx=context(b.storage.clone()).await;
     let checkpoint=json!({"messages":[],"iteration":1,"tool_calls_made":0});
-    b.storage.set_instance_kv(ctx.instance_id,"__agent__:work",&checkpoint).await.unwrap();
+    async { b.storage.resources()?.set_instance_kv(ctx.instance_id,"__agent__:work",&checkpoint).await }.await.unwrap();
     let (storage,faults)=FaultStorage::wrap(b.storage.clone());
     faults.on("get_instance_kv_claimed").times(1).fail_transient();
     let exec=||StepExecParams {claim_token:ctx.claim_token,instance_id:ctx.instance_id,tenant_id:ctx.tenant_id.clone(),block_id:ctx.block_id.clone(),handler_name:"agent".into(),params:ctx.params.clone(),context:ctx.context.as_ref().clone(),attempt:0,timeout:None,externalize_threshold:0,wait_for_input:None,cache_key:None,output_schema:None};
     let mut registry=HandlerRegistry::new();orch8_engine::handlers::builtin::register_builtins(&mut registry);
     assert!(execute_step_dry(&storage,&registry,exec()).await.is_err());
-    let ledger=b.storage.get_continuity_execution_by_instance(&ctx.tenant_id,ctx.instance_id).await.unwrap().unwrap();
-    let receipts=b.storage.list_effect_receipts(&ctx.tenant_id,ledger.continuity_id,10).await.unwrap();
+    let ledger=async { b.storage.continuity()?.get_continuity_execution_by_instance(&ctx.tenant_id,ctx.instance_id).await }.await.unwrap().unwrap();
+    let receipts=async { b.storage.continuity()?.list_effect_receipts(&ctx.tenant_id,ledger.continuity_id,10).await }.await.unwrap();
     assert_eq!(receipts.len(),1);assert_eq!(receipts[0].state,EffectState::Prepared);
-    assert_eq!(b.storage.get_instance_kv(ctx.instance_id,"__agent__:work").await.unwrap(),Some(checkpoint));
+    assert_eq!(async { b.storage.resources()?.get_instance_kv(ctx.instance_id,"__agent__:work").await }.await.unwrap(),Some(checkpoint));
     let output=execute_step_dry(&storage,&registry,exec()).await.unwrap();
     assert_eq!(output.output["stop_reason"],"max_iterations");
-    assert!(b.storage.get_instance_kv(ctx.instance_id,"__agent__:work").await.unwrap().is_none());
-    assert_eq!(b.storage.list_effect_receipts(&ctx.tenant_id,ledger.continuity_id,10).await.unwrap()[0].state,EffectState::Committed);
+    assert!(async { b.storage.resources()?.get_instance_kv(ctx.instance_id,"__agent__:work").await }.await.unwrap().is_none());
+    assert_eq!(async { b.storage.continuity()?.list_effect_receipts(&ctx.tenant_id,ledger.continuity_id,10).await }.await.unwrap()[0].state,EffectState::Committed);
 });

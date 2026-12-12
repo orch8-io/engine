@@ -582,27 +582,16 @@ async fn pending_for(
             .filter_map(|node| crate::approvals::try_build_item(instance, node, sequence))
             .collect());
     }
-    let completed: HashSet<BlockId> = state
+    let completed = state
         .storage
-        .get_all_outputs(instance.id)
+        .get_completed_block_ids(instance.id)
         .await
-        .map_err(|e| ApiError::from_storage(e, "block_outputs"))?
-        .into_iter()
-        .map(|o| o.block_id)
-        .collect();
-    for block in &sequence.blocks {
-        if let BlockDefinition::Step(step) = block {
-            if completed.contains(&step.id) {
-                continue;
-            }
-            if let Some(human) = &step.wait_for_input {
-                return Ok(vec![crate::approvals::build_item_from_step(
-                    instance, step, human, sequence,
-                )]);
-            }
-        }
-    }
-    Ok(Vec::new())
+        .map_err(|e| ApiError::from_storage(e, "block_outputs"))?;
+    Ok(
+        crate::approvals::flat_approval_item(instance, sequence, &completed)
+            .into_iter()
+            .collect(),
+    )
 }
 
 fn to_embed(item: crate::approvals::ApprovalItem) -> EmbedApproval {
@@ -770,7 +759,7 @@ pub(crate) async fn resolve_approval(
     {
         payload["comment"] = serde_json::Value::String(comment.clone());
     }
-    let signal = Signal {
+    let mut signal = Signal {
         id: Uuid::now_v7(),
         instance_id: instance.id,
         signal_type: SignalType::Custom(format!("human_input:{}", block_id.as_str())),
@@ -779,6 +768,8 @@ pub(crate) async fn resolve_approval(
         created_at: Utc::now(),
         delivered_at: None,
     };
+    orch8_engine::durable_await::stamp_response(state.storage.as_ref(), &instance, &mut signal)
+        .await?;
     state
         .storage
         .enqueue_signal_if_active(&signal)
@@ -803,6 +794,7 @@ pub(crate) async fn resolve_approval(
             )
             .await;
     }
+    orch8_engine::scheduler_wake::notify(&state.storage);
     let entry = orch8_types::audit::AuditLogEntry {
         id: Uuid::now_v7(),
         instance_id: instance.id,

@@ -1,4 +1,5 @@
 //! Last-moment receipt admission must prove the live durable owner and claim.
+
 use chrono::Utc;
 use orch8_storage::{
     EffectDispatchFence, StorageBackend,
@@ -40,7 +41,14 @@ async fn fixture(
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    storage.create_continuity_execution(&owner).await.unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
     let receipt = EffectReceipt {
         id: EffectId::new(),
         tenant_id: instance.tenant_id.clone(),
@@ -58,7 +66,9 @@ async fn fixture(
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };
-    storage.create_effect_receipt(&receipt).await.unwrap();
+    async { storage.continuity()?.create_effect_receipt(&receipt).await }
+        .await
+        .unwrap();
     let fence = EffectDispatchFence {
         instance_id: instance.id,
         epoch: owner.epoch,
@@ -73,49 +83,49 @@ orch8_storage::backend_test!(async fn owned_dispatch_rejects_stale_authority_wit
         let (instance,owner,mut next,fence)=fixture(&b.storage).await;
         next.state=EffectState::Dispatched;next.updated_at=Utc::now();
         let mut bad=fence;bad.epoch=bad.epoch.checked_next().unwrap();
-        assert_eq!(b.storage.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&bad,guarded).await.unwrap(),EffectDispatchOutcome::Stale);
+        assert_eq!(async { b.storage.continuity()?.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&bad,guarded).await }.await.unwrap(),EffectDispatchOutcome::Stale);
         bad=fence;bad.owner_runtime_id=RuntimeId::new();
-        assert_eq!(b.storage.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&bad,guarded).await.unwrap(),EffectDispatchOutcome::Stale);
+        assert_eq!(async { b.storage.continuity()?.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&bad,guarded).await }.await.unwrap(),EffectDispatchOutcome::Stale);
         bad=fence;bad.claim_token=Some(Utc::now()+chrono::Duration::days(1));
-        assert_eq!(b.storage.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&bad,guarded).await.unwrap(),EffectDispatchOutcome::Stale);
+        assert_eq!(async { b.storage.continuity()?.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&bad,guarded).await }.await.unwrap(),EffectDispatchOutcome::Stale);
         for state in [InstanceState::Paused,InstanceState::Cancelled,InstanceState::Completed] {
             b.storage.update_instance_state(instance.id,state,None).await.unwrap();
-            assert_eq!(b.storage.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&fence,guarded).await.unwrap(),EffectDispatchOutcome::Stale);
+            assert_eq!(async { b.storage.continuity()?.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&fence,guarded).await }.await.unwrap(),EffectDispatchOutcome::Stale);
         }
         // Restore a new live claim; the old one cannot be silently adopted.
         let now=Utc::now();
         b.storage.update_instance_state(instance.id,InstanceState::Scheduled,Some(now)).await.unwrap();
         let reclaimed=b.storage.claim_due_instances(now+chrono::Duration::seconds(1),1,0).await.unwrap().pop().unwrap();
         let mut fresh=fence;fresh.claim_token=reclaimed.claimed_at;
-        assert_eq!(b.storage.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&fence,guarded).await.unwrap(),EffectDispatchOutcome::Stale);
+        assert_eq!(async { b.storage.continuity()?.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&fence,guarded).await }.await.unwrap(),EffectDispatchOutcome::Stale);
         let mut transferring=owner.clone();transferring.state=OwnershipState::Transferring;
-        assert!(b.storage.cas_continuity_owner(&instance.tenant_id,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&transferring).await.unwrap());
-        assert_eq!(b.storage.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&fresh,guarded).await.unwrap(),EffectDispatchOutcome::Stale);
-        assert!(b.storage.cas_continuity_owner(&instance.tenant_id,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&owner).await.unwrap());
+        assert!(async { b.storage.continuity()?.cas_continuity_owner(&instance.tenant_id,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&transferring).await }.await.unwrap());
+        assert_eq!(async { b.storage.continuity()?.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&fresh,guarded).await }.await.unwrap(),EffectDispatchOutcome::Stale);
+        assert!(async { b.storage.continuity()?.cas_continuity_owner(&instance.tenant_id,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&owner).await }.await.unwrap());
         let mut changed=next.clone();changed.request_sha256="substituted".into();
-        assert_eq!(b.storage.dispatch_effect_receipt_owned(&instance.tenant_id,&changed,&fresh,guarded).await.unwrap(),EffectDispatchOutcome::Stale);
-        assert_eq!(b.storage.dispatch_effect_receipt_owned(&TenantId::new("foreign").unwrap(),&next,&fresh,guarded).await.unwrap(),EffectDispatchOutcome::Stale);
-        assert_eq!(b.storage.get_effect_receipt(&instance.tenant_id,next.id).await.unwrap().unwrap().state,EffectState::Prepared);
+        assert_eq!(async { b.storage.continuity()?.dispatch_effect_receipt_owned(&instance.tenant_id,&changed,&fresh,guarded).await }.await.unwrap(),EffectDispatchOutcome::Stale);
+        assert_eq!(async { b.storage.continuity()?.dispatch_effect_receipt_owned(&TenantId::new("foreign").unwrap(),&next,&fresh,guarded).await }.await.unwrap(),EffectDispatchOutcome::Stale);
+        assert_eq!(async { b.storage.continuity()?.get_effect_receipt(&instance.tenant_id,next.id).await }.await.unwrap().unwrap().state,EffectState::Prepared);
         // Loop/reset recovery may reuse the logical key. An old admission
         // cannot adopt a newly created receipt row with that same ID.
-        let mut reissued=b.storage.get_effect_receipt(&instance.tenant_id,next.id).await.unwrap().unwrap();
-        b.storage.delete_effect_receipts_for_blocks(&instance.tenant_id,instance.id,std::slice::from_ref(&next.block_id)).await.unwrap();
+        let mut reissued=async { b.storage.continuity()?.get_effect_receipt(&instance.tenant_id,next.id).await }.await.unwrap().unwrap();
+        async { b.storage.continuity()?.delete_effect_receipts_for_blocks(&instance.tenant_id,instance.id,std::slice::from_ref(&next.block_id)).await }.await.unwrap();
         reissued.created_at+=chrono::Duration::seconds(1);reissued.updated_at=reissued.created_at;
-        b.storage.create_effect_receipt(&reissued).await.unwrap();
-        assert_eq!(b.storage.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&fresh,guarded).await.unwrap(),EffectDispatchOutcome::Stale);
+        async { b.storage.continuity()?.create_effect_receipt(&reissued).await }.await.unwrap();
+        assert_eq!(async { b.storage.continuity()?.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&fresh,guarded).await }.await.unwrap(),EffectDispatchOutcome::Stale);
         next.created_at=reissued.created_at;next.updated_at=reissued.updated_at+chrono::Duration::milliseconds(1);
-        assert_eq!(b.storage.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&fresh,guarded).await.unwrap(),EffectDispatchOutcome::Dispatched);
-        assert_eq!(b.storage.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&fresh,guarded).await.unwrap(),EffectDispatchOutcome::Stale);
+        assert_eq!(async { b.storage.continuity()?.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&fresh,guarded).await }.await.unwrap(),EffectDispatchOutcome::Dispatched);
+        assert_eq!(async { b.storage.continuity()?.dispatch_effect_receipt_owned(&instance.tenant_id,&next,&fresh,guarded).await }.await.unwrap(),EffectDispatchOutcome::Stale);
     }
 });
 
 orch8_storage::backend_test!(async fn owned_guarded_dispatch_serializes_matching_attempts(b) {
     let (instance,_owner,mut left,fence)=fixture(&b.storage).await;
     let mut right=left.clone();right.id=EffectId::new();right.block_id=BlockId::new("other");
-    b.storage.create_effect_receipt(&right).await.unwrap();
+    async { b.storage.continuity()?.create_effect_receipt(&right).await }.await.unwrap();
     left.state=EffectState::Dispatched;left.updated_at=Utc::now();
     right.state=EffectState::Dispatched;right.updated_at=Utc::now();
-    let (a,c)=tokio::join!(b.storage.dispatch_effect_receipt_owned(&instance.tenant_id,&left,&fence,true),b.storage.dispatch_effect_receipt_owned(&instance.tenant_id,&right,&fence,true));
+    let (a,c)=tokio::join!(async { b.storage.continuity()?.dispatch_effect_receipt_owned(&instance.tenant_id,&left,&fence,true).await },async { b.storage.continuity()?.dispatch_effect_receipt_owned(&instance.tenant_id,&right,&fence,true).await });
     let outcomes=[a.unwrap(),c.unwrap()];
     assert_eq!(outcomes.iter().filter(|outcome|**outcome==EffectDispatchOutcome::Dispatched).count(),1);
     assert_eq!(outcomes.iter().filter(|outcome|**outcome==EffectDispatchOutcome::Duplicate).count(),1);
@@ -134,7 +144,7 @@ orch8_storage::backend_test!(kinds=[postgres,encrypted_postgres], async fn owned
             sqlx::query("UPDATE task_instances SET claimed_at=$1 WHERE id=$2").bind(fence.claim_token.unwrap()+chrono::Duration::seconds(1)).bind(instance.id.into_uuid()).execute(&mut *writer).await.unwrap();
         }
         let store=b.storage.clone();let tenant=instance.tenant_id.clone();
-        let dispatch=tokio::spawn(async move {store.dispatch_effect_receipt_owned(&tenant,&next,&fence,false).await});
+        let dispatch=tokio::spawn(async move {async { store.continuity()?.dispatch_effect_receipt_owned(&tenant,&next,&fence,false).await }.await});
         tokio::time::timeout(std::time::Duration::from_secs(5),async {
             loop {
                 let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))").bind(writer_pid).fetch_one(b.pg_pool()).await.unwrap();
@@ -145,6 +155,6 @@ orch8_storage::backend_test!(kinds=[postgres,encrypted_postgres], async fn owned
         }).await.expect("dispatch must reach the held owner/instance lock");
         writer.commit().await.unwrap();
         assert_eq!(dispatch.await.unwrap().unwrap(),EffectDispatchOutcome::Stale);
-        assert_eq!(b.storage.list_effect_receipts(&instance.tenant_id,owner.continuity_id,10).await.unwrap()[0].state,EffectState::Prepared);
+        assert_eq!(async { b.storage.continuity()?.list_effect_receipts(&instance.tenant_id,owner.continuity_id,10).await }.await.unwrap()[0].state,EffectState::Prepared);
     }
 });

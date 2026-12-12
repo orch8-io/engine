@@ -175,9 +175,8 @@ mod tests {
     use crate::expression::evaluate_condition;
     use crate::externalized;
     use chrono::Utc;
-    use orch8_storage::{
-        ExecutionTreeStore, InstanceStore, OutputStore, ResourceStore, sqlite::SqliteStorage,
-    };
+    use orch8_storage::OptionalCapabilities as _;
+    use orch8_storage::{ExecutionTreeStore, InstanceStore, OutputStore, sqlite::SqliteStorage};
     use orch8_types::context::ExecutionContext;
     use orch8_types::ids::{BlockId, InstanceId, Namespace, SequenceId, TenantId};
     use orch8_types::instance::{InstanceState, Priority, TaskInstance};
@@ -292,10 +291,14 @@ mod tests {
         let storage = SqliteStorage::in_memory().await.unwrap();
         let instance_id = InstanceId::new();
         seed_instance(&storage, instance_id).await;
-        storage
-            .save_externalized_state(instance_id, "inst:ctx:data:status", &json!("active"))
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .save_externalized_state(instance_id, "inst:ctx:data:status", &json!("active"))
+                .await
+        }
+        .await
+        .unwrap();
 
         let router = RouterDef {
             id: BlockId::new("r"),

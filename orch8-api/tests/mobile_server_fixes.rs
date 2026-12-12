@@ -2,8 +2,9 @@
 //! MS-12, MS-14) at the HTTP layer.
 
 use orch8_api::test_harness::{TestServer, spawn_test_server, spawn_test_server_with_mobile_sync};
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::testing::fixtures::SequenceBuilder;
-use orch8_storage::{AdminStore, MobileCommand, MobileSyncStore, SequenceStore};
+use orch8_storage::{AdminStore, MobileCommand, SequenceStore};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
@@ -444,8 +445,17 @@ async fn one_corrupt_command_is_skipped_not_fatal_to_the_sync_response() {
         payload: "{{not json".into(),
         ..good.clone()
     };
-    srv.storage.create_mobile_command(&bad).await.unwrap();
-    srv.storage.create_mobile_command(&good).await.unwrap();
+    async { srv.storage.mobile_sync()?.create_mobile_command(&bad).await }
+        .await
+        .unwrap();
+    async {
+        srv.storage
+            .mobile_sync()?
+            .create_mobile_command(&good)
+            .await
+    }
+    .await
+    .unwrap();
 
     let resp = sync(&srv, &client, json!({})).await;
     assert_eq!(
@@ -472,11 +482,14 @@ async fn retried_step_delegation_does_not_mint_a_second_command() {
             StatusCode::OK
         );
     }
-    let pending = srv
-        .storage
-        .fetch_pending_commands(DEVICE_ID, 50)
-        .await
-        .unwrap();
+    let pending = async {
+        srv.storage
+            .mobile_sync()?
+            .fetch_pending_commands(DEVICE_ID, 50)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(
         pending
             .iter()
@@ -491,11 +504,14 @@ async fn retried_step_delegation_does_not_mint_a_second_command() {
         "handler": "h", "params": {}
     }]});
     assert_eq!(sync(&srv, &client, other).await.status(), StatusCode::OK);
-    let pending = srv
-        .storage
-        .fetch_pending_commands(DEVICE_ID, 50)
-        .await
-        .unwrap();
+    let pending = async {
+        srv.storage
+            .mobile_sync()?
+            .fetch_pending_commands(DEVICE_ID, 50)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(pending.len(), 2);
 }
 
@@ -518,10 +534,13 @@ async fn full_five_hundred_item_sync_succeeds() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(!statuses(&srv, &client).await.is_empty());
-    let all = srv
-        .storage
-        .list_mobile_instance_status(None, Some(DEVICE_ID), 1_000)
-        .await
-        .unwrap();
+    let all = async {
+        srv.storage
+            .mobile_sync()?
+            .list_mobile_instance_status(None, Some(DEVICE_ID), 1_000)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(all.len(), 500);
 }

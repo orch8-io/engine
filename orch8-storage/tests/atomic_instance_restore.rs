@@ -1,4 +1,5 @@
 //! Instance imports are atomic, owner-scoped, idempotent, and race-safe.
+
 use chrono::{Duration, Timelike, Utc};
 use orch8_storage::testing::backends::{RawPool, TestBackend};
 use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder, step};
@@ -142,12 +143,12 @@ backend_test!(async fn concurrent_restore_publishes_one_complete_instance(b) {
     assert_eq!(outputs[0].id, snapshot.outputs[0].id);
     assert_eq!(outputs[0].output, snapshot.outputs[0].output);
     assert_eq!(outputs[0].created_at, snapshot.outputs[0].created_at);
-    assert_eq!(b.storage.list_externalized_entries(id, None, 10).await.unwrap(), snapshot.payloads);
+    assert_eq!(async { b.storage.resources()?.list_externalized_entries(id, None, 10).await }.await.unwrap(), snapshot.payloads);
     snapshot.instance.context.data = json!({"overwrite": "forbidden"});
     snapshot.payloads[0].payload = json!("do not replace existing data");
     assert!(!b.storage.restore_instance_snapshot(&snapshot).await.unwrap());
     assert_eq!(b.storage.get_instance(id).await.unwrap().unwrap().context.data, stored.context.data);
-    assert_eq!(b.storage.get_externalized_state(id, &snapshot.payloads[0].ref_key).await.unwrap(), Some(json!({"private": "original-payload".repeat(200)})));
+    assert_eq!(async { b.storage.resources()?.get_externalized_state(id, &snapshot.payloads[0].ref_key).await }.await.unwrap(), Some(json!({"private": "original-payload".repeat(200)})));
 });
 
 backend_test!(async fn payload_collision_rolls_back_the_entire_import(b) {
@@ -159,13 +160,13 @@ backend_test!(async fn payload_collision_rolls_back_the_entire_import(b) {
     let mut original = snapshot.payloads[0].clone();
     original.instance_id = other.id;
     original.payload = json!({"owner": "existing"});
-    b.storage.restore_externalized_entry(&original).await.unwrap();
+    async { b.storage.resources()?.restore_externalized_entry(&original).await }.await.unwrap();
     assert!(b.storage.restore_instance_snapshot(&snapshot).await.is_err());
     assert!(b.storage.get_instance(snapshot.instance.id).await.unwrap().is_none());
     assert!(b.storage.get_execution_tree(snapshot.instance.id).await.unwrap().is_empty());
     assert!(b.storage.get_all_outputs(snapshot.instance.id).await.unwrap().is_empty());
-    assert!(b.storage.list_externalized_entries(snapshot.instance.id, None, 10).await.unwrap().is_empty());
-    assert_eq!(b.storage.get_externalized_state(other.id, &original.ref_key).await.unwrap(), Some(original.payload));
+    assert!(async { b.storage.resources()?.list_externalized_entries(snapshot.instance.id, None, 10).await }.await.unwrap().is_empty());
+    assert_eq!(async { b.storage.resources()?.get_externalized_state(other.id, &original.ref_key).await }.await.unwrap(), Some(original.payload));
 });
 
 backend_test!(async fn public_atomic_restore_conformance(b) {
@@ -208,13 +209,13 @@ backend_test!(async fn migration_checkpoint_conflict_rolls_back_the_kv_write_and
     b.storage.create_instance(&other).await.unwrap();
     let now = Utc::now().with_nanosecond(123_456_000).unwrap();
     let occupied = Checkpoint { id: uuid::Uuid::now_v7(), instance_id: other.id, checkpoint_data: json!({}), created_at: now };
-    b.storage.save_checkpoint(&occupied).await.unwrap();
+    async { b.storage.resources()?.save_checkpoint(&occupied).await }.await.unwrap();
     let owner = ContinuityExecution {
         continuity_id: ContinuityId::new(), tenant_id: sequence.tenant_id,
         current_instance_id: imported.id, owner_runtime_id: RuntimeId::new(),
         epoch: ExecutionEpoch::from_u64(1), state: OwnershipState::Transferring, updated_at: now,
     };
-    b.storage.create_continuity_execution(&owner).await.unwrap();
+    async { b.storage.continuity()?.create_continuity_execution(&owner).await }.await.unwrap();
     let mut state = MigratedInstanceState {
         instance_kv: vec![InstanceKvEntry {
             instance_id: imported.id, key: "value".into(), value: json!(7), updated_at: now,
@@ -222,17 +223,17 @@ backend_test!(async fn migration_checkpoint_conflict_rolls_back_the_kv_write_and
         }],
         checkpoints: vec![Checkpoint { instance_id: imported.id, ..occupied }],
     };
-    assert!(b.storage.release_migrated_instance(&owner, &state).await.is_err());
-    assert!(b.storage.list_instance_kv_page(imported.id, None, 10).await.unwrap().is_empty());
-    let staged = b.storage.get_continuity_execution(&owner.tenant_id, owner.continuity_id).await.unwrap().unwrap();
+    assert!(async { b.storage.continuity()?.release_migrated_instance(&owner, &state).await }.await.is_err());
+    assert!(async { b.storage.resources()?.list_instance_kv_page(imported.id, None, 10).await }.await.unwrap().is_empty());
+    let staged = async { b.storage.continuity()?.get_continuity_execution(&owner.tenant_id, owner.continuity_id).await }.await.unwrap().unwrap();
     assert_eq!(staged.state, OwnershipState::Transferring);
     state.checkpoints[0].id = uuid::Uuid::now_v7();
-    assert!(b.storage.release_migrated_instance(&owner, &state).await.unwrap());
-    assert!(!b.storage.release_migrated_instance(&owner, &state).await.unwrap());
-    assert_eq!(b.storage.list_instance_kv_page(imported.id, None, 10).await.unwrap(), state.instance_kv);
-    assert_eq!(b.storage.get_latest_checkpoint(imported.id).await.unwrap().unwrap().id, state.checkpoints[0].id);
-    assert!(b.storage.prune_checkpoints_at_epoch(&owner.tenant_id, imported.id, 0, 0).await.unwrap().is_none());
-    assert_eq!(b.storage.prune_checkpoints_at_epoch(&owner.tenant_id, imported.id, 1, 0).await.unwrap(), Some(1));
+    assert!(async { b.storage.continuity()?.release_migrated_instance(&owner, &state).await }.await.unwrap());
+    assert!(!async { b.storage.continuity()?.release_migrated_instance(&owner, &state).await }.await.unwrap());
+    assert_eq!(async { b.storage.resources()?.list_instance_kv_page(imported.id, None, 10).await }.await.unwrap(), state.instance_kv);
+    assert_eq!(async { b.storage.resources()?.get_latest_checkpoint(imported.id).await }.await.unwrap().unwrap().id, state.checkpoints[0].id);
+    assert!(async { b.storage.resources()?.prune_checkpoints_at_epoch(&owner.tenant_id, imported.id, 0, 0).await }.await.unwrap().is_none());
+    assert_eq!(async { b.storage.resources()?.prune_checkpoints_at_epoch(&owner.tenant_id, imported.id, 1, 0).await }.await.unwrap(), Some(1));
 });
 
 backend_test!(async fn invalid_snapshot_rows_never_create_an_instance(b) {
@@ -270,7 +271,7 @@ backend_test!(async fn checkpoint_identity_collision_rolls_back_history_and_inst
         checkpoint_data: json!({"state": "existing"}),
         created_at: Utc::now(),
     };
-    b.storage.save_checkpoint(&occupied).await.unwrap();
+    async { b.storage.resources()?.save_checkpoint(&occupied).await }.await.unwrap();
     let id = imported.instance.id;
     let checkpoints = [
         Checkpoint { id: uuid::Uuid::new_v4(), instance_id: id, ..occupied.clone() },
@@ -278,10 +279,10 @@ backend_test!(async fn checkpoint_identity_collision_rolls_back_history_and_inst
     ];
     assert!(b.storage.restore_instance_snapshot_with_history(&imported, &InstanceHistory { checkpoints: checkpoints.to_vec(), ..InstanceHistory::default() }).await.is_err());
     assert!(b.storage.get_instance(id).await.unwrap().is_none());
-    assert!(b.storage.get_latest_checkpoint(id).await.unwrap().is_none());
+    assert!(async { b.storage.resources()?.get_latest_checkpoint(id).await }.await.unwrap().is_none());
     assert!(b.storage.get_execution_tree(id).await.unwrap().is_empty());
     assert_eq!(
-        b.storage.get_latest_checkpoint(owner.id).await.unwrap().unwrap().checkpoint_data,
+        async { b.storage.resources()?.get_latest_checkpoint(owner.id).await }.await.unwrap().unwrap().checkpoint_data,
         occupied.checkpoint_data
     );
 
@@ -350,14 +351,14 @@ backend_test!(async fn instance_kv_import_keeps_expiry_and_checks_ownership(b) {
 
     let history = InstanceHistory { state: vec![expired.clone(), present.clone()], ..InstanceHistory::default() };
     assert!(b.storage.restore_instance_snapshot_with_history(&imported, &history).await.unwrap());
-    assert_eq!(b.storage.get_instance_kv(id, "").await.unwrap(), None);
-    assert_eq!(b.storage.get_instance_kv(id, "live").await.unwrap(), Some(json!(false)));
-    assert_eq!(b.storage.get_all_instance_kv(id).await.unwrap().len(), 1);
+    assert_eq!(async { b.storage.resources()?.get_instance_kv(id, "").await }.await.unwrap(), None);
+    assert_eq!(async { b.storage.resources()?.get_instance_kv(id, "live").await }.await.unwrap(), Some(json!(false)));
+    assert_eq!(async { b.storage.resources()?.get_all_instance_kv(id).await }.await.unwrap().len(), 1);
 
-    let first = b.storage.list_instance_kv_page(id, None, 1).await.unwrap();
+    let first = async { b.storage.resources()?.list_instance_kv_page(id, None, 1).await }.await.unwrap();
     assert_eq!(first[0].key, expired.key);
     assert_eq!(first[0].expires_at, expired.expires_at);
-    let second = b.storage.list_instance_kv_page(id, Some(&first[0].key), 1).await.unwrap();
+    let second = async { b.storage.resources()?.list_instance_kv_page(id, Some(&first[0].key), 1).await }.await.unwrap();
     assert_eq!(second[0].key, present.key);
     assert_eq!(second[0].updated_at, present.updated_at);
     assert_eq!(second[0].expires_at, present.expires_at);
@@ -385,7 +386,7 @@ backend_test!(async fn effect_receipt_collision_rolls_back_owner_and_instance(b)
         state: OwnershipState::Owned,
         updated_at: now,
     };
-    b.storage.create_continuity_execution(&owner).await.unwrap();
+    async { b.storage.continuity()?.create_continuity_execution(&owner).await }.await.unwrap();
     let receipt = EffectReceipt {
         id: EffectId::new(),
         instance_id: existing.id,
@@ -403,7 +404,7 @@ backend_test!(async fn effect_receipt_collision_rolls_back_owner_and_instance(b)
         created_at: now,
         updated_at: now,
     };
-    b.storage.create_effect_receipt(&receipt).await.unwrap();
+    async { b.storage.continuity()?.create_effect_receipt(&receipt).await }.await.unwrap();
     let id = imported.instance.id;
     let recovery_owner = ContinuityExecution { continuity_id: ContinuityId::new(), current_instance_id: id, ..owner.clone() };
     let recovered = EffectReceipt { instance_id: id, continuity_id: recovery_owner.continuity_id, ..receipt.clone() };
@@ -416,8 +417,8 @@ backend_test!(async fn effect_receipt_collision_rolls_back_owner_and_instance(b)
 
     assert!(b.storage.restore_instance_snapshot_with_history(&imported, &history).await.is_err());
     assert!(b.storage.get_instance(id).await.unwrap().is_none());
-    assert!(b.storage.get_continuity_execution(&owner.tenant_id, recovery_owner.continuity_id).await.unwrap().is_none());
-    assert_eq!(b.storage.get_effect_receipt(&owner.tenant_id, receipt.id).await.unwrap(), Some(receipt));
+    assert!(async { b.storage.continuity()?.get_continuity_execution(&owner.tenant_id, recovery_owner.continuity_id).await }.await.unwrap().is_none());
+    assert_eq!(async { b.storage.continuity()?.get_effect_receipt(&owner.tenant_id, receipt.id).await }.await.unwrap(), Some(receipt));
 });
 
 backend_test!(async fn worker_restore_preserves_live_activation_and_renews_authority(b) {

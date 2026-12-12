@@ -1,6 +1,7 @@
 use chrono::Utc;
 use orch8_api::test_harness::{TestServer, spawn_test_server_with_artifacts};
-use orch8_storage::{ContinuityStore, InstanceStore, OutputStore, ResourceStore, WorkerStore};
+use orch8_storage::OptionalCapabilities as _;
+use orch8_storage::{InstanceStore, OutputStore, WorkerStore};
 use orch8_types::continuity::CapsuleRequirements;
 use orch8_types::ids::{BlockId, InstanceId, TenantId};
 use orch8_types::worker::{WorkerTask, WorkerTaskState};
@@ -242,11 +243,15 @@ async fn capability_poll_claims_only_compatible_queue_task_and_records_runtime()
             .state,
         WorkerTaskState::Pending
     );
-    let advertisements = server
-        .storage
-        .list_runtime_capabilities(&TenantId::unchecked(tenant), Utc::now(), 10)
-        .await
-        .unwrap();
+    let advertisements = async {
+        server
+            .storage
+            .continuity()?
+            .list_runtime_capabilities(&TenantId::unchecked(tenant), Utc::now(), 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(advertisements.len(), 1);
     assert_eq!(
         advertisements[0].runtime_id.to_string(),
@@ -474,12 +479,16 @@ async fn artifact_upload_rejects_sha256_mismatch_without_storing_bytes() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(response.text().await.unwrap().contains("sha256 mismatch"));
     assert!(
-        server
-            .storage
-            .get_artifact(&format!("{}/{upload_id}", task.instance_id))
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            server
+                .storage
+                .resources()?
+                .get_artifact(&format!("{}/{upload_id}", task.instance_id))
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -507,12 +516,16 @@ async fn artifact_upload_obeys_the_global_ten_mebibyte_limit() {
 
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert!(
-        server
-            .storage
-            .get_artifact(&format!("{}/{upload_id}", task.instance_id))
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            server
+                .storage
+                .resources()?
+                .get_artifact(&format!("{}/{upload_id}", task.instance_id))
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -539,12 +552,16 @@ async fn artifact_upload_rejects_stale_claim_epoch_without_storing_bytes() {
 
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert!(
-        server
-            .storage
-            .get_artifact(&format!("{}/{upload_id}", task.instance_id))
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            server
+                .storage
+                .resources()?
+                .get_artifact(&format!("{}/{upload_id}", task.instance_id))
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
     let attempts = server
         .storage
@@ -634,11 +651,15 @@ async fn worker_completion_is_fenced_on_continuity_ownership_epoch() {
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    server
-        .storage
-        .create_continuity_execution(&execution)
-        .await
-        .unwrap();
+    async {
+        server
+            .storage
+            .continuity()?
+            .create_continuity_execution(&execution)
+            .await
+    }
+    .await
+    .unwrap();
     let mut task = worker_task(
         instance,
         "fenced",
@@ -668,17 +689,21 @@ async fn worker_completion_is_fenced_on_continuity_ownership_epoch() {
     let mut moved = execution.clone();
     moved.epoch = ExecutionEpoch::from_u64(1);
     assert!(
-        server
-            .storage
-            .cas_continuity_owner(
-                &execution.tenant_id,
-                execution.continuity_id,
-                execution.epoch,
-                execution.owner_runtime_id,
-                &moved,
-            )
-            .await
-            .unwrap()
+        async {
+            server
+                .storage
+                .continuity()?
+                .cas_continuity_owner(
+                    &execution.tenant_id,
+                    execution.continuity_id,
+                    execution.epoch,
+                    execution.owner_runtime_id,
+                    &moved,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     for op in ["heartbeat", "complete", "fail"] {
         let response = client
@@ -854,12 +879,17 @@ async fn repeated_fail_by_the_same_lease_is_idempotent() {
         )
         .await
         .unwrap();
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(server.storage.as_ref()).await;
     assert_eq!(
-        server
-            .storage
-            .purge_terminal_instances(&[task.instance_id])
-            .await
-            .unwrap(),
+        async {
+            server
+                .storage
+                .resources()?
+                .purge_terminal_instances(&[task.instance_id])
+                .await
+        }
+        .await
+        .unwrap(),
         1
     );
     let replay =

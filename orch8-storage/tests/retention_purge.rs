@@ -152,18 +152,22 @@ async fn effect_gc_fixture(
     let previous = instance(&tenant, seq.id, InstanceState::Running, None);
     create(storage, &backend.raw, &previous).await;
     let continuity_id = ContinuityId::new();
-    storage
-        .create_continuity_execution(&ContinuityExecution {
-            continuity_id,
-            tenant_id: tenant.clone(),
-            current_instance_id: done.id,
-            owner_runtime_id: RuntimeId::new(),
-            epoch: ExecutionEpoch::initial(),
-            state: OwnershipState::Owned,
-            updated_at: y2000(),
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&ContinuityExecution {
+                continuity_id,
+                tenant_id: tenant.clone(),
+                current_instance_id: done.id,
+                owner_runtime_id: RuntimeId::new(),
+                epoch: ExecutionEpoch::initial(),
+                state: OwnershipState::Owned,
+                updated_at: y2000(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let receipt = EffectReceipt {
         id: EffectId::new(),
         tenant_id: tenant.clone(),
@@ -181,7 +185,9 @@ async fn effect_gc_fixture(
         created_at: y2000(),
         updated_at: y2000(),
     };
-    storage.create_effect_receipt(&receipt).await.unwrap();
+    async { storage.continuity()?.create_effect_receipt(&receipt).await }
+        .await
+        .unwrap();
     (done, receipt)
 }
 
@@ -197,36 +203,71 @@ async fn purge_preserves_ambiguous_effect_evidence() {
             for ambiguous in [EffectState::Dispatched, EffectState::Unknown] {
                 let (done, mut receipt) = effect_gc_fixture(&backend, historical).await;
                 let tenant = receipt.tenant_id.clone();
-                let candidates = storage
-                    .list_instance_gc_candidates(Utc::now(), 10_000)
-                    .await
-                    .unwrap();
+                let candidates = async {
+                    storage
+                        .resources()?
+                        .list_instance_gc_candidates(Utc::now(), 10_000)
+                        .await
+                }
+                .await
+                .unwrap();
                 assert!(candidates.contains(&done.id), "prepared intent permits GC");
                 receipt.state = ambiguous;
                 assert!(
-                    storage
-                        .cas_effect_receipt(&tenant, receipt.id, EffectState::Prepared, &receipt)
-                        .await
-                        .unwrap()
-                );
-                let candidates = storage
-                    .list_instance_gc_candidates(Utc::now(), 10_000)
+                    async {
+                        storage
+                            .continuity()?
+                            .cas_effect_receipt(
+                                &tenant,
+                                receipt.id,
+                                EffectState::Prepared,
+                                &receipt,
+                            )
+                            .await
+                    }
                     .await
-                    .unwrap();
-                let deleted = storage.purge_terminal_instances(&[done.id]).await.unwrap();
+                    .unwrap()
+                );
+                let candidates = async {
+                    storage
+                        .resources()?
+                        .list_instance_gc_candidates(Utc::now(), 10_000)
+                        .await
+                }
+                .await
+                .unwrap();
+                let deleted = async {
+                    storage
+                        .resources()?
+                        .purge_terminal_instances(&[done.id])
+                        .await
+                }
+                .await
+                .unwrap();
                 if candidates.contains(&done.id) || deleted != 0 {
                     failures.push(format!("{} historical={historical} state={ambiguous:?}: listed={}, deleted={deleted}", backend.name(), candidates.contains(&done.id)));
                     continue;
                 }
                 receipt.state = EffectState::Verified;
                 assert!(
-                    storage
-                        .cas_effect_receipt(&tenant, receipt.id, ambiguous, &receipt)
-                        .await
-                        .unwrap()
+                    async {
+                        storage
+                            .continuity()?
+                            .cas_effect_receipt(&tenant, receipt.id, ambiguous, &receipt)
+                            .await
+                    }
+                    .await
+                    .unwrap()
                 );
                 assert_eq!(
-                    storage.purge_terminal_instances(&[done.id]).await.unwrap(),
+                    async {
+                        storage
+                            .resources()?
+                            .purge_terminal_instances(&[done.id])
+                            .await
+                    }
+                    .await
+                    .unwrap(),
                     1
                 );
             }
@@ -239,6 +280,8 @@ async fn purge_preserves_ambiguous_effect_evidence() {
 async fn effect_retention_preserves_families_without_starving_other_tenants() {
     for backend in backends().await {
         let storage = backend.storage.as_ref();
+        let resources = storage.resources().unwrap();
+        let continuity = storage.continuity().unwrap();
         let (done, mut receipt) = effect_gc_fixture(&backend, false).await;
         let parent = instance(
             &done.tenant_id,
@@ -267,12 +310,12 @@ async fn effect_retention_preserves_families_without_starving_other_tenants() {
         }
         receipt.state = EffectState::Unknown;
         assert!(
-            storage
+            continuity
                 .cas_effect_receipt(
                     &receipt.tenant_id,
                     receipt.id,
                     EffectState::Prepared,
-                    &receipt
+                    &receipt,
                 )
                 .await
                 .unwrap()
@@ -297,19 +340,19 @@ async fn effect_retention_preserves_families_without_starving_other_tenants() {
         let mut foreign_reference = receipt.clone();
         foreign_reference.id = EffectId::new();
         foreign_reference.instance_id = free.id;
-        storage
+        continuity
             .create_effect_receipt(&foreign_reference)
             .await
             .unwrap();
         assert_eq!(
-            storage
+            resources
                 .list_instance_gc_candidates(Utc::now(), 1)
                 .await
                 .unwrap(),
             vec![free.id]
         );
         assert_eq!(
-            storage
+            resources
                 .purge_terminal_instances(&[parent.id, done.id, free.id])
                 .await
                 .unwrap(),
@@ -318,14 +361,14 @@ async fn effect_retention_preserves_families_without_starving_other_tenants() {
         for item in [&mut receipt, &mut foreign_reference] {
             item.state = EffectState::Verified;
             assert!(
-                storage
+                continuity
                     .cas_effect_receipt(&item.tenant_id, item.id, EffectState::Unknown, item)
                     .await
                     .unwrap()
             );
         }
         assert_eq!(
-            storage
+            resources
                 .purge_terminal_instances(&[parent.id, done.id])
                 .await
                 .unwrap(),
@@ -345,7 +388,15 @@ async fn postgres_purge_rechecks_after_concurrent_effect_dispatch() {
     let mut later = receipt.clone();
     later.id = EffectId::from_uuid(Uuid::nil());
     later.created_at += chrono::Duration::seconds(1);
-    backend.storage.create_effect_receipt(&later).await.unwrap();
+    async {
+        backend
+            .storage
+            .continuity()?
+            .create_effect_receipt(&later)
+            .await
+    }
+    .await
+    .unwrap();
     let mut writer = backend.pg_pool().begin().await.unwrap();
     let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *writer)
@@ -359,7 +410,15 @@ async fn postgres_purge_rechecks_after_concurrent_effect_dispatch() {
         .await
         .unwrap();
     let storage = Arc::clone(&backend.storage);
-    let purge = tokio::spawn(async move { storage.purge_terminal_instances(&[done.id]).await });
+    let purge = tokio::spawn(async move {
+        async {
+            storage
+                .resources()?
+                .purge_terminal_instances(&[done.id])
+                .await
+        }
+        .await
+    });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let blocked: bool = sqlx::query_scalar(
@@ -379,23 +438,31 @@ async fn postgres_purge_rechecks_after_concurrent_effect_dispatch() {
     assert_eq!(purge.await.unwrap().unwrap(), 0);
     receipt.state = EffectState::Verified;
     assert!(
-        backend
-            .storage
-            .cas_effect_receipt(
-                &receipt.tenant_id,
-                receipt.id,
-                EffectState::Dispatched,
-                &receipt
-            )
-            .await
-            .unwrap()
+        async {
+            backend
+                .storage
+                .continuity()?
+                .cas_effect_receipt(
+                    &receipt.tenant_id,
+                    receipt.id,
+                    EffectState::Dispatched,
+                    &receipt,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     assert_eq!(
-        backend
-            .storage
-            .purge_terminal_instances(&[done.id])
-            .await
-            .unwrap(),
+        async {
+            backend
+                .storage
+                .resources()?
+                .purge_terminal_instances(&[done.id])
+                .await
+        }
+        .await
+        .unwrap(),
         1
     );
 }
@@ -420,38 +487,46 @@ async fn purge_removes_instance_keyed_history_and_respects_family() {
         let done = instance(&tenant, seq.id, InstanceState::Running, None);
         storage.create_instance(&done).await.unwrap();
         let continuity_id = ContinuityId::new();
-        storage
-            .create_continuity_execution(&ContinuityExecution {
-                continuity_id,
-                tenant_id: tenant.clone(),
-                current_instance_id: done.id,
-                owner_runtime_id: RuntimeId::new(),
-                epoch: ExecutionEpoch::initial(),
-                state: OwnershipState::Owned,
-                updated_at: y2000(),
-            })
-            .await
-            .unwrap();
-        storage
-            .create_effect_receipt(&EffectReceipt {
-                id: EffectId::new(),
-                tenant_id: tenant.clone(),
-                continuity_id,
-                epoch: ExecutionEpoch::initial(),
-                instance_id: done.id,
-                block_id: BlockId::new("charge"),
-                kind: EffectKind::Http,
-                state: EffectState::Committed,
-                destination_fingerprint: "payments.example".into(),
-                idempotency_key: None,
-                request_sha256: "a".repeat(64),
-                provider_receipt_id: None,
-                attempt: 0,
-                created_at: y2000(),
-                updated_at: y2000(),
-            })
-            .await
-            .unwrap();
+        async {
+            storage
+                .continuity()?
+                .create_continuity_execution(&ContinuityExecution {
+                    continuity_id,
+                    tenant_id: tenant.clone(),
+                    current_instance_id: done.id,
+                    owner_runtime_id: RuntimeId::new(),
+                    epoch: ExecutionEpoch::initial(),
+                    state: OwnershipState::Owned,
+                    updated_at: y2000(),
+                })
+                .await
+        }
+        .await
+        .unwrap();
+        async {
+            storage
+                .continuity()?
+                .create_effect_receipt(&EffectReceipt {
+                    id: EffectId::new(),
+                    tenant_id: tenant.clone(),
+                    continuity_id,
+                    epoch: ExecutionEpoch::initial(),
+                    instance_id: done.id,
+                    block_id: BlockId::new("charge"),
+                    kind: EffectKind::Http,
+                    state: EffectState::Committed,
+                    destination_fingerprint: "payments.example".into(),
+                    idempotency_key: None,
+                    request_sha256: "a".repeat(64),
+                    provider_receipt_id: None,
+                    attempt: 0,
+                    created_at: y2000(),
+                    updated_at: y2000(),
+                })
+                .await
+        }
+        .await
+        .unwrap();
         let task = worker_task(done.id, &handler);
         storage.create_worker_task(&task).await.unwrap();
         let claimed = storage.claim_worker_tasks(&handler, "w1", 1).await.unwrap();
@@ -476,6 +551,8 @@ async fn purge_removes_instance_keyed_history_and_respects_family() {
             .update_instance_state(done.id, InstanceState::Completed, None)
             .await
             .unwrap();
+        // This fixture isolates retention ownership; terminal delivery is tested separately.
+        orch8_storage::testing::fixtures::acknowledge_terminal_policies(storage).await;
         raw.backdate(
             "task_instances",
             "updated_at",
@@ -519,26 +596,34 @@ async fn purge_removes_instance_keyed_history_and_respects_family() {
         create(storage, raw, &family_child).await;
 
         let cutoff = Utc.with_ymd_and_hms(2000, 1, 2, 0, 0, 0).unwrap();
-        let candidates = storage
-            .list_instance_gc_candidates(cutoff, 10_000)
-            .await
-            .unwrap();
+        let candidates = async {
+            storage
+                .resources()?
+                .list_instance_gc_candidates(cutoff, 10_000)
+                .await
+        }
+        .await
+        .unwrap();
         assert!(
             !candidates.contains(&kept_child.id),
             "{name}: child of a live parent is not a candidate"
         );
         assert!(candidates.contains(&done.id), "{name}");
 
-        let purged = storage
-            .purge_terminal_instances(&[
-                done.id,
-                kept_child.id,
-                done_parent.id,
-                family_parent.id,
-                family_child.id,
-            ])
-            .await
-            .unwrap();
+        let purged = async {
+            storage
+                .resources()?
+                .purge_terminal_instances(&[
+                    done.id,
+                    kept_child.id,
+                    done_parent.id,
+                    family_parent.id,
+                    family_child.id,
+                ])
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(purged, 3, "{name}: done + family parent/child");
 
         for (id, gone) in [
@@ -610,10 +695,14 @@ async fn gc_candidates_exclude_parents_with_children() {
         create(storage, raw, &free).await;
 
         let cutoff = Utc.with_ymd_and_hms(2000, 1, 2, 0, 0, 0).unwrap();
-        let candidates = storage
-            .list_instance_gc_candidates(cutoff, 10_000)
-            .await
-            .unwrap();
+        let candidates = async {
+            storage
+                .resources()?
+                .list_instance_gc_candidates(cutoff, 10_000)
+                .await
+        }
+        .await
+        .unwrap();
         assert!(candidates.contains(&free.id), "{name}");
         assert!(
             !candidates.contains(&blocked.id),
@@ -629,6 +718,7 @@ async fn auxiliary_retention_deletes_only_expired_rows() {
     for backend in backends().await {
         let (name, storage, raw) = (backend.name(), Arc::clone(&backend.storage), &backend.raw);
         let storage = storage.as_ref();
+        let resources = storage.resources().unwrap();
         // Stopped node that went silent long ago vs. one still heartbeating.
         let mut node_ids = Vec::new();
         for _ in 0..2 {
@@ -698,7 +788,7 @@ async fn auxiliary_retention_deletes_only_expired_rows() {
             mobile_terminal_status_before: cutoff,
             mobile_settled_approvals_before: cutoff,
         };
-        storage
+        resources
             .delete_expired_auxiliary(&retention, 1000)
             .await
             .unwrap();
@@ -769,6 +859,7 @@ async fn purge_knows_every_continuity_child_table() {
         "placement_decisions",
         "provenance_entries",
         "what_if_runs",
+        "worker_report_intents",
     ];
     known.sort_unstable();
     assert_eq!(referencing, known);
@@ -789,7 +880,15 @@ async fn postgres_gc_waiting_for_owner_does_not_hold_its_native_parent() {
     sqlx::query("SELECT continuity_id FROM continuity_executions WHERE tenant_id=$1 AND continuity_id=$2 FOR UPDATE")
         .bind(receipt.tenant_id.as_str()).bind(receipt.continuity_id.into_uuid()).fetch_one(&mut *writer).await.unwrap();
     let storage = Arc::clone(&backend.storage);
-    let purge = tokio::spawn(async move { storage.purge_terminal_instances(&[done.id]).await });
+    let purge = tokio::spawn(async move {
+        async {
+            storage
+                .resources()?
+                .purge_terminal_instances(&[done.id])
+                .await
+        }
+        .await
+    });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let blocked: bool = sqlx::query_scalar(
@@ -869,10 +968,12 @@ async fn postgres_gc_skips_busy_namespace_and_still_cleans_healthy_history() {
         .await
         .unwrap();
     let storage = Arc::clone(&backend.storage);
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        storage.purge_terminal_instances(&[busy.id, healthy.id]),
-    )
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        storage
+            .resources()?
+            .purge_terminal_instances(&[busy.id, healthy.id])
+            .await
+    })
     .await;
     writer.rollback().await.unwrap();
     assert_eq!(
@@ -898,11 +999,15 @@ async fn postgres_gc_skips_busy_namespace_and_still_cleans_healthy_history() {
             .is_none()
     );
     assert_eq!(
-        backend
-            .storage
-            .purge_terminal_instances(&[busy.id])
-            .await
-            .unwrap(),
+        async {
+            backend
+                .storage
+                .resources()?
+                .purge_terminal_instances(&[busy.id])
+                .await
+        }
+        .await
+        .unwrap(),
         1
     );
 }
@@ -918,21 +1023,29 @@ async fn postgres_failed_gc_rolls_back_evidence_and_releases_owner_before_return
     sqlx::raw_sql("CREATE FUNCTION reject_native_gc_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected native GC failure'; END $$; CREATE TRIGGER reject_native_gc_test BEFORE DELETE ON task_instances FOR EACH ROW EXECUTE FUNCTION reject_native_gc_test();")
         .execute(backend.pg_pool()).await.unwrap();
     assert!(
-        backend
-            .storage
-            .purge_terminal_instances(&[done.id])
-            .await
-            .is_err()
+        async {
+            backend
+                .storage
+                .resources()?
+                .purge_terminal_instances(&[done.id])
+                .await
+        }
+        .await
+        .is_err()
     );
     sqlx::query("SELECT continuity_id FROM continuity_executions WHERE tenant_id=$1 AND continuity_id=$2 FOR UPDATE NOWAIT")
         .bind(receipt.tenant_id.as_str()).bind(receipt.continuity_id.into_uuid()).fetch_one(&mut *control).await.expect("failed GC returned while holding the continuity lock");
     assert_eq!(
-        backend
-            .storage
-            .get_effect_receipt(&receipt.tenant_id, receipt.id)
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            backend
+                .storage
+                .continuity()?
+                .get_effect_receipt(&receipt.tenant_id, receipt.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         receipt
     );
     assert!(

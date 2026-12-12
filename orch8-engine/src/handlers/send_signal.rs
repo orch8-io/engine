@@ -83,7 +83,10 @@ pub(crate) async fn handle_send_signal(ctx: StepContext) -> Result<Value, StepEr
         .enqueue_signal_for_caller(ctx.instance_id, &ctx.tenant_id, &signal, ctx.claim_token)
         .await
     {
-        Ok(true) => Ok(json!({ "signal_id": signal.id.to_string() })),
+        Ok(true) => {
+            crate::scheduler_wake::notify_borrowed(storage);
+            Ok(json!({ "signal_id": signal.id.to_string() }))
+        }
         Ok(false) => Err(StepError::ClaimLost),
         Err(StorageError::NotFound { .. }) => Err(permanent("target instance not found")),
         Err(StorageError::TerminalTarget { .. }) => Err(StepError::Permanent {

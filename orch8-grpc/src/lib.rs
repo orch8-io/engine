@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 #![allow(
     clippy::result_large_err,
     clippy::redundant_closure,
@@ -25,3 +26,6 @@ pub mod proto {
 }
 
 pub use proto::orch8_service_server::{Orch8Service, Orch8ServiceServer};
+
+#[cfg(test)]
+mod deprecation_tests;

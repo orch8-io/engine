@@ -1,34 +1,15 @@
 //! Queue publication and native suspension share the dispatch fence transaction.
-use super::PostgresStorage;
-use crate::worker_invocation::{WorkerDispatchFence, WorkerDispatchTarget, flat_stamp_matches};
-use orch8_types::{continuity::ContinuityExecution, error::StorageError, worker::WorkerTask};
+
+use crate::worker_invocation::WorkerDispatchFence;
+use crate::worker_invocation::WorkerDispatchTarget;
+use crate::worker_invocation::flat_stamp_matches;
+use orch8_types::continuity::ContinuityExecution;
+use orch8_types::error::StorageError;
+use orch8_types::worker::WorkerTask;
 use sqlx::Row;
 use uuid::Uuid;
 
-pub(super) async fn create(
-    store: &PostgresStorage,
-    task: &WorkerTask,
-    fence: &WorkerDispatchFence,
-) -> Result<Option<Uuid>, StorageError> {
-    fence.validate(task)?;
-    let mut tx = store.pool.begin().await?;
-    match publish(&mut tx, task, fence).await {
-        Ok(Some(id)) => {
-            tx.commit().await?;
-            Ok(Some(id))
-        }
-        Ok(None) => {
-            tx.rollback().await?;
-            Ok(None)
-        }
-        Err(error) => {
-            let _ = tx.rollback().await;
-            Err(error)
-        }
-    }
-}
-
-async fn owner(
+pub(super) async fn owner(
     conn: &mut sqlx::PgConnection,
     task: &WorkerTask,
     fence: &WorkerDispatchFence,
@@ -47,7 +28,7 @@ async fn owner(
         .map_err(StorageError::Serialization)
 }
 
-async fn publish(
+pub(super) async fn publish(
     conn: &mut sqlx::PgConnection,
     task: &WorkerTask,
     fence: &WorkerDispatchFence,
@@ -144,44 +125,4 @@ pub(super) async fn suspend_native_on(
         }
     }
     Ok(true)
-}
-
-pub(super) async fn prepare(
-    store: &PostgresStorage,
-    instance: &orch8_types::instance::TaskInstance,
-    block_id: &orch8_types::ids::BlockId,
-    selection: &crate::worker_invocation::WorkerDispatchSelection,
-) -> Result<Option<WorkerDispatchFence>, StorageError> {
-    use crate::worker_invocation::{WorkerDispatchSelection, preparation_fence};
-    let Some(claim) = instance.claimed_at else {
-        return Ok(None);
-    };
-    let Some(run) = instance.context.runtime.run_id.as_deref() else {
-        return Ok(None);
-    };
-    let node_id = match selection {
-        WorkerDispatchSelection::Tree { node_id } => Some(node_id.into_uuid()),
-        WorkerDispatchSelection::Flat { .. } => None,
-    };
-    // One statement supplies one MVCC snapshot for the parent, node and owner.
-    let row = sqlx::query("SELECT node.activation_id, COALESCE((parent.context->'runtime'->>'dry_run')::boolean,false) AS dry_run, EXISTS(SELECT 1 FROM continuity_locations cl WHERE cl.tenant_id=parent.tenant_id AND cl.instance_id=parent.id) AS owner_history, (SELECT ce.record FROM continuity_executions ce WHERE ce.tenant_id=parent.tenant_id AND ce.record->>'current_instance_id'=parent.id::text) AS owner FROM task_instances parent LEFT JOIN execution_tree node ON node.id=$6 AND node.instance_id=parent.id AND node.block_id=$7 AND node.state IN ('pending','running','waiting') WHERE parent.id=$1 AND parent.tenant_id=$2 AND parent.sequence_id=$3 AND parent.state='running' AND parent.claimed_at=$4 AND parent.context->'runtime'->>'run_id'=$5 AND (($6::uuid IS NOT NULL AND node.id IS NOT NULL) OR ($6::uuid IS NULL AND NOT EXISTS (SELECT 1 FROM execution_tree tree WHERE tree.instance_id=parent.id))) AND NOT EXISTS (SELECT 1 FROM physical_instance_retirements retired WHERE retired.instance_id=parent.id) AND NOT EXISTS (SELECT 1 FROM capsule_source_cuts cut WHERE cut.source_instance_id=parent.id AND cut.state IN ('captured','sealed'))")
-        .bind(instance.id.into_uuid()).bind(instance.tenant_id.as_str()).bind(instance.sequence_id.into_uuid()).bind(claim).bind(run).bind(node_id).bind(block_id.as_str()).fetch_optional(&store.pool).await?;
-    let Some(row) = row else { return Ok(None) };
-    if row.get::<bool, _>("dry_run") != instance.context.runtime.dry_run {
-        return Ok(None);
-    }
-    let owner = row
-        .get::<Option<serde_json::Value>, _>("owner")
-        .map(serde_json::from_value)
-        .transpose()?;
-    if owner.is_none() && row.get::<bool, _>("owner_history") {
-        return Ok(None);
-    }
-    Ok(preparation_fence(
-        instance,
-        block_id,
-        selection,
-        row.get("activation_id"),
-        owner,
-    ))
 }

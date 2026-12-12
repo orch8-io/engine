@@ -1,6 +1,7 @@
 //! Criterion benchmarks for engine hot paths: expression processing, template
 //! resolution, externalized-marker preload.
 
+use orch8_storage::OptionalCapabilities as _;
 use std::future::Future;
 use std::hint::black_box;
 use std::sync::Arc;
@@ -13,9 +14,7 @@ use tokio::runtime::Runtime;
 use orch8_engine::evaluator::{EvalOutcome, TerminalReason};
 use orch8_engine::handlers::StepContext;
 use orch8_storage::sqlite::SqliteStorage;
-use orch8_storage::{
-    ExecutionTreeStore, InstanceStore, ResourceStore, SequenceStore, StorageBackend,
-};
+use orch8_storage::{ExecutionTreeStore, InstanceStore, SequenceStore, StorageBackend};
 use orch8_types::context::ExecutionContext;
 use orch8_types::execution::{BlockType, ExecutionNode, NodeState};
 use orch8_types::ids::{BlockId, ExecutionNodeId, InstanceId, Namespace, SequenceId, TenantId};
@@ -394,10 +393,14 @@ async fn seed_preload_batch(
         };
         for j in 0..refs_per_instance {
             let ref_k = format!("{}:ctx:data:f{}_{}", inst_id.into_uuid(), i, j);
-            storage
-                .save_externalized_state(inst_id, &ref_k, &payload)
-                .await
-                .unwrap();
+            async {
+                storage
+                    .resources()?
+                    .save_externalized_state(inst_id, &ref_k, &payload)
+                    .await
+            }
+            .await
+            .unwrap();
             data_obj.insert(format!("f{j}"), marker(&ref_k));
         }
         inst.context.data = serde_json::Value::Object(data_obj);
@@ -810,7 +813,10 @@ fn bench_tick_once(c: &mut Criterion) {
                     .unwrap();
                     assert_eq!(result.instances_advanced, count);
                     assert_eq!(result.steps_executed, count);
-                    assert!(!result.has_pending_work);
+                    // A bounded tick can leave durable terminal work for the
+                    // next tick. A wake timestamp distinguishes that work
+                    // from an unexpected instance left in Scheduled.
+                    assert!(!result.has_pending_work || result.next_wake_at.is_some());
                 },
                 BatchSize::SmallInput,
             );

@@ -163,13 +163,20 @@ test('reads one persisted output without decoding a different block', withDir(as
   }
   const database = new DatabaseSync(path)
   try {
-    const changed = database.prepare(
+    assert.throws(() => database.prepare(
       "UPDATE block_outputs SET output = ? WHERE instance_id = ? AND block_id = 'unrelated'",
-    ).run('{damaged JSON', id)
-    assert.ok(changed.changes > 0)
+    ).run('{damaged JSON', id), /__orch8_writer_protocol_v1/)
   } finally {
     database.close()
   }
+  // Use a separate SQLite process that can register the current writer
+  // collation for this corruption fixture.
+  const fixture = spawnSync(process.env.PYTHON || 'python3', [
+    join(__dirname, 'write-corrupt-output.py'), path, id,
+  ], { encoding: 'utf8', timeout: 10_000 })
+  assert.ifError(fixture.error)
+  assert.equal(fixture.status, 0, fixture.stderr)
+  assert.ok(Number(fixture.stdout) > 0)
 
   const reader = await Engine.open(path)
   try {

@@ -101,12 +101,16 @@ async fn only_task(
 
 async fn receipt_state(storage: &Arc<dyn StorageBackend>, task: &WorkerTask) -> EffectState {
     let tenant = orch8_types::ids::TenantId::unchecked("t");
-    storage
-        .get_effect_receipt(&tenant, task.effect_id.expect("task carries an effect id"))
-        .await
-        .unwrap()
-        .expect("receipt exists")
-        .state
+    async {
+        storage
+            .continuity()?
+            .get_effect_receipt(&tenant, task.effect_id.expect("task carries an effect id"))
+            .await
+    }
+    .await
+    .unwrap()
+    .expect("receipt exists")
+    .state
 }
 
 fn browser_caps(runtime_id: RuntimeId, handler: &str) -> RuntimeCapabilities {
@@ -399,25 +403,33 @@ async fn settlement_uses_the_stored_effect_id_after_an_epoch_change() {
 
         // Advance the ownership epoch (as a handoff would) — recomputing the
         // id from the current epoch would now miss the receipt.
-        let execution = storage
-            .get_continuity_execution_by_instance(&tenant, inst.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let execution = async {
+            storage
+                .continuity()?
+                .get_continuity_execution_by_instance(&tenant, inst.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         let mut next = execution.clone();
         next.epoch = execution.epoch.checked_next().unwrap();
         next.state = OwnershipState::Owned;
         assert!(
-            storage
-                .cas_continuity_owner(
-                    &tenant,
-                    execution.continuity_id,
-                    execution.epoch,
-                    execution.owner_runtime_id,
-                    &next,
-                )
-                .await
-                .unwrap(),
+            async {
+                storage
+                    .continuity()?
+                    .cas_continuity_owner(
+                        &tenant,
+                        execution.continuity_id,
+                        execution.epoch,
+                        execution.owner_runtime_id,
+                        &next,
+                    )
+                    .await
+            }
+            .await
+            .unwrap(),
             "{backend}"
         );
 
@@ -496,27 +508,35 @@ async fn move_ownership(
     bump_epoch: bool,
 ) {
     let tenant = orch8_types::ids::TenantId::unchecked("t");
-    let execution = storage
-        .get_continuity_execution_by_instance(&tenant, instance_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let execution = async {
+        storage
+            .continuity()?
+            .get_continuity_execution_by_instance(&tenant, instance_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let mut next = execution.clone();
     next.state = next_state;
     if bump_epoch {
         next.epoch = execution.epoch.checked_next().unwrap();
     }
     assert!(
-        storage
-            .cas_continuity_owner(
-                &tenant,
-                execution.continuity_id,
-                execution.epoch,
-                execution.owner_runtime_id,
-                &next,
-            )
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .cas_continuity_owner(
+                    &tenant,
+                    execution.continuity_id,
+                    execution.epoch,
+                    execution.owner_runtime_id,
+                    &next,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
 }
 
@@ -691,11 +711,15 @@ async fn handed_off_source_resolves_its_execution_through_location_history() {
         let handler = unique_handler("ext.charge");
         let (seq, source) = start(&storage, vec![mk_step("charge", &handler)]).await;
         let tenant = source.tenant_id.clone();
-        let execution = storage
-            .get_continuity_execution_by_instance(&tenant, source.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let execution = async {
+            storage
+                .continuity()?
+                .get_continuity_execution_by_instance(&tenant, source.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         // Hand the execution to a new instance (epoch bump records the
         // destination's location; the source keeps its epoch-0 location).
         let destination = mk_instance(seq.id);
@@ -704,25 +728,33 @@ async fn handed_off_source_resolves_its_execution_through_location_history() {
         next.current_instance_id = destination.id;
         next.epoch = execution.epoch.checked_next().unwrap();
         assert!(
-            storage
-                .cas_continuity_owner(
-                    &tenant,
-                    execution.continuity_id,
-                    execution.epoch,
-                    execution.owner_runtime_id,
-                    &next,
-                )
-                .await
-                .unwrap()
+            async {
+                storage
+                    .continuity()?
+                    .cas_continuity_owner(
+                        &tenant,
+                        execution.continuity_id,
+                        execution.epoch,
+                        execution.owner_runtime_id,
+                        &next,
+                    )
+                    .await
+            }
+            .await
+            .unwrap()
         );
 
         // The source is found through the location history (second lookup),
         // the destination through the current-owner index (first lookup).
-        let via_history = storage
-            .get_continuity_execution_touching_instance(&tenant, source.id)
-            .await
-            .unwrap()
-            .expect("source resolves through its location");
+        let via_history = async {
+            storage
+                .continuity()?
+                .get_continuity_execution_touching_instance(&tenant, source.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .expect("source resolves through its location");
         assert_eq!(
             via_history.continuity_id, execution.continuity_id,
             "{backend}"
@@ -745,11 +777,15 @@ async fn handed_off_source_resolves_its_execution_through_location_history() {
         let stranger = mk_instance(seq.id);
         storage.create_instance(&stranger).await.unwrap();
         assert!(
-            storage
-                .get_continuity_execution_touching_instance(&tenant, stranger.id)
-                .await
-                .unwrap()
-                .is_none(),
+            async {
+                storage
+                    .continuity()?
+                    .get_continuity_execution_touching_instance(&tenant, stranger.id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .is_none(),
             "{backend}"
         );
     }
@@ -762,11 +798,15 @@ async fn export_is_refused_while_a_worker_task_is_in_flight() {
         let (backend, storage) = (test_backend.name(), Arc::clone(&test_backend.storage));
         let handler = unique_handler("ext.charge");
         let (_, inst) = start(&storage, vec![mk_step("charge", &handler)]).await;
-        let continuity = storage
-            .get_continuity_execution_by_instance(&inst.tenant_id, inst.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let continuity = async {
+            storage
+                .continuity()?
+                .get_continuity_execution_by_instance(&inst.tenant_id, inst.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         let result = orch8_engine::capsule::export_paused_capsule(
             storage.as_ref(),
             CapsuleExportRequest {
@@ -1077,14 +1117,18 @@ async fn locality_denial_at_dispatch_fails_permanently_with_recorded_decision() 
             "{backend}: {message}"
         );
         let decision_id: uuid::Uuid = message.rsplit("decision ").next().unwrap().parse().unwrap();
-        let decision = storage
-            .get_placement_decision(
-                &inst.tenant_id,
-                orch8_types::continuity::PlacementDecisionId::from_uuid(decision_id),
-            )
-            .await
-            .unwrap()
-            .expect("placement decision recorded");
+        let decision = async {
+            storage
+                .continuity()?
+                .get_placement_decision(
+                    &inst.tenant_id,
+                    orch8_types::continuity::PlacementDecisionId::from_uuid(decision_id),
+                )
+                .await
+        }
+        .await
+        .unwrap()
+        .expect("placement decision recorded");
         assert!(decision.selected_runtime_id.is_none(), "{backend}");
         assert_eq!(
             decision.classification,
@@ -1256,10 +1300,14 @@ async fn publish_delegation_fixture(
     let mut destination = destination.clone();
     destination.handlers.extend(sequence.handler_names());
     for caps in [&source, &destination] {
-        storage
-            .upsert_runtime_capabilities(&parent.tenant_id, caps)
-            .await
-            .unwrap();
+        async {
+            storage
+                .continuity()?
+                .upsert_runtime_capabilities(&parent.tenant_id, caps)
+                .await
+        }
+        .await
+        .unwrap();
     }
     let grant = ContinuationGrant {
         id: delegation.grant_id,
@@ -1276,7 +1324,14 @@ async fn publish_delegation_fixture(
         consumed_at: None,
         signing_key_id: "test".into(),
     };
-    storage.create_continuation_grant(&grant).await.unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuation_grant(&grant)
+            .await
+    }
+    .await
+    .unwrap();
     let request = DelegationRequest {
         delegation: delegation.clone(),
         nonce_sha256: grant.nonce_sha256.clone(),
@@ -1324,11 +1379,15 @@ async fn publish_delegation_fixture(
         created_at: now,
         updated_at: now,
     };
-    let previous = storage
-        .get_provenance_head(&owner.tenant_id, owner.continuity_id)
-        .await
-        .unwrap()
-        .map(|e| e.entry_sha256);
+    let previous = async {
+        storage
+            .continuity()?
+            .get_provenance_head(&owner.tenant_id, owner.continuity_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .map(|e| e.entry_sha256);
     let entry = orch8_engine::continuity::build_provenance_entry(
         owner,
         "device_delegation",
@@ -1349,7 +1408,9 @@ async fn publish_delegation_fixture(
     })
     .unwrap();
     assert!(matches!(
-        storage.publish_delegation(&intent).await.unwrap(),
+        async { storage.continuity()?.publish_delegation(&intent).await }
+            .await
+            .unwrap(),
         DelegationPublishResult::Published(_)
     ));
     task
@@ -1362,11 +1423,15 @@ async fn delegation_is_a_mailbox_task_whose_result_resumes_the_parent() {
         let (backend, storage) = (test_backend.name(), Arc::clone(&test_backend.storage));
         let handler = unique_handler("ext.parent");
         let (seq, parent) = start(&storage, vec![mk_step("wait", &handler)]).await;
-        let execution = storage
-            .get_continuity_execution_by_instance(&parent.tenant_id, parent.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let execution = async {
+            storage
+                .continuity()?
+                .get_continuity_execution_by_instance(&parent.tenant_id, parent.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         let destination = delegation_destination();
         let delegation = delegation_for(
             &parent,
@@ -1492,10 +1557,14 @@ async fn runtime_hosted_parent_uses_a_proxy_and_resumes_the_local_step_once() {
             state: OwnershipState::Owned,
             updated_at: Utc::now(),
         };
-        storage
-            .create_continuity_execution(&execution)
-            .await
-            .unwrap();
+        async {
+            storage
+                .continuity()?
+                .create_continuity_execution(&execution)
+                .await
+        }
+        .await
+        .unwrap();
         let destination = delegation_destination();
         let delegation = delegation_for(
             &phone_parent,
@@ -1646,11 +1715,15 @@ async fn expired_delegation_integrates_a_failure_without_failing_the_parent() {
         let (backend, storage) = (test_backend.name(), Arc::clone(&test_backend.storage));
         let handler = unique_handler("ext.parent");
         let (seq, parent) = start(&storage, vec![mk_step("wait", &handler)]).await;
-        let execution = storage
-            .get_continuity_execution_by_instance(&parent.tenant_id, parent.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let execution = async {
+            storage
+                .continuity()?
+                .get_continuity_execution_by_instance(&parent.tenant_id, parent.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         let delegation = delegation_for(
             &parent,
             &execution,
@@ -1921,11 +1994,15 @@ async fn stranded_recovery_matches_the_original_request_with_or_without_a_hot_ef
                 .update_instance_state(instance.id, InstanceState::Waiting, None)
                 .await
                 .unwrap();
-            let mut receipt = storage
-                .get_effect_receipt(&current.tenant_id, first.effect_id.unwrap())
-                .await
-                .unwrap()
-                .unwrap();
+            let mut receipt = async {
+                storage
+                    .continuity()?
+                    .get_effect_receipt(&current.tenant_id, first.effect_id.unwrap())
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap();
             receipt.id = EffectId::new();
             receipt.attempt = u32::from(task.attempt);
             receipt.state = EffectState::Dispatched;
@@ -1933,7 +2010,9 @@ async fn stranded_recovery_matches_the_original_request_with_or_without_a_hot_ef
             if mismatch {
                 receipt.request_sha256 = "a".repeat(64);
             }
-            storage.create_effect_receipt(&receipt).await.unwrap();
+            async { storage.continuity()?.create_effect_receipt(&receipt).await }
+                .await
+                .unwrap();
             if scenario >= 2 {
                 match &backend.raw {
                     RawPool::Sqlite(pool) => {
@@ -2124,11 +2203,15 @@ async fn retry_admission_uses_the_rendered_payload_for_the_actual_reserved_task(
             "{}: receipt admission must not leave the old placeholder payload on the actual task",
             backend.name()
         );
-        let receipt = storage
-            .get_effect_receipt(&instance.tenant_id, retry.effect_id.unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+        let receipt = async {
+            storage
+                .continuity()?
+                .get_effect_receipt(&instance.tenant_id, retry.effect_id.unwrap())
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         let canonical = orch8_publisher::manifest::canonical_json(
             &json!({"handler":handler,"params":retry.params}),
         )
@@ -2270,7 +2353,14 @@ async fn stranded_recovery_never_replaces_a_missing_retained_receipt() {
             state: OwnershipState::Owned,
             updated_at: Utc::now(),
         };
-        storage.create_continuity_execution(&owner).await.unwrap();
+        async {
+            storage
+                .continuity()?
+                .create_continuity_execution(&owner)
+                .await
+        }
+        .await
+        .unwrap();
         storage
             .create_execution_node(&ExecutionNode {
                 id: ExecutionNodeId::new(),
@@ -2314,11 +2404,15 @@ async fn stranded_recovery_never_replaces_a_missing_retained_receipt() {
             0
         );
         assert!(
-            storage
-                .list_effect_receipts(&instance.tenant_id, owner.continuity_id, 100)
-                .await
-                .unwrap()
-                .is_empty(),
+            async {
+                storage
+                    .continuity()?
+                    .list_effect_receipts(&instance.tenant_id, owner.continuity_id, 100)
+                    .await
+            }
+            .await
+            .unwrap()
+            .is_empty(),
             "{}: recovery admitted a replacement request instead of retaining missing-receipt uncertainty",
             backend.name()
         );

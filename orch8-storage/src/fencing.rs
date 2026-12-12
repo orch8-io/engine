@@ -20,9 +20,13 @@ pub async fn worker_task_ownership_current(
     tenant_id: &TenantId,
     task: &WorkerTask,
 ) -> Result<bool, StorageError> {
-    let execution = storage
-        .get_continuity_execution_touching_instance(tenant_id, task.instance_id)
-        .await?;
+    let execution = async {
+        storage
+            .continuity()?
+            .get_continuity_execution_touching_instance(tenant_id, task.instance_id)
+            .await
+    }
+    .await?;
     Ok(match (task.continuity_epoch, execution) {
         (None, None) => true,
         (Some(_), None) => false,

@@ -50,6 +50,8 @@ const fn error_kind(err: &StorageError) -> &'static str {
         StorageError::Encryption(_) => "encryption",
         StorageError::NotFound { .. } => "not_found",
         StorageError::Conflict(_) => "conflict",
+        StorageError::InvalidEventCursor => "invalid_event_cursor",
+        StorageError::ExpiredEventCursor { .. } => "expired_event_cursor",
         StorageError::QuotaExceeded(_) => "quota_exceeded",
         StorageError::TerminalTarget { .. } => "terminal_target",
         StorageError::Migration(_) => "migration",
@@ -251,7 +253,7 @@ pub async fn gc_tick(
         sweep_auxiliary(storage, now),
     );
     // After the deletes: return freed pages to the OS (SQLite).
-    if let Err(e) = storage.compact_storage().await {
+    if let Err(e) = async { storage.resources()?.compact_storage().await }.await {
         tracing::warn!(error = %e, "storage compaction after gc failed");
     }
 }
@@ -286,7 +288,14 @@ where
 }
 
 async fn sweep_externalized(storage: &dyn StorageBackend) {
-    match drain_batches(|| storage.delete_expired_externalized_state(GC_BATCH_LIMIT)).await {
+    match drain_batches(|| async {
+        storage
+            .resources()?
+            .delete_expired_externalized_state(GC_BATCH_LIMIT)
+            .await
+    })
+    .await
+    {
         Ok(0) => {}
         Ok(n) => {
             tracing::info!(count = n, "externalized gc: deleted expired rows");
@@ -415,7 +424,14 @@ async fn sweep_event_inbox(storage: &dyn StorageBackend, now: chrono::DateTime<c
 /// finding L3 for `mark_stale_devices_inactive`.
 async fn sweep_mobile_devices(storage: &dyn StorageBackend) {
     let secs = i64::try_from(MOBILE_DEVICE_STALE_DEFAULT_THRESHOLD.as_secs()).unwrap_or(i64::MAX);
-    match storage.mark_stale_devices_inactive(secs).await {
+    match async {
+        storage
+            .mobile_sync()?
+            .mark_stale_devices_inactive(secs)
+            .await
+    }
+    .await
+    {
         Ok(0) => {}
         Ok(n) => {
             tracing::info!(count = n, "mobile gc: deactivated stale devices");
@@ -433,7 +449,7 @@ async fn sweep_mobile_devices(storage: &dyn StorageBackend) {
 /// their caller-supplied `timeout_secs`. Closes review finding L3 for
 /// `expire_mobile_approvals`.
 async fn sweep_mobile_approvals(storage: &dyn StorageBackend) {
-    match storage.expire_mobile_approvals().await {
+    match async { storage.mobile_sync()?.expire_mobile_approvals().await }.await {
         Ok(0) => {}
         Ok(n) => {
             tracing::info!(count = n, "mobile gc: expired pending approvals");
@@ -456,7 +472,13 @@ async fn sweep_runtime_capabilities(
     let Some(cutoff) = retention_cutoff(now, RUNTIME_CAPABILITY_RETENTION) else {
         return;
     };
-    match drain_batches(|| storage.prune_expired_runtime_capabilities(cutoff, GC_BATCH_LIMIT)).await
+    match drain_batches(|| async {
+        storage
+            .continuity()?
+            .prune_expired_runtime_capabilities(cutoff, GC_BATCH_LIMIT)
+            .await
+    })
+    .await
     {
         Ok(0) => {}
         Ok(n) => {
@@ -483,7 +505,14 @@ async fn sweep_runtime_capabilities(
 /// `cleanup_expired_commands`.
 async fn sweep_mobile_commands(storage: &dyn StorageBackend) {
     let acked_secs = i64::try_from(MOBILE_COMMAND_ACKED_DEFAULT_TTL.as_secs()).unwrap_or(i64::MAX);
-    match storage.cleanup_acked_commands(acked_secs).await {
+    match async {
+        storage
+            .mobile_sync()?
+            .cleanup_acked_commands(acked_secs)
+            .await
+    }
+    .await
+    {
         Ok(0) => {}
         Ok(n) => {
             tracing::info!(count = n, "mobile gc: deleted acked commands");
@@ -498,7 +527,14 @@ async fn sweep_mobile_commands(storage: &dyn StorageBackend) {
 
     let expired_secs =
         i64::try_from(MOBILE_COMMAND_EXPIRED_DEFAULT_TTL.as_secs()).unwrap_or(i64::MAX);
-    match storage.cleanup_expired_commands(expired_secs).await {
+    match async {
+        storage
+            .mobile_sync()?
+            .cleanup_expired_commands(expired_secs)
+            .await
+    }
+    .await
+    {
         Ok(0) => {}
         Ok(n) => {
             tracing::info!(count = n, "mobile gc: deleted abandoned commands");
@@ -542,9 +578,13 @@ async fn sweep_artifacts(
         return;
     };
 
-    let candidates = match storage
-        .list_artifact_gc_candidates(cutoff, GC_BATCH_LIMIT)
-        .await
+    let candidates = match async {
+        storage
+            .resources()?
+            .list_artifact_gc_candidates(cutoff, GC_BATCH_LIMIT)
+            .await
+    }
+    .await
     {
         Ok(c) => c,
         Err(e) => {
@@ -557,12 +597,12 @@ async fn sweep_artifacts(
 
     let mut deleted = 0u64;
     for id in candidates {
-        match storage.delete_instance_artifacts(id).await {
+        match async { storage.resources()?.delete_instance_artifacts(id).await }.await {
             Ok(n) => {
                 deleted += n;
                 // Mark only after a successful delete so a transient failure
                 // retries on the next tick rather than being silently skipped.
-                if let Err(e) = storage.mark_artifacts_gced(id).await {
+                if let Err(e) = async { storage.resources()?.mark_artifacts_gced(id).await }.await {
                     let kind = error_kind(&e);
                     tracing::error!(instance_id = %id, error = %e, kind, "artifact gc: mark failed");
                     metrics::inc_with(metrics::GC_ARTIFACTS_ERRORS, &[("kind", kind)]);
@@ -651,7 +691,13 @@ pub async fn drain_terminal_instances(
     loop {
         let window =
             INSTANCE_GC_BATCH_LIMIT.saturating_add(u32::try_from(skip.len()).unwrap_or(u32::MAX));
-        let fetched = storage.list_instance_gc_candidates(cutoff, window).await?;
+        let fetched = async {
+            storage
+                .resources()?
+                .list_instance_gc_candidates(cutoff, window)
+                .await
+        }
+        .await?;
         let candidates: Vec<_> = fetched
             .into_iter()
             .filter(|id| !skip.contains(id))
@@ -663,7 +709,7 @@ pub async fn drain_terminal_instances(
         let skipped_before = skip.len();
         let mut purge = Vec::with_capacity(candidates.len());
         for id in &candidates {
-            match storage.delete_instance_artifacts(*id).await {
+            match async { storage.resources()?.delete_instance_artifacts(*id).await }.await {
                 Ok(n) => {
                     if n > 0 {
                         metrics::inc_by(metrics::GC_ARTIFACTS_DELETED, n);
@@ -678,7 +724,7 @@ pub async fn drain_terminal_instances(
                 }
             }
         }
-        let deleted = storage.purge_terminal_instances(&purge).await?;
+        let deleted = async { storage.resources()?.purge_terminal_instances(&purge).await }.await?;
         total += deleted;
         // Keep going while this iteration made progress: it deleted rows (a
         // purged child may have exposed its parent as a candidate) or it
@@ -708,7 +754,14 @@ async fn sweep_auxiliary(storage: &dyn StorageBackend, now: chrono::DateTime<chr
         stopped_nodes_before: before(STOPPED_NODES_DEFAULT_TTL),
         worker_registrations_before: before(WORKER_REGISTRATIONS_DEFAULT_TTL),
     };
-    match drain_batches(|| storage.delete_expired_auxiliary(&retention, GC_BATCH_LIMIT)).await {
+    match drain_batches(|| async {
+        storage
+            .resources()?
+            .delete_expired_auxiliary(&retention, GC_BATCH_LIMIT)
+            .await
+    })
+    .await
+    {
         Ok(0) => {}
         Ok(n) => tracing::info!(count = n, "auxiliary gc: deleted expired rows"),
         Err(e) => {
@@ -746,13 +799,17 @@ pub async fn collect_retired_capsule_artifacts(
         .ok_or_else(|| {
             StorageError::Constraint("capsule retirement clock is outside supported range".into())
         })?;
-    let keys = storage
-        .claim_retired_capsule_artifacts(now, retry_at, limit)
-        .await?;
+    let keys = async {
+        storage
+            .continuity()?
+            .claim_retired_capsule_artifacts(now, retry_at, limit)
+            .await
+    }
+    .await?;
     let mut processed = 0;
     let mut failure = None;
     for key in keys {
-        match storage.delete_artifact(&key).await {
+        match async { storage.resources()?.delete_artifact(&key).await }.await {
             Ok(()) => processed += 1,
             Err(error) => {
                 tracing::warn!(%error, artifact_key=%key, "retired capsule artifact deletion failed; durable retry retained");
@@ -768,6 +825,7 @@ pub async fn collect_retired_capsule_artifacts(
 
 #[cfg(test)]
 mod tests {
+    use orch8_storage::OptionalCapabilities as _;
     use std::time::Duration;
 
     use tokio_util::sync::CancellationToken;
@@ -976,7 +1034,14 @@ mod tests {
             created_at: String::new(),
             resolved_at: None,
         };
-        storage.insert_mobile_approval(&approval).await.unwrap();
+        async {
+            storage
+                .mobile_sync()?
+                .insert_mobile_approval(&approval)
+                .await
+        }
+        .await
+        .unwrap();
 
         // SQLite's `datetime('now')` resolves to whole seconds — sleep past
         // the second boundary so `created_at + 0s < now()` is unambiguous.
@@ -998,8 +1063,7 @@ mod tests {
             .expect("gc loop did not exit on cancel")
             .unwrap();
 
-        let updated = storage
-            .get_mobile_approval("appr-1")
+        let updated = async { storage.mobile_sync()?.get_mobile_approval("appr-1").await }
             .await
             .unwrap()
             .expect("approval should still exist");
@@ -1319,8 +1383,8 @@ mod tests {
     /// instances' artifact blobs instead of orphaning them.
     #[tokio::test]
     async fn instance_retention_drains_backlog_and_deletes_artifacts() {
+        use orch8_storage::InstanceStore;
         use orch8_storage::artifacts::ObjectArtifactStore;
-        use orch8_storage::{InstanceStore, ResourceStore};
         let storage = orch8_storage::sqlite::SqliteStorage::in_memory()
             .await
             .unwrap()
@@ -1334,10 +1398,14 @@ mod tests {
             with_blob.get_or_insert(inst.id);
         }
         let with_blob = with_blob.unwrap();
-        storage
-            .put_artifact(with_blob, "text/plain", bytes::Bytes::from_static(b"blob"))
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .put_artifact(with_blob, "text/plain", bytes::Bytes::from_static(b"blob"))
+                .await
+        }
+        .await
+        .unwrap();
         let cutoff = chrono::Utc::now() - chrono::Duration::days(1);
 
         // A zero budget still finishes the batch it started, then yields.
@@ -1352,7 +1420,10 @@ mod tests {
         assert_eq!(first + rest, u64::from(total));
         assert!(storage.get_instance(with_blob).await.unwrap().is_none());
         assert!(
-            storage.list_artifacts(with_blob).await.unwrap().is_empty(),
+            async { storage.resources()?.list_artifacts(with_blob).await }
+                .await
+                .unwrap()
+                .is_empty(),
             "instance retention must delete the instance's blobs (L1-08)"
         );
     }

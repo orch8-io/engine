@@ -118,25 +118,7 @@ pub async fn handle_memory_store(ctx: StepContext) -> Result<Value, StepError> {
     } else {
         Some(resolve_model(&ctx.params))
     };
-    let text = ctx
-        .params
-        .get("text")
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_string)
-                .ok_or_else(|| permanent("memory_store: `text` must be a string"))
-        })
-        .transpose()?;
-    if let Some(text) = text.as_deref() {
-        validate_memory_text(text)?;
-    }
-    if let Some(value) = ctx.params.get("key") {
-        let key = value
-            .as_str()
-            .ok_or_else(|| permanent("memory_store: `key` must be a string"))?;
-        validate_memory_key(key)?;
-    }
+    let text = validate_memory_store_input(&ctx.params)?;
 
     // Dry-run: do not embed or persist anything.
     if ctx.is_dry_run() {
@@ -193,25 +175,50 @@ pub async fn handle_memory_store(ctx: StepContext) -> Result<Value, StepError> {
         retention_secs,
         &ctx.block_id,
     )?;
+    let storage_error = |error| retryable(format!("memory_store storage error: {error}"));
+    let resources = ctx.storage.resources().map_err(storage_error)?;
     match scope {
         MemoryScope::Instance => {
             let storage_key = format!("{MEMORY_KEY_PREFIX}{key}");
-            ctx.storage
+            resources
                 .set_instance_kv(ctx.instance_id, &storage_key, &record)
                 .await
         }
         MemoryScope::Tenant => {
-            ctx.storage
+            resources
                 .set_shared_knowledge(ctx.tenant_id.as_str(), &namespace, &key, &record)
                 .await
         }
     }
-    .map_err(|e| retryable(format!("memory_store storage error: {e}")))?;
+    .map_err(storage_error)?;
 
     debug!(key = %key, dimensions = embedding.len(), "memory_store: persisted");
     Ok(
         json!({ "key": key, "stored": true, "dimensions": embedding.len(), "scope": scope, "namespace": namespace, "residency": authorization.residency, "retention_secs": retention_secs, "policy_version": authorization.policy_version }),
     )
+}
+
+fn validate_memory_store_input(params: &Value) -> Result<Option<String>, StepError> {
+    let text = params
+        .get("text")
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| permanent("memory_store: `text` must be a string"))
+        })
+        .transpose()?;
+    if let Some(text) = text.as_deref() {
+        validate_memory_text(text)?;
+    }
+    if let Some(value) = params.get("key") {
+        let key = value
+            .as_str()
+            .ok_or_else(|| permanent("memory_store: `key` must be a string"))?;
+        validate_memory_key(key)?;
+    }
+
+    Ok(text)
 }
 
 // ===========================================================================
@@ -279,22 +286,32 @@ pub async fn handle_memory_search(ctx: StepContext) -> Result<Value, StepError> 
 
     let (records, corpus_truncated) = match scope {
         MemoryScope::Instance => {
-            let kv = ctx
-                .storage
-                .get_all_instance_kv(ctx.instance_id)
-                .await
-                .map_err(|e| retryable(format!("memory_search storage error: {e}")))?;
+            let kv = async {
+                ctx.storage
+                    .resources()?
+                    .get_all_instance_kv(ctx.instance_id)
+                    .await
+            }
+            .await
+            .map_err(|e| retryable(format!("memory_search storage error: {e}")))?;
             (extract_memory_records(&kv), false)
         }
         MemoryScope::Tenant => {
             // One lookahead record distinguishes an exact 10,000-record corpus
             // from a larger one. Rank the lookahead too, since the storage API
             // returns a map without retaining its recency order.
-            let records = ctx
-                .storage
-                .list_shared_knowledge(ctx.tenant_id.as_str(), &namespace, MAX_SHARED_RECORDS + 1)
-                .await
-                .map_err(|e| retryable(format!("memory_search storage error: {e}")))?;
+            let records = async {
+                ctx.storage
+                    .resources()?
+                    .list_shared_knowledge(
+                        ctx.tenant_id.as_str(),
+                        &namespace,
+                        MAX_SHARED_RECORDS + 1,
+                    )
+                    .await
+            }
+            .await
+            .map_err(|e| retryable(format!("memory_search storage error: {e}")))?;
             let truncated = records.len() > MAX_SHARED_RECORDS as usize;
             (records.into_iter().collect(), truncated)
         }
@@ -329,14 +346,22 @@ pub async fn handle_memory_delete(ctx: StepContext) -> Result<Value, StepError> 
     }
     match scope {
         MemoryScope::Instance => {
-            ctx.storage
-                .delete_instance_kv(ctx.instance_id, &format!("{MEMORY_KEY_PREFIX}{key}"))
-                .await
+            async {
+                ctx.storage
+                    .resources()?
+                    .delete_instance_kv(ctx.instance_id, &format!("{MEMORY_KEY_PREFIX}{key}"))
+                    .await
+            }
+            .await
         }
         MemoryScope::Tenant => {
-            ctx.storage
-                .delete_shared_knowledge(ctx.tenant_id.as_str(), &namespace, key)
-                .await
+            async {
+                ctx.storage
+                    .resources()?
+                    .delete_shared_knowledge(ctx.tenant_id.as_str(), &namespace, key)
+                    .await
+            }
+            .await
         }
     }
     .map_err(|error| retryable(format!("memory_delete storage error: {error}")))?;
@@ -991,14 +1016,22 @@ async fn preserve_legacy_text_key(
     let legacy = legacy_content_key(text);
     let existing = match scope {
         MemoryScope::Instance => {
-            ctx.storage
-                .get_instance_kv(ctx.instance_id, &format!("{MEMORY_KEY_PREFIX}{legacy}"))
-                .await
+            async {
+                ctx.storage
+                    .resources()?
+                    .get_instance_kv(ctx.instance_id, &format!("{MEMORY_KEY_PREFIX}{legacy}"))
+                    .await
+            }
+            .await
         }
         MemoryScope::Tenant => {
-            ctx.storage
-                .get_shared_knowledge(ctx.tenant_id.as_str(), namespace, &legacy)
-                .await
+            async {
+                ctx.storage
+                    .resources()?
+                    .get_shared_knowledge(ctx.tenant_id.as_str(), namespace, &legacy)
+                    .await
+            }
+            .await
         }
     }
     .map_err(|error| retryable(format!("memory_store legacy key lookup failed: {error}")))?;
@@ -1010,14 +1043,22 @@ async fn preserve_legacy_text_key(
     {
         let modern = match scope {
             MemoryScope::Instance => {
-                ctx.storage
-                    .get_instance_kv(ctx.instance_id, &format!("{MEMORY_KEY_PREFIX}{proposed}"))
-                    .await
+                async {
+                    ctx.storage
+                        .resources()?
+                        .get_instance_kv(ctx.instance_id, &format!("{MEMORY_KEY_PREFIX}{proposed}"))
+                        .await
+                }
+                .await
             }
             MemoryScope::Tenant => {
-                ctx.storage
-                    .get_shared_knowledge(ctx.tenant_id.as_str(), namespace, &proposed)
-                    .await
+                async {
+                    ctx.storage
+                        .resources()?
+                        .get_shared_knowledge(ctx.tenant_id.as_str(), namespace, &proposed)
+                        .await
+                }
+                .await
             }
         }
         .map_err(|error| retryable(format!("memory_store key lookup failed: {error}")))?;
@@ -1170,14 +1211,22 @@ async fn purge_expired(
                 .iter()
                 .map(|key| format!("{MEMORY_KEY_PREFIX}{key}"))
                 .collect::<Vec<_>>();
-            ctx.storage
-                .delete_instance_kv_batch(ctx.instance_id, &keys)
-                .await
+            async {
+                ctx.storage
+                    .resources()?
+                    .delete_instance_kv_batch(ctx.instance_id, &keys)
+                    .await
+            }
+            .await
         }
         MemoryScope::Tenant => {
-            ctx.storage
-                .delete_shared_knowledge_batch(ctx.tenant_id.as_str(), namespace, expired)
-                .await
+            async {
+                ctx.storage
+                    .resources()?
+                    .delete_shared_knowledge_batch(ctx.tenant_id.as_str(), namespace, expired)
+                    .await
+            }
+            .await
         }
     };
     result.map_err(|error| retryable(format!("memory retention cleanup failed: {error}")))
@@ -2220,10 +2269,14 @@ mod net_tests {
         assert_eq!(out["dry_run"], true);
         assert_eq!(out["stored"], false);
         // Nothing was written to the instance KV.
-        let stored = storage
-            .get_instance_kv(instance_id, &format!("{MEMORY_KEY_PREFIX}k1"))
-            .await
-            .unwrap();
+        let stored = async {
+            storage
+                .resources()?
+                .get_instance_kv(instance_id, &format!("{MEMORY_KEY_PREFIX}k1"))
+                .await
+        }
+        .await
+        .unwrap();
         assert!(stored.is_none(), "dry-run must not persist a memory record");
     }
 
@@ -2411,11 +2464,15 @@ mod net_tests {
             ));
         }
         assert!(
-            base.storage
-                .get_all_instance_kv(base.instance_id)
-                .await
-                .unwrap()
-                .is_empty()
+            async {
+                base.storage
+                    .resources()?
+                    .get_all_instance_kv(base.instance_id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .is_empty()
         );
     }
 
@@ -2439,11 +2496,15 @@ mod net_tests {
             ));
         }
         assert!(
-            base.storage
-                .get_all_instance_kv(base.instance_id)
-                .await
-                .unwrap()
-                .is_empty()
+            async {
+                base.storage
+                    .resources()?
+                    .get_all_instance_kv(base.instance_id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .is_empty()
         );
 
         let mut search = base.clone();
@@ -2639,20 +2700,32 @@ mod net_tests {
         .unwrap();
         assert_eq!(isolated["count"], 0);
 
-        let mut expired_record = storage
-            .get_shared_knowledge("tenant-a", "research", "shared-fact")
-            .await
-            .unwrap()
-            .unwrap();
+        let mut expired_record = async {
+            storage
+                .resources()?
+                .get_shared_knowledge("tenant-a", "research", "shared-fact")
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         expired_record["governance"]["expires_at"] = json!("2020-01-01T00:00:00Z");
-        storage
-            .set_shared_knowledge("tenant-a", "research", "expired-a", &expired_record)
-            .await
-            .unwrap();
-        storage
-            .set_shared_knowledge("tenant-a", "research", "expired-b", &expired_record)
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .set_shared_knowledge("tenant-a", "research", "expired-a", &expired_record)
+                .await
+        }
+        .await
+        .unwrap();
+        async {
+            storage
+                .resources()?
+                .set_shared_knowledge("tenant-a", "research", "expired-b", &expired_record)
+                .await
+        }
+        .await
+        .unwrap();
 
         let cleaned = handle_memory_search(base(
             "tenant-a",
@@ -2667,11 +2740,15 @@ mod net_tests {
         .unwrap();
         assert_eq!(cleaned["expired_deleted"], 2);
         assert!(
-            storage
-                .get_shared_knowledge("tenant-a", "research", "expired-a")
-                .await
-                .unwrap()
-                .is_none()
+            async {
+                storage
+                    .resources()?
+                    .get_shared_knowledge("tenant-a", "research", "expired-a")
+                    .await
+            }
+            .await
+            .unwrap()
+            .is_none()
         );
 
         let deleted = handle_memory_delete(base(
@@ -2751,24 +2828,32 @@ mod net_tests {
         )
         .unwrap();
         for index in 0..MAX_SHARED_RECORDS {
-            ctx.storage
-                .set_shared_knowledge(
-                    ctx.tenant_id.as_str(),
-                    "large",
-                    &format!("k-{index:05}"),
-                    &record,
-                )
-                .await
-                .unwrap();
+            async {
+                ctx.storage
+                    .resources()?
+                    .set_shared_knowledge(
+                        ctx.tenant_id.as_str(),
+                        "large",
+                        &format!("k-{index:05}"),
+                        &record,
+                    )
+                    .await
+            }
+            .await
+            .unwrap();
         }
         let exact_limit = handle_memory_search(ctx.clone()).await.unwrap();
         assert_eq!(exact_limit["corpus_truncated"], false);
         assert_eq!(exact_limit["count"], 1);
 
-        ctx.storage
-            .set_shared_knowledge(ctx.tenant_id.as_str(), "large", "overflow", &record)
-            .await
-            .unwrap();
+        async {
+            ctx.storage
+                .resources()?
+                .set_shared_knowledge(ctx.tenant_id.as_str(), "large", "overflow", &record)
+                .await
+        }
+        .await
+        .unwrap();
         let overflow = handle_memory_search(ctx).await.unwrap();
         assert_eq!(overflow["corpus_truncated"], true);
         assert_eq!(overflow["count"], 1);
@@ -2837,12 +2922,15 @@ mod net_tests {
         let out = handle_memory_store(ctx.clone()).await.unwrap();
         assert_eq!(out["key"], "d1");
         assert_eq!(out["dimensions"], 3);
-        let record = ctx
-            .storage
-            .get_instance_kv(ctx.instance_id, "__mem__:d1")
-            .await
-            .unwrap()
-            .unwrap();
+        let record = async {
+            ctx.storage
+                .resources()?
+                .get_instance_kv(ctx.instance_id, "__mem__:d1")
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(record["embedding_model"], "m");
     }
 
@@ -2851,14 +2939,18 @@ mod net_tests {
         let ctx = mk_ctx(json!({"text": "fact", "embedding": [1.0]})).await;
         let legacy = legacy_content_key("fact");
         let storage_key = format!("{MEMORY_KEY_PREFIX}{legacy}");
-        ctx.storage
-            .set_instance_kv(
-                ctx.instance_id,
-                &storage_key,
-                &json!({"text": "other fact", "embedding": [0.0, 1.0]}),
-            )
-            .await
-            .unwrap();
+        async {
+            ctx.storage
+                .resources()?
+                .set_instance_kv(
+                    ctx.instance_id,
+                    &storage_key,
+                    &json!({"text": "other fact", "embedding": [0.0, 1.0]}),
+                )
+                .await
+        }
+        .await
+        .unwrap();
 
         let new_key = handle_memory_store(ctx.clone()).await.unwrap()["key"]
             .as_str()
@@ -2866,30 +2958,42 @@ mod net_tests {
             .to_string();
         assert_eq!(new_key, content_key("fact"));
         assert_eq!(
-            ctx.storage
-                .get_instance_kv(ctx.instance_id, &storage_key)
-                .await
-                .unwrap()
-                .unwrap()["text"],
+            async {
+                ctx.storage
+                    .resources()?
+                    .get_instance_kv(ctx.instance_id, &storage_key)
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap()["text"],
             "other fact"
         );
 
-        ctx.storage
-            .set_instance_kv(
-                ctx.instance_id,
-                &storage_key,
-                &json!({"text": "fact", "embedding": [1.0]}),
-            )
-            .await
-            .unwrap();
+        async {
+            ctx.storage
+                .resources()?
+                .set_instance_kv(
+                    ctx.instance_id,
+                    &storage_key,
+                    &json!({"text": "fact", "embedding": [1.0]}),
+                )
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(
             handle_memory_store(ctx.clone()).await.unwrap()["key"],
             new_key
         );
-        ctx.storage
-            .delete_instance_kv(ctx.instance_id, &format!("{MEMORY_KEY_PREFIX}{new_key}"))
-            .await
-            .unwrap();
+        async {
+            ctx.storage
+                .resources()?
+                .delete_instance_kv(ctx.instance_id, &format!("{MEMORY_KEY_PREFIX}{new_key}"))
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(handle_memory_store(ctx).await.unwrap()["key"], legacy);
     }
 
@@ -2897,15 +3001,19 @@ mod net_tests {
     async fn tenant_key_lookup_preserves_matching_legacy_memory() {
         let ctx = mk_ctx(json!({"text": "shared fact", "embedding": [1.0]})).await;
         let legacy = legacy_content_key("shared fact");
-        ctx.storage
-            .set_shared_knowledge(
-                ctx.tenant_id.as_str(),
-                "research",
-                &legacy,
-                &json!({"text": "shared fact", "embedding": [1.0]}),
-            )
-            .await
-            .unwrap();
+        async {
+            ctx.storage
+                .resources()?
+                .set_shared_knowledge(
+                    ctx.tenant_id.as_str(),
+                    "research",
+                    &legacy,
+                    &json!({"text": "shared fact", "embedding": [1.0]}),
+                )
+                .await
+        }
+        .await
+        .unwrap();
         let key = preserve_legacy_text_key(
             &ctx,
             MemoryScope::Tenant,

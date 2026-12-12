@@ -3,8 +3,9 @@ use chrono::{Duration, Utc};
 use orch8_engine::capsule::{
     CapsuleExportRequest, CapsuleServiceError, export_paused_capsule_manifest,
 };
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::{
-    ContinuityStore, ResourceStore, StorageBackend,
+    StorageBackend,
     artifacts::ObjectArtifactStore,
     sqlite::SqliteStorage,
     testing::fixtures::{InstanceBuilder, SequenceBuilder},
@@ -30,15 +31,19 @@ async fn fixture(storage: &dyn StorageBackend) -> (ContinuityExecution, EffectRe
         .state(InstanceState::Paused)
         .build();
     storage.create_instance(&instance).await.unwrap();
-    storage
-        .save_checkpoint(&Checkpoint {
-            id: uuid::Uuid::now_v7(),
-            instance_id: instance.id,
-            checkpoint_data: serde_json::json!({}),
-            created_at: Utc::now(),
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .save_checkpoint(&Checkpoint {
+                id: uuid::Uuid::now_v7(),
+                instance_id: instance.id,
+                checkpoint_data: serde_json::json!({}),
+                created_at: Utc::now(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let owner = ContinuityExecution {
         continuity_id: ContinuityId::new(),
         tenant_id: instance.tenant_id.clone(),
@@ -48,7 +53,14 @@ async fn fixture(storage: &dyn StorageBackend) -> (ContinuityExecution, EffectRe
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    storage.create_continuity_execution(&owner).await.unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
     let receipt = EffectReceipt {
         id: EffectId::new(),
         tenant_id: instance.tenant_id,
@@ -103,11 +115,15 @@ async fn decode_transferred_payload(
         &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
     )
     .unwrap();
-    let bytes = storage
-        .get_artifact(&signed.manifest.payload_artifact.key)
-        .await
-        .unwrap()
-        .unwrap();
+    let bytes = async {
+        storage
+            .resources()?
+            .get_artifact(&signed.manifest.payload_artifact.key)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let (_, payload) = orch8_engine::capsule::verify_and_import_paused_capsule_bytes(
         &destination,
         &signed,
@@ -138,7 +154,9 @@ async fn exact_effect_limit_export_retries_its_original_frozen_history() {
     for _ in 0..CapsulePayload::MAX_PENDING_ITEMS {
         receipt.id = EffectId::new();
         expected.insert(receipt.id);
-        storage.create_effect_receipt(&receipt).await.unwrap();
+        async { storage.continuity()?.create_effect_receipt(&receipt).await }
+            .await
+            .unwrap();
     }
     let encryptor = FieldEncryptor::from_bytes(&[23; 32]);
     let first = export_paused_capsule_manifest(&storage, request(&owner), &encryptor)
@@ -154,13 +172,19 @@ async fn exact_effect_limit_export_retries_its_original_frozen_history() {
         expected
     );
 
-    let artifacts = storage
-        .list_artifacts(owner.current_instance_id)
-        .await
-        .unwrap()
-        .len();
+    let artifacts = async {
+        storage
+            .resources()?
+            .list_artifacts(owner.current_instance_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .len();
     receipt.id = EffectId::new();
-    storage.create_effect_receipt(&receipt).await.unwrap();
+    async { storage.continuity()?.create_effect_receipt(&receipt).await }
+        .await
+        .unwrap();
     let retry = export_paused_capsule_manifest(&storage, request(&owner), &encryptor)
         .await
         .unwrap();
@@ -177,11 +201,15 @@ async fn exact_effect_limit_export_retries_its_original_frozen_history() {
         expected
     );
     assert_eq!(
-        storage
-            .list_artifacts(owner.current_instance_id)
-            .await
-            .unwrap()
-            .len(),
+        async {
+            storage
+                .resources()?
+                .list_artifacts(owner.current_instance_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .len(),
         artifacts,
         "a retry must not create a second artifact"
     );
@@ -196,7 +224,9 @@ async fn first_export_over_effect_limit_refuses_before_fencing_or_publication() 
     let (owner, mut receipt) = fixture(&storage).await;
     for _ in 0..=CapsulePayload::MAX_PENDING_ITEMS {
         receipt.id = EffectId::new();
-        storage.create_effect_receipt(&receipt).await.unwrap();
+        async { storage.continuity()?.create_effect_receipt(&receipt).await }
+            .await
+            .unwrap();
     }
     let overflow = export_paused_capsule_manifest(
         &storage,
@@ -209,18 +239,26 @@ async fn first_export_over_effect_limit_refuses_before_fencing_or_publication() 
         "{overflow:?}"
     );
     assert!(
-        storage
-            .list_artifacts(owner.current_instance_id)
-            .await
-            .unwrap()
-            .is_empty()
+        async {
+            storage
+                .resources()?
+                .list_artifacts(owner.current_instance_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_empty()
     );
     assert_eq!(
-        storage
-            .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         owner
     );
     let cuts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM capsule_source_cuts")

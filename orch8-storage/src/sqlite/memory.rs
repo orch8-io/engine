@@ -125,12 +125,13 @@ pub(super) async fn connect(
     };
     let options = if let Some(owner) = &owner {
         let owner = Arc::clone(owner);
-        options.after_connect(move |_connection, _metadata| {
+        options.after_connect(move |connection, _metadata| {
             let owner = Arc::clone(&owner);
             Box::pin(async move {
                 // The closure itself preserves database lifetime for retained
                 // pool aliases even after the storage wrapper is dropped.
                 drop(owner);
+                super::release_activation::install_collation(connection).await?;
                 Ok(())
             })
         })

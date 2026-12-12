@@ -113,12 +113,16 @@ pub(crate) async fn accept(
                 "the message ID belongs to a different federation envelope".into(),
             ));
         }
-        let previous = state
-            .storage
-            .get_provenance_head(&tenant, execution.continuity_id)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "provenance head"))?
-            .map(|entry| entry.entry_sha256);
+        let previous = async {
+            state
+                .storage
+                .continuity()?
+                .get_provenance_head(&tenant, execution.continuity_id)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "provenance head"))?
+        .map(|entry| entry.entry_sha256);
         let mut provenance = orch8_engine::continuity::build_provenance_entry_with_summary(
             &execution,
             KIND,
@@ -139,11 +143,15 @@ pub(crate) async fn accept(
             provenance,
             federation_acceptance: evidence.clone(),
         };
-        if state
-            .storage
-            .commit_federation_acceptance(&record, replay_until)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "federation acceptance"))?
+        if async {
+            state
+                .storage
+                .continuity()?
+                .commit_federation_acceptance(&record, replay_until)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "federation acceptance"))?
         {
             return Ok(Json(record));
         }
@@ -163,11 +171,15 @@ async fn stored(
     message: FederationMessageId,
 ) -> Result<Option<RecordedFederationAcceptance>, ApiError> {
     let id = acceptance_id(tenant, peer, message);
-    let result = state
-        .storage
-        .get_federation_acceptance(tenant, continuity, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "federation acceptance"))?;
+    let result = async {
+        state
+            .storage
+            .continuity()?
+            .get_federation_acceptance(tenant, continuity, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "federation acceptance"))?;
     if let Some(record) = &result
         && (record.provenance.id != id
             || record.provenance.tenant_id != *tenant

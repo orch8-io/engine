@@ -11,8 +11,9 @@ use orch8_engine::{
         step::{StepExecParams, execute_step},
     },
 };
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::{
-    ResourceStore, StorageBackend,
+    StorageBackend,
     artifacts::ObjectArtifactStore,
     sqlite::SqliteStorage,
     testing::{
@@ -82,7 +83,14 @@ async fn source_resume_during_publication_cannot_double_dispatch_a_prepared_effe
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    source.create_continuity_execution(&owner).await.unwrap();
+    async {
+        source
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(tokio::sync::Notify::new());
     let (ready, prepared) = tokio::sync::oneshot::channel();
@@ -113,15 +121,19 @@ async fn source_resume_during_publication_cannot_double_dispatch_a_prepared_effe
         .update_instance_state(instance.id, InstanceState::Paused, None)
         .await
         .unwrap();
-    source
-        .save_checkpoint(&Checkpoint {
-            id: uuid::Uuid::now_v7(),
-            instance_id: instance.id,
-            checkpoint_data: json!({"completed_blocks":[]}),
-            created_at: Utc::now(),
-        })
-        .await
-        .unwrap();
+    async {
+        source
+            .resources()?
+            .save_checkpoint(&Checkpoint {
+                id: uuid::Uuid::now_v7(),
+                instance_id: instance.id,
+                checkpoint_data: json!({"completed_blocks":[]}),
+                created_at: Utc::now(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let (export_storage, faults) = FaultStorage::wrap(source.clone());
     let publication = faults.on("put_artifact_with_id").times(1).pause();
     let runtime = RuntimeId::new();
@@ -157,10 +169,14 @@ async fn source_resume_during_publication_cannot_double_dispatch_a_prepared_effe
         "sealed source accepted a forward resume"
     );
     assert!(
-        source
-            .is_physical_instance_retired(instance.id)
-            .await
-            .unwrap()
+        async {
+            source
+                .continuity()?
+                .is_physical_instance_retired(instance.id)
+                .await
+        }
+        .await
+        .unwrap()
     );
     release.notify_one();
     let source_outcome = tokio::time::timeout(std::time::Duration::from_secs(10), source_task)
@@ -173,16 +189,24 @@ async fn source_resume_during_publication_cannot_double_dispatch_a_prepared_effe
         .unwrap()
         .unwrap()
         .unwrap();
-    let bytes = source
-        .get_artifact(&signed.manifest.payload_artifact.key)
-        .await
-        .unwrap()
-        .unwrap();
-    let current = source
-        .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let bytes = async {
+        source
+            .resources()?
+            .get_artifact(&signed.manifest.payload_artifact.key)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
+    let current = async {
+        source
+            .continuity()?
+            .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
         current.state,
         OwnershipState::Transferring,
@@ -266,15 +290,19 @@ async fn retirement_fixture_on(
         .state(InstanceState::Paused)
         .build();
     storage.create_instance(&instance).await.unwrap();
-    storage
-        .save_checkpoint(&Checkpoint {
-            id: uuid::Uuid::now_v7(),
-            instance_id: instance.id,
-            checkpoint_data: json!({"completed_blocks":[]}),
-            created_at: Utc::now(),
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .save_checkpoint(&Checkpoint {
+                id: uuid::Uuid::now_v7(),
+                instance_id: instance.id,
+                checkpoint_data: json!({"completed_blocks":[]}),
+                created_at: Utc::now(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let owner = ContinuityExecution {
         continuity_id: ContinuityId::new(),
         tenant_id: instance.tenant_id,
@@ -284,7 +312,14 @@ async fn retirement_fixture_on(
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    storage.create_continuity_execution(&owner).await.unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
     (storage, owner, RuntimeId::new())
 }
 async fn retirement_export(
@@ -330,10 +365,14 @@ async fn acknowledgement_cannot_reuse_the_sources_physical_instance_identity() {
     let mut accepted = accepted_owner(&owner, destination);
     accepted.current_instance_id = owner.current_instance_id;
     assert!(
-        storage
-            .acknowledge_capsule_cut(&owner.tenant_id, capsule.manifest.capsule_id, &accepted)
-            .await
-            .is_err(),
+        async {
+            storage
+                .continuity()?
+                .acknowledge_capsule_cut(&owner.tenant_id, capsule.manifest.capsule_id, &accepted)
+                .await
+        }
+        .await
+        .is_err(),
         "reusing the source UUID must not make the old source locally owned"
     );
     assert_eq!(
@@ -347,10 +386,14 @@ async fn acknowledgement_cannot_reuse_the_sources_physical_instance_identity() {
         LocalOwnership::Superseded
     );
     accepted.current_instance_id = orch8_types::ids::InstanceId::new();
-    storage
-        .acknowledge_capsule_cut(&owner.tenant_id, capsule.manifest.capsule_id, &accepted)
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .acknowledge_capsule_cut(&owner.tenant_id, capsule.manifest.capsule_id, &accepted)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(
         local_ownership(
             storage.as_ref(),
@@ -370,15 +413,22 @@ async fn retired_transport_gc_retries_failure_and_removes_late_upload_without_to
         .await
         .unwrap();
     let key = &capsule.manifest.payload_artifact.key;
-    let bytes = storage.get_artifact(key).await.unwrap().unwrap();
-    let sibling = storage
-        .put_artifact(
-            owner.current_instance_id,
-            "text/plain",
-            bytes::Bytes::from_static(b"user output"),
-        )
+    let bytes = async { storage.resources()?.get_artifact(key).await }
         .await
+        .unwrap()
         .unwrap();
+    let sibling = async {
+        storage
+            .resources()?
+            .put_artifact(
+                owner.current_instance_id,
+                "text/plain",
+                bytes::Bytes::from_static(b"user output"),
+            )
+            .await
+    }
+    .await
+    .unwrap();
     let (wrapped, faults) = FaultStorage::wrap(storage.clone());
     faults.on("delete_artifact").times(1).fail_transient();
     assert!(
@@ -391,7 +441,12 @@ async fn retired_transport_gc_retries_failure_and_removes_late_upload_without_to
         .await
         .is_err()
     );
-    assert!(storage.get_artifact(key).await.unwrap().is_some());
+    assert!(
+        async { storage.resources()?.get_artifact(key).await }
+            .await
+            .unwrap()
+            .is_some()
+    );
     let now = Utc::now() + Duration::seconds(1);
     orch8_engine::gc::gc_tick(
         storage.as_ref(),
@@ -399,27 +454,49 @@ async fn retired_transport_gc_retries_failure_and_removes_late_upload_without_to
         now,
     )
     .await;
-    assert!(storage.get_artifact(key).await.unwrap().is_none());
+    assert!(
+        async { storage.resources()?.get_artifact(key).await }
+            .await
+            .unwrap()
+            .is_none()
+    );
     // Simulate an upload completing after its source acknowledged and GC ran.
-    storage
-        .put_artifact_with_id(
-            owner.current_instance_id,
-            capsule.manifest.capsule_id.into_uuid(),
-            "application/octet-stream",
-            bytes.into(),
-        )
-        .await
-        .unwrap();
-    assert!(storage.get_artifact(key).await.unwrap().is_some());
+    async {
+        storage
+            .resources()?
+            .put_artifact_with_id(
+                owner.current_instance_id,
+                capsule.manifest.capsule_id.into_uuid(),
+                "application/octet-stream",
+                bytes.into(),
+            )
+            .await
+    }
+    .await
+    .unwrap();
+    assert!(
+        async { storage.resources()?.get_artifact(key).await }
+            .await
+            .unwrap()
+            .is_some()
+    );
     orch8_engine::gc::gc_tick(
         storage.as_ref(),
         &orch8_engine::gc::GcOptions::default(),
         now + Duration::minutes(6),
     )
     .await;
-    assert!(storage.get_artifact(key).await.unwrap().is_none());
+    assert!(
+        async { storage.resources()?.get_artifact(key).await }
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
-        storage.get_artifact(&sibling.key).await.unwrap().unwrap(),
+        async { storage.resources()?.get_artifact(&sibling.key).await }
+            .await
+            .unwrap()
+            .unwrap(),
         b"user output"
     );
 }
@@ -454,11 +531,15 @@ async fn upload_finishing_after_acknowledgement_is_deleted_and_cannot_return_a_c
         Err(orch8_engine::capsule::CapsuleServiceError::OwnershipMismatch)
     ));
     assert!(
-        storage
-            .get_artifact(&capsule.manifest.payload_artifact.key)
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            storage
+                .resources()?
+                .get_artifact(&capsule.manifest.payload_artifact.key)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -480,17 +561,24 @@ async fn retired_transport_cleanup_survives_file_reopen_and_source_cut_purge() {
         .await
         .unwrap();
     let key = &capsule.manifest.payload_artifact.key;
-    let bytes = storage.get_artifact(key).await.unwrap().unwrap();
+    let bytes = async { storage.resources()?.get_artifact(key).await }
+        .await
+        .unwrap()
+        .unwrap();
     // Commit acknowledgement without running the external-delete phase, then
     // remove source-cut history before closing the physical database.
-    storage
-        .acknowledge_capsule_cut(
-            &owner.tenant_id,
-            capsule.manifest.capsule_id,
-            &accepted_owner(&owner, destination),
-        )
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .acknowledge_capsule_cut(
+                &owner.tenant_id,
+                capsule.manifest.capsule_id,
+                &accepted_owner(&owner, destination),
+            )
+            .await
+    }
+    .await
+    .unwrap();
     sqlx::query("DELETE FROM capsule_source_cuts WHERE capsule_id=?1")
         .bind(capsule.manifest.capsule_id.to_string())
         .execute(concrete.pool())
@@ -505,26 +593,45 @@ async fn retired_transport_cleanup_survives_file_reopen_and_source_cut_purge() {
         .with_artifact_store(Arc::new(
             ObjectArtifactStore::local(artifacts.to_str().unwrap()).unwrap(),
         ));
-    assert!(reopened.get_artifact(key).await.unwrap().is_some());
+    assert!(
+        async { reopened.resources()?.get_artifact(key).await }
+            .await
+            .unwrap()
+            .is_some()
+    );
     let now = Utc::now() + Duration::seconds(1);
     orch8_engine::gc::gc_tick(&reopened, &orch8_engine::gc::GcOptions::default(), now).await;
-    assert!(reopened.get_artifact(key).await.unwrap().is_none());
+    assert!(
+        async { reopened.resources()?.get_artifact(key).await }
+            .await
+            .unwrap()
+            .is_none()
+    );
     // A late writer cannot make the blob permanent even after history purge.
-    reopened
-        .put_artifact_with_id(
-            owner.current_instance_id,
-            capsule.manifest.capsule_id.into_uuid(),
-            "application/octet-stream",
-            bytes.into(),
-        )
-        .await
-        .unwrap();
+    async {
+        reopened
+            .resources()?
+            .put_artifact_with_id(
+                owner.current_instance_id,
+                capsule.manifest.capsule_id.into_uuid(),
+                "application/octet-stream",
+                bytes.into(),
+            )
+            .await
+    }
+    .await
+    .unwrap();
     orch8_engine::gc::gc_tick(
         &reopened,
         &orch8_engine::gc::GcOptions::default(),
         now + Duration::minutes(6),
     )
     .await;
-    assert!(reopened.get_artifact(key).await.unwrap().is_none());
+    assert!(
+        async { reopened.resources()?.get_artifact(key).await }
+            .await
+            .unwrap()
+            .is_none()
+    );
     reopened.close().await;
 }

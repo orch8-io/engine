@@ -1,7 +1,8 @@
 //! Durable identity is shared by preparations, retired only at explicit boundaries.
 use chrono::Utc;
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::{
-    ContinuityStore, StorageBackend,
+    StorageBackend,
     testing::{
         backends::{RawPool, TestBackend},
         fixtures::{InstanceBuilder, SequenceBuilder},
@@ -31,7 +32,14 @@ async fn fixture(storage: &dyn StorageBackend) -> EffectReceipt {
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    storage.create_continuity_execution(&owner).await.unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
     EffectReceipt {
         id: EffectId::new(),
         tenant_id: instance.tenant_id,
@@ -54,52 +62,52 @@ async fn fixture(storage: &dyn StorageBackend) -> EffectReceipt {
 orch8_storage::backend_test!(async fn concurrent_preparations_select_one_durable_identity(b) {
     let left=fixture(b.storage.as_ref()).await;
     let mut right=left.clone();right.id=EffectId::new();let legacy=EffectId::new();
-    let (a,c)=tokio::join!(b.storage.ensure_effect_attempt(&left,legacy),b.storage.ensure_effect_attempt(&right,legacy));
+    let (a,c)=tokio::join!(async { b.storage.continuity()?.ensure_effect_attempt(&left,legacy).await },async { b.storage.continuity()?.ensure_effect_attempt(&right,legacy).await });
     let a=a.unwrap();let c=c.unwrap();assert_eq!(a.id,c.id);
-    assert_eq!(b.storage.list_effect_receipts(&left.tenant_id,left.continuity_id,100).await.unwrap().len(),1);
-    assert_eq!(b.storage.ensure_effect_attempt(&right,legacy).await.unwrap().id,a.id);
+    assert_eq!(async { b.storage.continuity()?.list_effect_receipts(&left.tenant_id,left.continuity_id,100).await }.await.unwrap().len(),1);
+    assert_eq!(async { b.storage.continuity()?.ensure_effect_attempt(&right,legacy).await }.await.unwrap().id,a.id);
     // A new retry attempt is a different intent under the existing retry policy.
     right.attempt=1;right.id=EffectId::new();
-    assert_ne!(b.storage.ensure_effect_attempt(&right,EffectId::new()).await.unwrap().id,a.id);
+    assert_ne!(async { b.storage.continuity()?.ensure_effect_attempt(&right,EffectId::new()).await }.await.unwrap().id,a.id);
 });
 
 orch8_storage::backend_test!(async fn legacy_receipt_is_adopted_without_replaying_its_state(b) {
     for state in [EffectState::Planned,EffectState::Prepared,EffectState::Dispatched,EffectState::Unknown,EffectState::Committed,EffectState::Verified] {
         let candidate=fixture(b.storage.as_ref()).await;let mut legacy=candidate.clone();legacy.id=EffectId::new();legacy.state=state;
-        b.storage.create_effect_receipt(&legacy).await.unwrap();
-        let adopted=b.storage.ensure_effect_attempt(&candidate,legacy.id).await.unwrap();
+        async { b.storage.continuity()?.create_effect_receipt(&legacy).await }.await.unwrap();
+        let adopted=async { b.storage.continuity()?.ensure_effect_attempt(&candidate,legacy.id).await }.await.unwrap();
         assert_eq!(adopted.id,legacy.id);assert_eq!(adopted.state,state);
-        assert!(b.storage.get_effect_receipt(&candidate.tenant_id,candidate.id).await.unwrap().is_none());
+        assert!(async { b.storage.continuity()?.get_effect_receipt(&candidate.tenant_id,candidate.id).await }.await.unwrap().is_none());
         let mut other=candidate.clone();other.block_id=BlockId::new("foreign-logical-key");
-        assert!(b.storage.ensure_effect_attempt(&other,legacy.id).await.is_err());
+        assert!(async { b.storage.continuity()?.ensure_effect_attempt(&other,legacy.id).await }.await.is_err());
     }
 });
 
 orch8_storage::backend_test!(async fn retirement_preserves_ambiguity_but_creates_a_new_active_intent(b) {
     let candidate=fixture(b.storage.as_ref()).await;let mut legacy=candidate.clone();legacy.id=EffectId::new();legacy.state=EffectState::Unknown;
-    b.storage.create_effect_receipt(&legacy).await.unwrap();
-    assert_eq!(b.storage.ensure_effect_attempt(&candidate,legacy.id).await.unwrap().id,legacy.id);
+    async { b.storage.continuity()?.create_effect_receipt(&legacy).await }.await.unwrap();
+    assert_eq!(async { b.storage.continuity()?.ensure_effect_attempt(&candidate,legacy.id).await }.await.unwrap().id,legacy.id);
     let blocks=[candidate.block_id.clone()];
-    for _ in 0..2 { b.storage.retire_effect_attempts_for_blocks(&candidate.tenant_id,candidate.instance_id,&blocks).await.unwrap(); }
-    assert_eq!(b.storage.get_effect_receipt(&candidate.tenant_id,legacy.id).await.unwrap().unwrap().state,EffectState::Unknown);
-    assert!(b.storage.find_unresolved_effect_receipt(&candidate.tenant_id,candidate.continuity_id,candidate.instance_id,&candidate.block_id,0).await.unwrap().is_none());
+    for _ in 0..2 { async { b.storage.continuity()?.retire_effect_attempts_for_blocks(&candidate.tenant_id,candidate.instance_id,&blocks).await }.await.unwrap(); }
+    assert_eq!(async { b.storage.continuity()?.get_effect_receipt(&candidate.tenant_id,legacy.id).await }.await.unwrap().unwrap().state,EffectState::Unknown);
+    assert!(async { b.storage.continuity()?.find_unresolved_effect_receipt(&candidate.tenant_id,candidate.continuity_id,candidate.instance_id,&candidate.block_id,0).await }.await.unwrap().is_none());
     // The old deterministic ID must not be re-adopted after the reset marker.
-    let next=b.storage.ensure_effect_attempt(&candidate,legacy.id).await.unwrap();assert_eq!(next.id,candidate.id);assert_ne!(next.id,legacy.id);
+    let next=async { b.storage.continuity()?.ensure_effect_attempt(&candidate,legacy.id).await }.await.unwrap();assert_eq!(next.id,candidate.id);assert_ne!(next.id,legacy.id);
     let mut unknown=next.clone();unknown.state=EffectState::Unknown;
-    assert!(b.storage.cas_effect_receipt(&candidate.tenant_id,next.id,EffectState::Planned,&unknown).await.unwrap());
-    assert_eq!(b.storage.find_unresolved_effect_receipt(&candidate.tenant_id,candidate.continuity_id,candidate.instance_id,&candidate.block_id,0).await.unwrap().unwrap().id,next.id);
+    assert!(async { b.storage.continuity()?.cas_effect_receipt(&candidate.tenant_id,next.id,EffectState::Planned,&unknown).await }.await.unwrap());
+    assert_eq!(async { b.storage.continuity()?.find_unresolved_effect_receipt(&candidate.tenant_id,candidate.continuity_id,candidate.instance_id,&candidate.block_id,0).await }.await.unwrap().unwrap().id,next.id);
 });
 
 orch8_storage::backend_test!(async fn stale_claim_cannot_retire_a_current_attempt(b) {
     let candidate=fixture(b.storage.as_ref()).await;let legacy=EffectId::new();
-    let first=b.storage.ensure_effect_attempt(&candidate,legacy).await.unwrap();
+    let first=async { b.storage.continuity()?.ensure_effect_attempt(&candidate,legacy).await }.await.unwrap();
     let claimed=b.storage.claim_due_instances(Utc::now()+chrono::Duration::seconds(1),1,0).await.unwrap().pop().unwrap();
     let token=claimed.claimed_at.unwrap();let blocks=[candidate.block_id.clone()];
-    assert!(b.storage.retire_effect_attempts_for_blocks_claimed(&candidate.tenant_id,candidate.instance_id,&blocks,token+chrono::Duration::seconds(1)).await.unwrap().is_none());
-    assert_eq!(b.storage.ensure_effect_attempt(&candidate,legacy).await.unwrap().id,first.id);
-    assert!(b.storage.retire_effect_attempts_for_blocks_claimed(&candidate.tenant_id,candidate.instance_id,&blocks,token).await.unwrap().is_some());
+    assert!(async { b.storage.continuity()?.retire_effect_attempts_for_blocks_claimed(&candidate.tenant_id,candidate.instance_id,&blocks,token+chrono::Duration::seconds(1)).await }.await.unwrap().is_none());
+    assert_eq!(async { b.storage.continuity()?.ensure_effect_attempt(&candidate,legacy).await }.await.unwrap().id,first.id);
+    assert!(async { b.storage.continuity()?.retire_effect_attempts_for_blocks_claimed(&candidate.tenant_id,candidate.instance_id,&blocks,token).await }.await.unwrap().is_some());
     let mut next=candidate.clone();next.id=EffectId::new();
-    assert_eq!(b.storage.ensure_effect_attempt(&next,legacy).await.unwrap().id,next.id);
+    assert_eq!(async { b.storage.continuity()?.ensure_effect_attempt(&next,legacy).await }.await.unwrap().id,next.id);
 });
 
 async fn reject_bindings(b: &TestBackend) {
@@ -115,8 +123,8 @@ async fn reject_bindings(b: &TestBackend) {
 }
 orch8_storage::backend_test!(async fn failed_binding_insert_rolls_back_its_new_receipt(b) {
     let candidate=fixture(b.storage.as_ref()).await;reject_bindings(&b).await;
-    assert!(b.storage.ensure_effect_attempt(&candidate,EffectId::new()).await.is_err());
-    assert!(b.storage.get_effect_receipt(&candidate.tenant_id,candidate.id).await.unwrap().is_none());
+    assert!(async { b.storage.continuity()?.ensure_effect_attempt(&candidate,EffectId::new()).await }.await.is_err());
+    assert!(async { b.storage.continuity()?.get_effect_receipt(&candidate.tenant_id,candidate.id).await }.await.unwrap().is_none());
 });
 
 #[tokio::test]
@@ -130,11 +138,15 @@ async fn sqlite_reopen_preserves_active_identity_and_retired_legacy_boundary() {
     let candidate = fixture(&store).await;
     let legacy = EffectId::new();
     assert_eq!(
-        store
-            .ensure_effect_attempt(&candidate, legacy)
-            .await
-            .unwrap()
-            .id,
+        async {
+            store
+                .continuity()?
+                .ensure_effect_attempt(&candidate, legacy)
+                .await
+        }
+        .await
+        .unwrap()
+        .id,
         candidate.id
     );
     store.close().await;
@@ -144,23 +156,43 @@ async fn sqlite_reopen_preserves_active_identity_and_retired_legacy_boundary() {
     let mut next = candidate.clone();
     next.id = EffectId::new();
     assert_eq!(
-        store.ensure_effect_attempt(&next, legacy).await.unwrap().id,
+        async {
+            store
+                .continuity()?
+                .ensure_effect_attempt(&next, legacy)
+                .await
+        }
+        .await
+        .unwrap()
+        .id,
         candidate.id
     );
-    store
-        .retire_effect_attempts_for_blocks(
-            &candidate.tenant_id,
-            candidate.instance_id,
-            std::slice::from_ref(&candidate.block_id),
-        )
-        .await
-        .unwrap();
+    async {
+        store
+            .continuity()?
+            .retire_effect_attempts_for_blocks(
+                &candidate.tenant_id,
+                candidate.instance_id,
+                std::slice::from_ref(&candidate.block_id),
+            )
+            .await
+    }
+    .await
+    .unwrap();
     store.close().await;
     let store = orch8_storage::sqlite::SqliteStorage::file(path)
         .await
         .unwrap();
     assert_eq!(
-        store.ensure_effect_attempt(&next, legacy).await.unwrap().id,
+        async {
+            store
+                .continuity()?
+                .ensure_effect_attempt(&next, legacy)
+                .await
+        }
+        .await
+        .unwrap()
+        .id,
         next.id
     );
     store.close().await;
@@ -173,20 +205,28 @@ async fn postgres_rollback_refuses_active_bindings_and_retired_markers() {
         return;
     };
     let candidate = fixture(b.storage.as_ref()).await;
-    b.storage
-        .ensure_effect_attempt(&candidate, EffectId::new())
-        .await
-        .unwrap();
+    async {
+        b.storage
+            .continuity()?
+            .ensure_effect_attempt(&candidate, EffectId::new())
+            .await
+    }
+    .await
+    .unwrap();
     let down = include_str!("../../migrations/down/127_effect_attempt_bindings.sql");
     assert!(sqlx::raw_sql(down).execute(b.pg_pool()).await.is_err());
-    b.storage
-        .retire_effect_attempts_for_blocks(
-            &candidate.tenant_id,
-            candidate.instance_id,
-            std::slice::from_ref(&candidate.block_id),
-        )
-        .await
-        .unwrap();
+    async {
+        b.storage
+            .continuity()?
+            .retire_effect_attempts_for_blocks(
+                &candidate.tenant_id,
+                candidate.instance_id,
+                std::slice::from_ref(&candidate.block_id),
+            )
+            .await
+    }
+    .await
+    .unwrap();
     assert!(
         sqlx::raw_sql(down).execute(b.pg_pool()).await.is_err(),
         "reset markers also protect against unsafe downgrade"
@@ -203,11 +243,15 @@ async fn postgres_rollback_refuses_active_bindings_and_retired_markers() {
     .await
     .unwrap();
     assert_eq!(
-        b.storage
-            .ensure_effect_attempt(&candidate, EffectId::new())
-            .await
-            .unwrap()
-            .id,
+        async {
+            b.storage
+                .continuity()?
+                .ensure_effect_attempt(&candidate, EffectId::new())
+                .await
+        }
+        .await
+        .unwrap()
+        .id,
         candidate.id
     );
 }

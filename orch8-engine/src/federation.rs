@@ -345,15 +345,20 @@ async fn resolve_peer(
     peer: &str,
 ) -> Result<Option<FederationPeerRecord>, StorageError> {
     if let Ok(uuid) = uuid::Uuid::parse_str(peer) {
-        return storage
-            .get_federation_peer(tenant, FederationPeerId::from_uuid(uuid))
-            .await;
+        return async {
+            storage
+                .continuity()?
+                .get_federation_peer(tenant, FederationPeerId::from_uuid(uuid))
+                .await
+        }
+        .await;
     }
-    Ok(storage
-        .list_federation_peers(tenant)
-        .await?
-        .into_iter()
-        .find(|record| record.name == peer))
+    Ok(
+        async { storage.continuity()?.list_federation_peers(tenant).await }
+            .await?
+            .into_iter()
+            .find(|record| record.name == peer),
+    )
 }
 
 /// Pre-park hook for `federate` steps: persist the outbound call so the
@@ -504,20 +509,23 @@ pub async fn handle_federate(ctx: StepContext) -> Result<Value, StepError> {
         &ctx.block_id,
         key.as_deref(),
     );
-    let call = ctx
-        .storage
-        .get_federation_call(&ctx.tenant_id, call_id)
-        .await
-        .map_err(|error| StepError::Retryable {
-            message: format!("federate: call lookup failed: {error}"),
-            details: None,
-        })?
-        .ok_or_else(|| StepError::Permanent {
-            message: "federate: no outbound call is registered; a federate step must declare \
+    let call = async {
+        ctx.storage
+            .continuity()?
+            .get_federation_call(&ctx.tenant_id, call_id)
+            .await
+    }
+    .await
+    .map_err(|error| StepError::Retryable {
+        message: format!("federate: call lookup failed: {error}"),
+        details: None,
+    })?
+    .ok_or_else(|| StepError::Permanent {
+        message: "federate: no outbound call is registered; a federate step must declare \
                       `wait_for_input` so the engine parks while the remote run executes"
-                .into(),
-            details: None,
-        })?;
+            .into(),
+        details: None,
+    })?;
     let summary = json!({
         "call_id": call.call_id,
         "peer_id": call.peer_id,
@@ -564,7 +572,7 @@ async fn resume_instance(
         delivered_at: None,
     };
     match storage.enqueue_signal_if_active(&signal).await {
-        Ok(()) => {}
+        Ok(()) => crate::scheduler_wake::notify_borrowed(storage),
         Err(StorageError::TerminalTarget { .. } | StorageError::NotFound { .. }) => return Ok(()),
         Err(error) => return Err(error),
     }
@@ -603,10 +611,14 @@ async fn commit(
 ) -> Result<Option<FederationCall>, StorageError> {
     next.version = current.version + 1;
     next.updated_at = Utc::now();
-    Ok(storage
-        .cas_federation_call(current.version, &next)
-        .await?
-        .then_some(next))
+    Ok(async {
+        storage
+            .continuity()?
+            .cas_federation_call(current.version, &next)
+            .await
+    }
+    .await?
+    .then_some(next))
 }
 
 /// Send a signed `cancel` for an outstanding call and compute its next state.
@@ -716,9 +728,13 @@ async fn advance_call(
         .get_instance(call.instance_id)
         .await?
         .map(|instance| instance.state);
-    let peer = storage
-        .get_federation_peer(&call.tenant_id, call.peer_id)
-        .await?;
+    let peer = async {
+        storage
+            .continuity()?
+            .get_federation_peer(&call.tenant_id, call.peer_id)
+            .await
+    }
+    .await?;
     let parent_gone = parent_state.is_none_or(InstanceState::is_terminal);
 
     let Some(peer) = peer.filter(|peer| peer.is_active(now)) else {
@@ -821,7 +837,13 @@ pub async fn poll_once(
     client: &FederationClient,
 ) -> Result<usize, StorageError> {
     let now = Utc::now();
-    let due = storage.list_due_federation_calls(now, POLL_BATCH).await?;
+    let due = async {
+        storage
+            .continuity()?
+            .list_due_federation_calls(now, POLL_BATCH)
+            .await
+    }
+    .await?;
     let count = due.len();
     for call in due {
         let call_id = call.call_id;
@@ -977,24 +999,28 @@ mod tests {
         let tenant = TenantId::new("t").unwrap();
         let now = Utc::now();
         let peer_identity = identity_for(&SigningKey::from_bytes(&[9; 32]));
-        storage
-            .upsert_federation_peer(&FederationPeerRecord {
-                tenant_id: tenant.clone(),
-                peer_id: peer_identity.peer_id,
-                name: "peer".into(),
-                relationship: PeerRelationship::Cluster,
-                endpoint,
-                public_key: peer_identity.public_key.clone(),
-                remote_tenant_id: tenant.clone(),
-                outbound: orch8_types::federation::PeerOutboundPolicy::default(),
-                inbound: orch8_types::federation::PeerInboundPolicy::default(),
-                expires_at: None,
-                revoked_at: None,
-                created_at: now,
-                updated_at: now,
-            })
-            .await
-            .unwrap();
+        async {
+            storage
+                .continuity()?
+                .upsert_federation_peer(&FederationPeerRecord {
+                    tenant_id: tenant.clone(),
+                    peer_id: peer_identity.peer_id,
+                    name: "peer".into(),
+                    relationship: PeerRelationship::Cluster,
+                    endpoint,
+                    public_key: peer_identity.public_key.clone(),
+                    remote_tenant_id: tenant.clone(),
+                    outbound: orch8_types::federation::PeerOutboundPolicy::default(),
+                    inbound: orch8_types::federation::PeerInboundPolicy::default(),
+                    expires_at: None,
+                    revoked_at: None,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+        }
+        .await
+        .unwrap();
         let instance_id = InstanceId::new();
         if with_parent {
             storage
@@ -1044,12 +1070,20 @@ mod tests {
             updated_at: now,
             version: 0,
         };
-        assert!(storage.create_federation_call(&call).await.unwrap());
-        let call = storage
-            .get_federation_call(&call.tenant_id, call.call_id)
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(
+            async { storage.continuity()?.create_federation_call(&call).await }
+                .await
+                .unwrap()
+        );
+        let call = async {
+            storage
+                .continuity()?
+                .get_federation_call(&call.tenant_id, call.call_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         (storage, call)
     }
 
@@ -1128,11 +1162,15 @@ mod tests {
             advance_call(storage.as_ref(), &client, call.clone(), Utc::now())
                 .await
                 .unwrap();
-            let after = storage
-                .get_federation_call(&call.tenant_id, call.call_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let after = async {
+                storage
+                    .continuity()?
+                    .get_federation_call(&call.tenant_id, call.call_id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap();
             assert_eq!(after.state, FederationCallState::Pending, "{status}");
             assert_eq!(after.attempts, 1);
             assert!(after.next_poll_at > Utc::now());

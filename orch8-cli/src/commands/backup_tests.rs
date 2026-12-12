@@ -4,10 +4,11 @@
 
 use super::*;
 use chrono::Utc;
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::sqlite::SqliteStorage;
 use orch8_storage::{
     AdminStore as _, ExecutionTreeStore as _, InstanceStore as _, OutputStore as _,
-    ResourceStore as _, SchedulingStore as _, SequenceStore as _, WorkerStore as _,
+    SchedulingStore as _, SequenceStore as _, WorkerStore as _,
 };
 use orch8_types::config::SecretString;
 use orch8_types::context::ExecutionContext;
@@ -703,10 +704,14 @@ async fn backup_restore_preserves_every_externalized_output_payload() {
         let output_id = uuid::Uuid::now_v7();
         let reference = format!("{id}:charge:{output_id}");
         let payload = serde_json::json!({"value": value});
-        storage
-            .save_externalized_state(id, &reference, &payload)
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .save_externalized_state(id, &reference, &payload)
+                .await
+        }
+        .await
+        .unwrap();
         storage
             .save_block_output(&BlockOutput {
                 id: output_id,
@@ -730,11 +735,15 @@ async fn backup_restore_preserves_every_externalized_output_payload() {
             .find(|output| output.id == output_id)
             .unwrap();
         let actual = if let Some(reference) = &output.output_ref {
-            target
-                .get_externalized_state(id, reference)
-                .await
-                .unwrap()
-                .expect("restored historical output must not refer to a missing payload")
+            async {
+                target
+                    .resources()?
+                    .get_externalized_state(id, reference)
+                    .await
+            }
+            .await
+            .unwrap()
+            .expect("restored historical output must not refer to a missing payload")
         } else {
             output.output.clone()
         };
@@ -766,10 +775,14 @@ async fn encrypted_payload_archive_preserves_ciphertexts_and_same_key_restore() 
         .unwrap();
     let reference = format!("{}:charge:encrypted", instance.id);
     let output_secret = serde_json::json!({"value": "private-output-that-must-stay-encrypted"});
-    sealed
-        .save_externalized_state(instance.id, &reference, &output_secret)
-        .await
-        .unwrap();
+    async {
+        sealed
+            .resources()?
+            .save_externalized_state(instance.id, &reference, &output_secret)
+            .await
+    }
+    .await
+    .unwrap();
     sealed
         .save_block_output(&BlockOutput {
             id: uuid::Uuid::now_v7(),
@@ -805,10 +818,14 @@ async fn encrypted_payload_archive_preserves_ciphertexts_and_same_key_restore() 
         .unwrap()
         .unwrap();
     assert_eq!(
-        restored
-            .get_externalized_state(instance.id, output.output_ref.as_deref().unwrap())
-            .await
-            .unwrap(),
+        async {
+            restored
+                .resources()?
+                .get_externalized_state(instance.id, output.output_ref.as_deref().unwrap())
+                .await
+        }
+        .await
+        .unwrap(),
         Some(output_secret)
     );
 }
@@ -934,7 +951,9 @@ async fn repeated_payload_restore_preserves_existing_target_values_and_metadata(
         created_at: Utc::now().with_nanosecond(123_456_000).unwrap(),
         expires_at: Some(Utc::now() + chrono::Duration::days(7)),
     };
-    raw.restore_externalized_entry(&entry).await.unwrap();
+    async { raw.resources()?.restore_externalized_entry(&entry).await }
+        .await
+        .unwrap();
     let archive =
         read_archive(&write_archive(&snapshot(&raw, true).await.unwrap(), "sqlite").unwrap())
             .unwrap();
@@ -950,28 +969,40 @@ async fn repeated_payload_restore_preserves_existing_target_values_and_metadata(
         .await
         .unwrap();
     assert_eq!(
-        target
-            .list_externalized_entries(id, None, 10)
-            .await
-            .unwrap(),
+        async {
+            target
+                .resources()?
+                .list_externalized_entries(id, None, 10)
+                .await
+        }
+        .await
+        .unwrap(),
         vec![entry.clone()]
     );
     let mut replacement = entry;
     replacement.payload = serde_json::json!({"target": "preserve this"});
     replacement.expires_at = None;
-    target
-        .restore_externalized_entry(&replacement)
-        .await
-        .unwrap();
+    async {
+        target
+            .resources()?
+            .restore_externalized_entry(&replacement)
+            .await
+    }
+    .await
+    .unwrap();
     let again = restore(&archive, target.as_ref(), false, true)
         .await
         .unwrap();
     assert_eq!(again.counts["externalized_state"].existing, 1);
     assert_eq!(
-        target
-            .list_externalized_entries(id, None, 10)
-            .await
-            .unwrap(),
+        async {
+            target
+                .resources()?
+                .list_externalized_entries(id, None, 10)
+                .await
+        }
+        .await
+        .unwrap(),
         vec![replacement]
     );
 }
@@ -983,9 +1014,13 @@ async fn retry_after_payload_write_failure_completes_the_instance_restore() {
     let (source, _, id) = seeded_source(dir.path()).await;
     let raw = SqliteStorage::file(source.to_str().unwrap()).await.unwrap();
     for key in ["payload-a", "payload-b"] {
-        raw.save_externalized_state(id, key, &serde_json::json!({"key": key}))
-            .await
-            .unwrap();
+        async {
+            raw.resources()?
+                .save_externalized_state(id, key, &serde_json::json!({"key": key}))
+                .await
+        }
+        .await
+        .unwrap();
     }
     let archive =
         read_archive(&write_archive(&snapshot(&raw, true).await.unwrap(), "sqlite").unwrap())
@@ -1014,10 +1049,14 @@ async fn retry_after_payload_write_failure_completes_the_instance_restore() {
     restore(&archive, target.as_ref(), false, true)
         .await
         .unwrap();
-    let payloads = target
-        .list_externalized_entries(id, None, 10)
-        .await
-        .unwrap();
+    let payloads = async {
+        target
+            .resources()?
+            .list_externalized_entries(id, None, 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(
         payloads.len(),
         2,

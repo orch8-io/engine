@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use orch8_types::sequence::{BUILTIN_HANDLER_NAMES, BlockDefinition, SequenceDefinition, StepDef};
+use orch8_types::sequence::{
+    BUILTIN_HANDLER_NAMES, BlockDefinition, SequenceDefinition, StepDef, for_each_child_slice,
+};
 
 #[derive(Debug, Clone)]
 pub struct LintWarning {
@@ -32,68 +34,12 @@ pub fn lint_sequence(seq: &SequenceDefinition) -> Vec<LintWarning> {
     warnings
 }
 
-/// The single source of truth for how composite blocks nest: invokes `f` for
-/// each child block slice of `block`, in declaration order (parallel/race
-/// branches, router routes then default, try/catch/finally, saga action then
-/// compensation per step). `Step` and `SubSequence` are leaves — a
-/// `SubSequence`'s blocks live in the invoked sequence, not inline.
-///
-/// The evaluator has a similar helper (`for_each_child_slice` in
-/// `evaluator.rs`), but it is private to that module and carries branch
-/// indices lint does not need, so lint keeps its own.
-fn for_each_child_slice<'a>(block: &'a BlockDefinition, f: &mut impl FnMut(&'a [BlockDefinition])) {
-    match block {
-        BlockDefinition::Step(_) | BlockDefinition::SubSequence(_) => {}
-        BlockDefinition::Parallel(p) => {
-            for branch in &p.branches {
-                f(branch);
-            }
-        }
-        BlockDefinition::Race(r) => {
-            for branch in &r.branches {
-                f(branch);
-            }
-        }
-        BlockDefinition::Loop(l) => f(&l.body),
-        BlockDefinition::ForEach(fe) => f(&fe.body),
-        BlockDefinition::Router(r) => {
-            for route in &r.routes {
-                f(&route.blocks);
-            }
-            if let Some(default) = &r.default {
-                f(default);
-            }
-        }
-        BlockDefinition::TryCatch(tc) => {
-            f(&tc.try_block);
-            f(&tc.catch_block);
-            if let Some(finally) = &tc.finally_block {
-                f(finally);
-            }
-        }
-        BlockDefinition::ABSplit(ab) => {
-            for v in &ab.variants {
-                f(&v.blocks);
-            }
-        }
-        BlockDefinition::CancellationScope(cs) => f(&cs.blocks),
-        BlockDefinition::Saga(sg) => {
-            for step in &sg.steps {
-                f(std::slice::from_ref(step.action.as_ref()));
-                if let Some(comp) = &step.compensation {
-                    f(std::slice::from_ref(comp.as_ref()));
-                }
-            }
-        }
-    }
-}
-
 /// Pre-order walk of the block tree: `f` runs on every block, then the walk
 /// descends into the block's child slices (see `for_each_child_slice`).
 fn walk_blocks(blocks: &[BlockDefinition], f: &mut impl FnMut(&BlockDefinition)) {
     for block in blocks {
         f(block);
-        for_each_child_slice(block, &mut |slice| walk_blocks(slice, f));
+        for_each_child_slice(block, &mut |_, slice| walk_blocks(slice, f));
     }
 }
 
@@ -744,7 +690,7 @@ fn lint_unreachable_recursive(block: &BlockDefinition, warnings: &mut Vec<LintWa
     // `for_each_child_slice` also yields saga action/compensation slices, so
     // unreachable-after-fail is now detected inside sagas — the old
     // hand-rolled walker had no Saga arm and silently skipped saga subtrees.
-    for_each_child_slice(block, &mut |slice| {
+    for_each_child_slice(block, &mut |_, slice| {
         lint_unreachable_in_list(slice, warnings);
         for b in slice {
             lint_unreachable_recursive(b, warnings);

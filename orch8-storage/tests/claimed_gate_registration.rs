@@ -1,4 +1,5 @@
 //! Gate registrations serialize with recovery under the original parent claim.
+
 use chrono::{Timelike, Utc};
 use orch8_storage::{
     StorageBackend, backend_test,
@@ -74,9 +75,9 @@ backend_test!(async fn registration_rejects_stale_claims_and_preserves_replaceme
     let p = parent(b.storage.as_ref()).await; let token = p.claimed_at.unwrap();
     let mut wait = registration(&p); let mut outbound = call(&p);
     assert!(b.storage.upsert_event_wait_claimed(&wait, token).await.unwrap().is_some());
-    assert_eq!(b.storage.create_federation_call_claimed(&outbound, token).await.unwrap(), Some(true));
-    assert_eq!(b.storage.create_federation_call_claimed(&outbound, token).await.unwrap(), Some(false));
-    assert_eq!(b.storage.get_federation_call(&p.tenant_id, outbound.call_id).await.unwrap().unwrap().input, outbound.input);
+    assert_eq!(async { b.storage.continuity()?.create_federation_call_claimed(&outbound, token).await }.await.unwrap(), Some(true));
+    assert_eq!(async { b.storage.continuity()?.create_federation_call_claimed(&outbound, token).await }.await.unwrap(), Some(false));
+    assert_eq!(async { b.storage.continuity()?.get_federation_call(&p.tenant_id, outbound.call_id).await }.await.unwrap().unwrap().input, outbound.input);
     let next = Utc::now()+chrono::Duration::seconds(2);
     assert!(b.storage.conditional_update_claimed_instance_state(p.id, token, InstanceState::Running, InstanceState::Scheduled, Some(next)).await.unwrap());
     let replacement = b.storage.claim_due_instances(next, 1, 0).await.unwrap().pop().unwrap();
@@ -84,11 +85,11 @@ backend_test!(async fn registration_rejects_stale_claims_and_preserves_replaceme
     let before = b.storage.get_event_wait(p.id, "work").await.unwrap().unwrap();
     wait.correlation_key = "stale".into(); outbound.call_id = uuid::Uuid::now_v7();
     assert!(b.storage.upsert_event_wait_claimed(&wait, token).await.unwrap().is_none());
-    assert_eq!(b.storage.create_federation_call_claimed(&outbound, token).await.unwrap(), None);
+    assert_eq!(async { b.storage.continuity()?.create_federation_call_claimed(&outbound, token).await }.await.unwrap(), None);
     assert_eq!(b.storage.get_event_wait(p.id, "work").await.unwrap().unwrap(), before);
-    assert!(b.storage.get_federation_call(&p.tenant_id, outbound.call_id).await.unwrap().is_none());
+    assert!(async { b.storage.continuity()?.get_federation_call(&p.tenant_id, outbound.call_id).await }.await.unwrap().is_none());
     assert!(b.storage.upsert_event_wait_claimed(&wait, current).await.unwrap().is_some());
-    assert_eq!(b.storage.create_federation_call_claimed(&outbound, current).await.unwrap(), Some(true));
+    assert_eq!(async { b.storage.continuity()?.create_federation_call_claimed(&outbound, current).await }.await.unwrap(), Some(true));
 });
 
 backend_test!(async fn registration_cannot_cross_the_parent_tenant(b) {
@@ -96,12 +97,12 @@ backend_test!(async fn registration_cannot_cross_the_parent_tenant(b) {
     let mut wait = registration(&p); wait.tenant_id = "foreign".into();
     let mut outbound = call(&p); outbound.tenant_id = TenantId::unchecked("foreign");
     assert!(matches!(b.storage.upsert_event_wait_claimed(&wait, token).await, Err(StorageError::Constraint(_))));
-    assert!(matches!(b.storage.create_federation_call_claimed(&outbound, token).await, Err(StorageError::Constraint(_))));
+    assert!(matches!(async { b.storage.continuity()?.create_federation_call_claimed(&outbound, token).await }.await, Err(StorageError::Constraint(_))));
     assert!(b.storage.get_event_wait(p.id, "work").await.unwrap().is_none());
-    assert!(b.storage.get_federation_call(&outbound.tenant_id, outbound.call_id).await.unwrap().is_none());
+    assert!(async { b.storage.continuity()?.get_federation_call(&outbound.tenant_id, outbound.call_id).await }.await.unwrap().is_none());
     // An error rolls back and releases the lock, allowing the same owner to retry.
     assert!(b.storage.upsert_event_wait_claimed(&registration(&p), token).await.unwrap().is_some());
-    assert_eq!(b.storage.create_federation_call_claimed(&call(&p), token).await.unwrap(), Some(true));
+    assert_eq!(async { b.storage.continuity()?.create_federation_call_claimed(&call(&p), token).await }.await.unwrap(), Some(true));
 });
 
 backend_test!(async fn reset_deletes_only_requested_blocks_and_requires_the_original_claim(b) {

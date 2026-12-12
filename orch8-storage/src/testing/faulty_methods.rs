@@ -35,6 +35,16 @@ fault_impl! {
 
 fault_impl! {
     [INSTANCE_STORE_METHODS] impl InstanceStore {
+        async fn begin_flat_run(&self) -> Result<Option<Box<dyn crate::flat_step::FlatRun>>, StorageError>;
+
+        async fn next_scheduler_deadline(&self, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, StorageError>;
+        async fn require_release_activation(&self) -> Result<(), StorageError>;
+        async fn activate_release(&self) -> Result<(), StorageError>;
+        async fn get_current_await(&self, tenant: &TenantId, instance: InstanceId, block: &BlockId) -> Result<Option<orch8_types::await_record::AwaitRecord>, StorageError>;
+        async fn apply_instance_tx(&self, command: &orch8_types::instance_tx::InstanceTx) -> Result<orch8_types::instance_tx::InstanceTxResult, StorageError>;
+        async fn apply_encoded_instance_tx(&self, command: &orch8_types::instance_tx::InstanceTx, fingerprint: &str) -> Result<orch8_types::instance_tx::InstanceTxResult, StorageError>;
+        async fn list_instance_events(&self, tenant: &TenantId, id: InstanceId, after: u64, limit: u32) -> Result<Vec<orch8_types::instance_tx::InstanceEvent>, StorageError>;
+        async fn subscribe_scheduler_wakes(&self) -> Result<Option<Box<dyn crate::scheduler_wake::SchedulerWakeSubscription>>, StorageError>;
         async fn create_instance(&self, instance: &TaskInstance) -> Result<(), StorageError>;
         async fn adopt_child_instance_claimed(&self, parent_id: InstanceId, child_id: InstanceId, expected_activation: &str, activation: &str, claim_token: DateTime<Utc>) -> Result<Option<crate::ChildAdoption>, StorageError>;
         async fn create_child_instance_claimed(&self, parent_id: InstanceId, child: &TaskInstance, claim_token: DateTime<Utc>) -> Result<bool, StorageError>;
@@ -73,6 +83,7 @@ fault_impl! {
         async fn ensure_instance_run_started(&self, id: InstanceId, run_id: &str, started_at: DateTime<Utc>) -> Result<(), StorageError>;
         async fn ensure_instance_run_started_claimed(&self, id: InstanceId, run_id: &str, started_at: DateTime<Utc>, claim_token: DateTime<Utc>) -> Result<bool, StorageError>;
         async fn update_instance_current_step_started_at(&self, id: InstanceId, ts: DateTime<Utc>) -> Result<(), StorageError>;
+        async fn increment_total_steps_claimed(&self, tenant_id: &TenantId, id: InstanceId, claim_token: DateTime<Utc>) -> Result<Option<u32>, StorageError>;
         async fn increment_total_steps(&self, id: InstanceId) -> Result<u32, StorageError>;
         async fn update_instance_context_externalized(&self, id: InstanceId, context: &orch8_types::context::ExecutionContext, threshold_bytes: u32) -> Result<(), StorageError>;
         async fn update_instance_sequence(&self, id: InstanceId, new_sequence_id: SequenceId) -> Result<(), StorageError>;
@@ -81,6 +92,17 @@ fault_impl! {
 
         async fn merge_instance_metadata(&self, id: InstanceId, patch: &serde_json::Value) -> Result<(), StorageError>;
         async fn list_instances(&self, filter: &InstanceFilter, pagination: &Pagination) -> Result<Vec<TaskInstance>, StorageError>;
+        async fn next_recoverable_work_at(&self, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, StorageError>;
+    async fn load_encoded_terminal_payloads(&self, claim: &orch8_types::terminal::TerminalClaim, ref_keys: &[String]) -> Result<Vec<orch8_types::terminal::TerminalExternalizedPayload>, StorageError>;
+    async fn claim_terminal_intents(&self, now: DateTime<Utc>, lease_until: DateTime<Utc>, limit: u32) -> Result<Vec<orch8_types::terminal::TerminalClaim>, StorageError>;
+        async fn reconcile_terminal_claim(&self, claim: &orch8_types::terminal::TerminalClaim, retry_at: DateTime<Utc>) -> Result<bool, StorageError>;
+    async fn terminal_claim_is_current(&self, claim: &orch8_types::terminal::TerminalClaim) -> Result<bool, StorageError>;
+    async fn begin_terminal_dispatch(&self, claim: &orch8_types::terminal::TerminalClaim, step: &str) -> Result<orch8_types::terminal::TerminalDispatch, StorageError>;
+        async fn complete_terminal_dispatch(&self, claim: &orch8_types::terminal::TerminalClaim, step: &str, output: Option<&orch8_types::output::BlockOutput>) -> Result<bool, StorageError>;
+        async fn enqueue_terminal_webhooks(&self, claim: &orch8_types::terminal::TerminalClaim, entries: &[orch8_types::webhook_outbox::WebhookOutboxEntry]) -> Result<bool, StorageError>;
+    async fn settle_terminal_intent(&self, claim: &orch8_types::terminal::TerminalClaim, ambiguous: bool, retry_at: Option<DateTime<Utc>>) -> Result<bool, StorageError>;
+        async fn list_due_waiting_deadlines(&self, now: DateTime<Utc>, after: Option<&orch8_types::deadline::DeadlineCursor>, limit: u32) -> Result<Vec<orch8_types::deadline::DueDeadline>, StorageError>;
+        async fn replace_waiting_deadlines(&self, id: InstanceId, tenant: &TenantId, expected_updated_at: DateTime<Utc>, registrations: &[orch8_types::deadline::DeadlineRegistration]) -> Result<bool, StorageError>;
         async fn list_instances_keyset(&self, filter: &InstanceFilter, before: Option<InstanceId>, limit: u32) -> Result<Vec<TaskInstance>, StorageError>;
         async fn list_waiting_with_trees(&self, filter: &InstanceFilter, pagination: &Pagination) -> Result<Vec<(TaskInstance, Vec<ExecutionNode>)>, StorageError>;
         async fn count_instances(&self, filter: &InstanceFilter) -> Result<u64, StorageError>;
@@ -205,6 +227,15 @@ fault_impl! {
 
 fault_impl! {
     [WORKER_STORE_METHODS] impl WorkerStore {
+        async fn accept_reported_worker_completion(&self,task_id:Uuid,claim:&WorkerClaim,completion:&crate::worker_outcome::WorkerCompletion)->Result<bool,StorageError>;
+        async fn resolve_reported_worker_task(&self,resolution:&orch8_types::worker::WorkerTaskResolution,evidence:&crate::worker_resolution::WorkerResolutionEvidence)->Result<bool,StorageError>;
+        async fn claim_worker_reports(&self,now:DateTime<Utc>,lease_until:DateTime<Utc>,task:Option<Uuid>,limit:u32)->Result<Vec<crate::worker_report::WorkerReportClaim>,StorageError>;
+        async fn apply_worker_report(&self,application:&crate::worker_report::WorkerReportApplication)->Result<bool,StorageError>;
+    async fn worker_report_current(&self,claim:&crate::worker_report::WorkerReportClaim)->Result<bool,StorageError>;
+        async fn worker_report_accounted(&self,claim:&crate::worker_report::WorkerReportClaim)->Result<bool,StorageError>;
+        async fn commit_worker_report_accounting(&self,claim:&crate::worker_report::WorkerReportClaim,change:Option<&crate::worker_report::WorkerBreakerChange>)->Result<bool,StorageError>;
+        async fn ack_worker_report(&self,claim:&crate::worker_report::WorkerReportClaim)->Result<bool,StorageError>;
+
         async fn claim_worker_tasks_with_transport(&self,request:&crate::worker_claim::WorkerClaimRequest)->Result<crate::worker_claim::WorkerClaimBatch,StorageError>;
         async fn claim_worker_tasks_with_authority(&self,request:&crate::worker_claim::WorkerClaimRequest)->Result<Vec<WorkerTask>,StorageError>;
         async fn get_worker_delegation_context(&self,tenant:&TenantId,task_id:Uuid,claim:&orch8_types::worker::WorkerClaim)->Result<Option<orch8_types::delegation_definition::claim::DelegationClaimContext>,StorageError>;
@@ -552,6 +583,7 @@ fault_impl! {
 
 fault_impl! {
     [CONTINUITY_STORE_METHODS] impl ContinuityStore {
+        async fn park_instance_for_ownership(&self, command: &crate::ownership_parking::OwnershipPark) -> Result<bool, StorageError>;
     async fn is_delegation_proxy_quarantined(&self, instance_id: orch8_types::ids::InstanceId) -> Result<bool, StorageError>;
     async fn get_published_delegation_input(&self,tenant:&orch8_types::ids::TenantId,task:uuid::Uuid)->Result<Option<crate::delegation_input::PublishedDelegationInput>,StorageError>;
     async fn get_published_delegation_definition(&self,tenant:&orch8_types::ids::TenantId,task:uuid::Uuid)->Result<Option<crate::delegation_definition::PublishedDelegationDefinition>,StorageError>;

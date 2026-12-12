@@ -20,6 +20,7 @@ use uuid::Uuid;
 /// Opaque logical report metadata survives sealing without trusting caller ciphertext.
 #[derive(Clone)]
 pub struct WorkerResolutionEvidence {
+    pub(crate) report: Option<crate::worker_report::WorkerReportSubmission>,
     pub(crate) reason: Value,
     pub(crate) logical_sha256: String,
     pub(crate) stored_sha256: String,
@@ -42,6 +43,7 @@ impl WorkerResolutionEvidence {
         let reason = Value::String(resolution.reason.clone());
         let hash = digest(&reason);
         Self {
+            report: None,
             reason,
             logical_sha256: hash.clone(),
             stored_sha256: hash,
@@ -51,6 +53,15 @@ impl WorkerResolutionEvidence {
         }
     }
 
+    pub fn reported(
+        resolution: &WorkerTaskResolution,
+        report: crate::worker_report::WorkerReportSubmission,
+    ) -> Self {
+        Self {
+            report: Some(report),
+            ..Self::new(resolution)
+        }
+    }
     /// Carry the reaper's observation into the transaction that can adopt legacy work.
     #[must_use]
     pub fn expired_lease(
@@ -87,6 +98,7 @@ impl WorkerResolutionEvidence {
     }
     pub(crate) fn with_stored_reason(&self, reason: Value) -> Self {
         Self {
+            report: self.report.clone(),
             stored_sha256: digest(&reason),
             reason,
             logical_sha256: self.logical_sha256.clone(),

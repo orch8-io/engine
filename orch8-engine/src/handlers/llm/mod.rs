@@ -1671,10 +1671,14 @@ mod tests {
         let storage = storage_with_artifacts().await;
         let id = orch8_types::ids::InstanceId::new();
         let raw: &[u8] = b"\x89PNG\r\n fake image";
-        let aref = storage
-            .put_artifact(id, "image/png", bytes::Bytes::from_static(raw))
-            .await
-            .unwrap();
+        let aref = async {
+            storage
+                .resources()?
+                .put_artifact(id, "image/png", bytes::Bytes::from_static(raw))
+                .await
+        }
+        .await
+        .unwrap();
 
         let ctx = ctx_with(
             &storage,
@@ -1720,10 +1724,14 @@ mod tests {
         let storage = storage_with_artifacts().await;
         let id = orch8_types::ids::InstanceId::new();
         let raw: &[u8] = b"\xff\xd8\xff fake jpeg";
-        let aref = storage
-            .put_artifact(id, "image/jpeg", bytes::Bytes::from_static(raw))
-            .await
-            .unwrap();
+        let aref = async {
+            storage
+                .resources()?
+                .put_artifact(id, "image/jpeg", bytes::Bytes::from_static(raw))
+                .await
+        }
+        .await
+        .unwrap();
 
         let ctx = ctx_with(
             &storage,
@@ -1800,10 +1808,14 @@ mod tests {
         let storage = storage_with_artifacts().await;
         let id = orch8_types::ids::InstanceId::new();
         let raw: &[u8] = b"png-bytes";
-        let aref = storage
-            .put_artifact(id, "image/png", bytes::Bytes::from_static(raw))
-            .await
-            .unwrap();
+        let aref = async {
+            storage
+                .resources()?
+                .put_artifact(id, "image/png", bytes::Bytes::from_static(raw))
+                .await
+        }
+        .await
+        .unwrap();
 
         let ctx = ctx_with(
             &storage,

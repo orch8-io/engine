@@ -352,8 +352,8 @@ pub(crate) async fn mark_url_safe_for_test(url: &str) {
 /// `query_instance`) read it from `StepContext::storage` — no per-handler
 /// closure capture needed.
 pub fn register_builtins(registry: &mut HandlerRegistry) {
-    registry.register("noop", handle_noop);
-    registry.register("log", handle_log);
+    registry.register_storage_free_builtin("noop", handle_noop);
+    registry.register_storage_free_builtin("log", handle_log);
     registry.register("sleep", handle_sleep);
     registry.register("asl_wait", handle_noop);
     registry.register("fail", handle_fail);
@@ -377,7 +377,7 @@ pub fn register_builtins(registry: &mut HandlerRegistry) {
     registry.register("set_state", handle_set_state);
     registry.register("get_state", handle_get_state);
     registry.register("delete_state", handle_delete_state);
-    registry.register("transform", handle_transform);
+    registry.register_storage_free_builtin("transform", handle_transform);
     registry.register("assert", handle_assert);
     registry.register("merge_state", handle_merge_state);
     registry.register("blob_put", super::blob::handle_blob_put);
@@ -1539,17 +1539,25 @@ mod tests {
         assert!(merged.contains(&"count".to_string()));
         assert!(merged.contains(&"active".to_string()));
 
-        let val = storage
-            .get_instance_kv(instance_id, "color")
-            .await
-            .unwrap()
-            .unwrap();
+        let val = async {
+            storage
+                .resources()?
+                .get_instance_kv(instance_id, "color")
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(val, json!("red"));
-        let val = storage
-            .get_instance_kv(instance_id, "count")
-            .await
-            .unwrap()
-            .unwrap();
+        let val = async {
+            storage
+                .resources()?
+                .get_instance_kv(instance_id, "count")
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(val, json!(42));
     }
 

@@ -10,15 +10,14 @@
 //! running the whole scheduler.
 
 use chrono::Utc;
+use orch8_storage::OptionalCapabilities as _;
 use serde_json::json;
 
 use orch8_engine::evaluator;
 use orch8_engine::handlers::HandlerRegistry;
 use orch8_engine::handlers::param_resolve::OutputsSnapshot;
 use orch8_engine::handlers::router::execute_router;
-use orch8_storage::{
-    ExecutionTreeStore, InstanceStore, ResourceStore, SequenceStore, sqlite::SqliteStorage,
-};
+use orch8_storage::{ExecutionTreeStore, InstanceStore, SequenceStore, sqlite::SqliteStorage};
 use orch8_types::context::{ExecutionContext, RuntimeContext};
 use orch8_types::execution::{BlockType, ExecutionNode, NodeState};
 use orch8_types::ids::{BlockId, InstanceId, Namespace, SequenceId, TenantId};
@@ -407,10 +406,14 @@ async fn externalized_marker_inflated_before_check() {
     });
     let (storage, instance, tree) = setup(router.clone(), ctx).await;
     // Save the real value in externalized_state.
-    storage
-        .save_externalized_state(instance.id, "inst:ctx:data:status", &json!("active"))
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .save_externalized_state(instance.id, "inst:ctx:data:status", &json!("active"))
+            .await
+    }
+    .await
+    .unwrap();
 
     let reg = HandlerRegistry::new();
     execute_router(

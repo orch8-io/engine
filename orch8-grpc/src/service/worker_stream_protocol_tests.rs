@@ -494,15 +494,19 @@ async fn runtime_heartbeat_persists_registered_capabilities_and_acks() {
     assert_eq!(ack.operation, "runtime_heartbeat");
     assert_eq!(ack.task_id, runtime_id.to_string());
     assert_eq!(session.runtime_id, Some(RuntimeId::from_uuid(runtime_id)));
-    let persisted = session
-        .storage
-        .list_runtime_capabilities(
-            &TenantId::unchecked("test"),
-            chrono::Utc::now() - chrono::Duration::minutes(1),
-            10,
-        )
-        .await
-        .unwrap();
+    let persisted = async {
+        session
+            .storage
+            .continuity()?
+            .list_runtime_capabilities(
+                &TenantId::unchecked("test"),
+                chrono::Utc::now() - chrono::Duration::minutes(1),
+                10,
+            )
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(persisted.len(), 1);
     assert_eq!(persisted[0].trust, RuntimeTrustLevel::Registered);
 }

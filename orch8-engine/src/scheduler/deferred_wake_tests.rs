@@ -141,7 +141,7 @@ async fn failed_initial_parent_wake_is_retried_by_its_owner() {
         seed_sub_sequence_parent(&storage, InstanceState::Waiting, InstanceState::Completed).await;
     let child = storage.get_instance(child).await.unwrap().unwrap();
     faults
-        .on("conditional_update_instance_state")
+        .on("apply_instance_tx")
         .times(1)
         .fail_with(orch8_types::error::StorageError::PoolExhausted);
     wake_parent_if_child(&storage, &child).await;
@@ -175,10 +175,7 @@ async fn failed_compare_and_set_keeps_the_pending_parent_wake() {
         seed_sub_sequence_parent(&storage, InstanceState::Waiting, InstanceState::Completed).await;
     defer_parent_wake(&storage, parent.id);
     wait_until_due().await;
-    let paused = faults
-        .on("conditional_update_instance_state")
-        .times(1)
-        .pause();
+    let paused = faults.on("apply_instance_tx").times(1).pause();
     let retry = {
         let storage = Arc::clone(&storage);
         tokio::spawn(async move { retry_deferred_parent_wakes(&storage).await })
@@ -224,10 +221,7 @@ async fn a_new_deferral_survives_completion_of_an_older_retry() {
         seed_sub_sequence_parent(&storage, InstanceState::Waiting, InstanceState::Completed).await;
     defer_parent_wake(&storage, parent.id);
     wait_until_due().await;
-    let paused = faults
-        .on("conditional_update_instance_state")
-        .times(1)
-        .pause();
+    let paused = faults.on("apply_instance_tx").times(1).pause();
     let retry = {
         let storage = Arc::clone(&storage);
         tokio::spawn(async move { retry_deferred_parent_wakes(&storage).await })
@@ -315,10 +309,8 @@ async fn reopened_database_recovers_parent_after_post_park_read_failure() {
     let raw = Arc::new(SqliteStorage::file(path).await.unwrap());
     let original: Arc<dyn StorageBackend> = raw.clone();
     let (storage, faults) = orch8_storage::testing::faulty::FaultStorage::wrap(original);
-    let (parent, mut sequence, _) =
+    let (parent, sequence, _) =
         seed_sub_sequence_parent(&storage, InstanceState::Running, InstanceState::Completed).await;
-    sequence.id = parent.sequence_id;
-    storage.create_sequence(&sequence).await.unwrap();
     faults.on("get_execution_tree").times(1).fail_transient();
     run_more_work(&storage, &parent, &sequence).await;
     assert_eq!(
@@ -329,6 +321,11 @@ async fn reopened_database_recovers_parent_after_post_park_read_failure() {
             .unwrap()
             .state,
         InstanceState::Waiting
+    );
+    assert_eq!(
+        faults.injected("get_execution_tree"),
+        1,
+        "the failed read belongs to the post-commit park recheck"
     );
     let retired = Arc::downgrade(&storage);
     drop(storage);
@@ -451,10 +448,7 @@ async fn waiting_parent_recovery_retries_write_failures_without_volatile_events(
     let raw: Arc<dyn StorageBackend> = Arc::new(SqliteStorage::in_memory().await.unwrap());
     let (storage, faults) = orch8_storage::testing::faulty::FaultStorage::wrap(raw);
     let (parent, _) = persisted_waiting_parent(&storage, InstanceState::Completed).await;
-    faults
-        .on("conditional_update_instance_state")
-        .times(1)
-        .fail_transient();
+    faults.on("apply_instance_tx").times(1).fail_transient();
     let mut cursor = WaitingSweepCursor::default();
     sweep_waiting(&storage, &mut cursor, 10, 1).await;
     assert_eq!(
@@ -483,10 +477,7 @@ async fn waiting_parent_recovery_does_not_overwrite_a_concurrent_pause() {
     let raw: Arc<dyn StorageBackend> = Arc::new(SqliteStorage::in_memory().await.unwrap());
     let (storage, faults) = orch8_storage::testing::faulty::FaultStorage::wrap(Arc::clone(&raw));
     let (parent, _) = persisted_waiting_parent(&storage, InstanceState::Completed).await;
-    let paused = faults
-        .on("conditional_update_instance_state")
-        .times(1)
-        .pause();
+    let paused = faults.on("apply_instance_tx").times(1).pause();
     let sweep = {
         let storage = Arc::clone(&storage);
         tokio::spawn(async move {
@@ -520,9 +511,11 @@ async fn waiting_parent_recovery_does_not_overwrite_a_concurrent_pause() {
 #[tokio::test]
 async fn waiting_parent_recovery_rotates_past_the_page_cap() {
     let storage: Arc<dyn StorageBackend> = Arc::new(SqliteStorage::in_memory().await.unwrap());
+    // UUID keysets traverse newest first: the terminal child belongs to the
+    // oldest parent, beyond the two non-due pages.
+    let (three, _) = persisted_waiting_parent(&storage, InstanceState::Completed).await;
     let (one, _) = persisted_waiting_parent(&storage, InstanceState::Running).await;
     let (two, _) = persisted_waiting_parent(&storage, InstanceState::Running).await;
-    let (three, _) = persisted_waiting_parent(&storage, InstanceState::Completed).await;
     let mut cursor = WaitingSweepCursor::default();
     sweep_waiting(&storage, &mut cursor, 1, 1).await;
     sweep_waiting(&storage, &mut cursor, 1, 1).await;

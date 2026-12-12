@@ -3,22 +3,25 @@
 use sqlx::AssertSqlSafe;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
 use sqlx::Row;
 use uuid::Uuid;
 
 use orch8_types::error::StorageError;
-use orch8_types::event_correlation::{EventEnvelope, EventStatus, EventWait, WaitStatus};
+use orch8_types::event_correlation::EventEnvelope;
+use orch8_types::event_correlation::EventStatus;
+use orch8_types::event_correlation::EventWait;
+use orch8_types::event_correlation::WaitStatus;
 use orch8_types::ids::InstanceId;
 
 use super::SqliteStorage;
-use super::helpers::{parse_ts, ts};
+use super::helpers::parse_ts;
+use super::helpers::ts;
 
 fn parse_uuid(s: &str) -> Result<Uuid, StorageError> {
     Uuid::parse_str(s).map_err(|e| StorageError::Query(e.to_string()))
 }
 
-fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<EventEnvelope, StorageError> {
+pub(super) fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<EventEnvelope, StorageError> {
     let payload: String = row.get("payload");
     let status: String = row.get("status");
     let consumed_by: Option<String> = row.get("consumed_by");
@@ -35,7 +38,7 @@ fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<EventEnvelope, StorageE
     })
 }
 
-fn row_to_wait(row: &sqlx::sqlite::SqliteRow) -> Result<EventWait, StorageError> {
+pub(super) fn row_to_wait(row: &sqlx::sqlite::SqliteRow) -> Result<EventWait, StorageError> {
     let names: String = row.get("event_names");
     let join: String = row.get("join_mode");
     let matched_names: String = row.get("matched_names");
@@ -56,48 +59,10 @@ fn row_to_wait(row: &sqlx::sqlite::SqliteRow) -> Result<EventWait, StorageError>
     })
 }
 
-const EVENT_COLUMNS: &str = "id, tenant_id, event_name, producer_event_id, correlation_key, \
+pub(super) const EVENT_COLUMNS: &str = "id, tenant_id, event_name, producer_event_id, correlation_key, \
      payload, status, consumed_by, received_at";
-const WAIT_COLUMNS: &str = "id, tenant_id, instance_id, block_id, event_names, correlation_key, \
+pub(super) const WAIT_COLUMNS: &str = "id, tenant_id, instance_id, block_id, event_names, correlation_key, \
      join_mode, status, matched_names, matched_event_ids, created_at";
-
-pub(super) async fn ingest(
-    storage: &SqliteStorage,
-    e: &EventEnvelope,
-) -> Result<bool, StorageError> {
-    let result = sqlx::query(
-        "INSERT INTO event_inbox
-            (id, tenant_id, event_name, producer_event_id, correlation_key, payload, status,
-             consumed_by, received_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-         ON CONFLICT(tenant_id, event_name, producer_event_id) DO NOTHING",
-    )
-    .bind(e.id.to_string())
-    .bind(&e.tenant_id)
-    .bind(&e.event_name)
-    .bind(&e.producer_event_id)
-    .bind(&e.correlation_key)
-    .bind(serde_json::to_string(&e.payload)?)
-    .bind(e.status.as_str())
-    .bind(e.consumed_by.map(|u| u.to_string()))
-    .bind(ts(e.received_at))
-    .execute(&storage.pool)
-    .await?;
-    Ok(result.rows_affected() == 1)
-}
-
-pub(super) async fn get(
-    storage: &SqliteStorage,
-    id: Uuid,
-) -> Result<Option<EventEnvelope>, StorageError> {
-    let row = sqlx::query(AssertSqlSafe(format!(
-        "SELECT {EVENT_COLUMNS} FROM event_inbox WHERE id = ?1"
-    )))
-    .bind(id.to_string())
-    .fetch_optional(&storage.pool)
-    .await?;
-    row.as_ref().map(row_to_event).transpose()
-}
 
 pub(super) async fn list(
     storage: &SqliteStorage,
@@ -118,61 +83,6 @@ pub(super) async fn list(
     .fetch_all(&storage.pool)
     .await?;
     rows.iter().map(row_to_event).collect()
-}
-
-pub(super) async fn find_pending(
-    storage: &SqliteStorage,
-    tenant_id: &str,
-    event_names: &[String],
-    correlation_key: &str,
-) -> Result<Vec<EventEnvelope>, StorageError> {
-    if event_names.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut query = sqlx::QueryBuilder::new(format!(
-        "SELECT {EVENT_COLUMNS} FROM event_inbox
-         WHERE tenant_id = "
-    ));
-    query.push_bind(tenant_id);
-    query
-        .push(" AND correlation_key = ")
-        .push_bind(correlation_key);
-    query.push(" AND status = 'pending' AND event_name IN (");
-    let mut names = query.separated(", ");
-    for event_name in event_names {
-        names.push_bind(event_name);
-    }
-    names.push_unseparated(") ORDER BY received_at ASC LIMIT 10000");
-    let rows = query.build().fetch_all(&storage.pool).await?;
-    rows.iter().map(row_to_event).collect()
-}
-
-pub(super) async fn consume(
-    storage: &SqliteStorage,
-    event_ids: &[Uuid],
-    instance_id: InstanceId,
-) -> Result<u64, StorageError> {
-    let mut consumed = 0u64;
-    for id in event_ids {
-        let result = sqlx::query(
-            "UPDATE event_inbox SET status = 'consumed', consumed_by = ?2
-             WHERE id = ?1 AND status = 'pending'",
-        )
-        .bind(id.to_string())
-        .bind(instance_id.into_uuid().to_string())
-        .execute(&storage.pool)
-        .await?;
-        consumed += result.rows_affected();
-    }
-    Ok(consumed)
-}
-
-pub(super) async fn upsert_wait(
-    storage: &SqliteStorage,
-    w: &EventWait,
-) -> Result<(), StorageError> {
-    let mut conn = storage.pool.acquire().await?;
-    upsert_wait_on(&mut conn, w).await
 }
 
 const WAIT_INSERT_SQL: &str = r"INSERT INTO event_waits
@@ -222,57 +132,7 @@ async fn write_wait_on(
     Ok(())
 }
 
-pub(super) async fn get_wait(
-    storage: &SqliteStorage,
-    instance_id: InstanceId,
-    block_id: &str,
-) -> Result<Option<EventWait>, StorageError> {
-    let row = sqlx::query(AssertSqlSafe(format!(
-        "SELECT {WAIT_COLUMNS} FROM event_waits WHERE instance_id = ?1 AND block_id = ?2"
-    )))
-    .bind(instance_id.into_uuid().to_string())
-    .bind(block_id)
-    .fetch_optional(&storage.pool)
-    .await?;
-    row.as_ref().map(row_to_wait).transpose()
-}
-
-pub(super) async fn find_waiting(
-    storage: &SqliteStorage,
-    tenant_id: &str,
-    event_name: &str,
-    correlation_key: &str,
-) -> Result<Vec<EventWait>, StorageError> {
-    let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT {WAIT_COLUMNS} FROM event_waits
-         WHERE tenant_id = ?1 AND correlation_key = ?2 AND status = 'waiting'
-         ORDER BY created_at ASC"
-    )))
-    .bind(tenant_id)
-    .bind(correlation_key)
-    .fetch_all(&storage.pool)
-    .await?;
-    let mut out = Vec::new();
-    for row in &rows {
-        let wait = row_to_wait(row)?;
-        if wait.listens_for(event_name) {
-            out.push(wait);
-        }
-    }
-    Ok(out)
-}
-
-pub(super) async fn update_wait(
-    storage: &SqliteStorage,
-    w: &EventWait,
-    expected: WaitStatus,
-    expected_matched: &[uuid::Uuid],
-) -> Result<bool, StorageError> {
-    let mut conn = storage.pool.acquire().await?;
-    update_wait_on(&mut conn, w, expected, expected_matched).await
-}
-
-async fn update_wait_on(
+pub(super) async fn update_wait_on(
     conn: &mut sqlx::SqliteConnection,
     w: &EventWait,
     expected: WaitStatus,
@@ -293,31 +153,6 @@ async fn update_wait_on(
     .execute(conn)
     .await?;
     Ok(result.rows_affected() == 1)
-}
-
-pub(super) async fn expire_before(
-    storage: &SqliteStorage,
-    cutoff: DateTime<Utc>,
-) -> Result<u64, StorageError> {
-    let result = sqlx::query(
-        "UPDATE event_inbox SET status = 'expired'
-         WHERE status = 'pending' AND received_at < ?1",
-    )
-    .bind(ts(cutoff))
-    .execute(&storage.pool)
-    .await?;
-    Ok(result.rows_affected())
-}
-
-pub(super) async fn get_by_identity(
-    store: &SqliteStorage,
-    tenant_id: &str,
-    event_name: &str,
-    producer_event_id: &str,
-) -> Result<Option<EventEnvelope>, StorageError> {
-    let row = sqlx::query(AssertSqlSafe(format!("SELECT {EVENT_COLUMNS} FROM event_inbox WHERE tenant_id=?1 AND event_name=?2 AND producer_event_id=?3")))
-        .bind(tenant_id).bind(event_name).bind(producer_event_id).fetch_optional(&store.pool).await?;
-    row.as_ref().map(row_to_event).transpose()
 }
 
 pub(super) async fn delete_waits_on(
@@ -341,20 +176,9 @@ pub(super) async fn delete_waits_on(
     Ok(deleted)
 }
 
-pub(super) async fn delete_waits(
-    store: &SqliteStorage,
-    instance_id: InstanceId,
-    blocks: &[String],
-) -> Result<u64, StorageError> {
-    let mut tx = store.pool.begin().await?;
-    let deleted = delete_waits_on(&mut tx, instance_id, blocks).await?;
-    tx.commit().await?;
-    Ok(deleted)
-}
-
 // Parent -> registration -> inbox is the shared lock order for registration,
 // matching and claimed iteration reset. Explicit helpers may have no parent.
-async fn lock_parent(
+pub(super) async fn lock_parent(
     conn: &mut sqlx::SqliteConnection,
     wait: &EventWait,
 ) -> Result<bool, StorageError> {
@@ -377,7 +201,7 @@ async fn lock_parent(
     Ok(!state.is_terminal())
 }
 
-async fn locked_wait(
+pub(super) async fn locked_wait(
     conn: &mut sqlx::SqliteConnection,
     wait: &EventWait,
 ) -> Result<Option<EventWait>, StorageError> {
@@ -422,17 +246,7 @@ pub(super) async fn register_wait_on(
     Ok(refreshed)
 }
 
-pub(super) async fn register_wait(
-    store: &SqliteStorage,
-    wait: &EventWait,
-) -> Result<EventWait, StorageError> {
-    let mut tx = super::helpers::begin_immediate(&store.pool).await?;
-    let registered = register_wait_on(&mut tx, wait).await?;
-    tx.commit().await?;
-    Ok(registered)
-}
-
-async fn record_candidate(
+pub(super) async fn record_candidate(
     conn: &mut sqlx::SqliteConnection,
     wait: &mut EventWait,
     event_id: Uuid,
@@ -468,69 +282,4 @@ async fn record_candidate(
         ));
     }
     Ok(true)
-}
-
-pub(super) async fn match_wait(
-    store: &SqliteStorage,
-    expected: &EventWait,
-    event_id: Option<Uuid>,
-    notification: &orch8_types::signal::Signal,
-) -> Result<Option<crate::EventMatch>, StorageError> {
-    if notification.delivered
-        || notification.delivered_at.is_some()
-        || notification.id != expected.id
-        || notification.instance_id.into_uuid() != expected.instance_id
-        || notification.signal_type
-            != orch8_types::signal::SignalType::Custom(format!("human_input:{}", expected.block_id))
-    {
-        return Err(StorageError::Constraint(
-            "event notification does not address its registration".into(),
-        ));
-    }
-    let mut tx = super::helpers::begin_immediate(&store.pool).await?;
-    let active = lock_parent(&mut tx, expected).await?;
-    let Some(mut current) = locked_wait(&mut tx, expected).await? else {
-        return Ok(None);
-    };
-    if current.id != expected.id {
-        return Ok(None);
-    }
-    if current.tenant_id != expected.tenant_id {
-        return Err(StorageError::Constraint(
-            "event registration belongs to another tenant".into(),
-        ));
-    }
-    if current.status != WaitStatus::Waiting {
-        tx.commit().await?;
-        return Ok(Some(crate::EventMatch {
-            wait: current,
-            consumed: false,
-        }));
-    }
-    let read_matches = current.matched_event_ids.clone();
-    let consumed = if !current.is_satisfied()
-        && let Some(event_id) = event_id
-    {
-        record_candidate(&mut tx, &mut current, event_id).await?
-    } else {
-        false
-    };
-    if current.is_satisfied() {
-        current.status = WaitStatus::Satisfied;
-    }
-    if consumed || current.status == WaitStatus::Satisfied {
-        if !update_wait_on(&mut tx, &current, WaitStatus::Waiting, &read_matches).await? {
-            return Err(StorageError::Conflict(
-                "locked event registration changed during matching".into(),
-            ));
-        }
-        if current.status == WaitStatus::Satisfied && active {
-            super::signals::enqueue_once_on(&mut tx, notification).await?;
-        }
-    }
-    tx.commit().await?;
-    Ok(Some(crate::EventMatch {
-        wait: current,
-        consumed,
-    }))
 }

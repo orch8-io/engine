@@ -1,4 +1,5 @@
 //! Complete logical payload catalogs retain metadata and instance ownership.
+
 use chrono::{Duration, Timelike, Utc};
 use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder};
 use orch8_storage::{backend_test, externalizing::ExternalizedEntry};
@@ -21,18 +22,18 @@ backend_test!(async fn payload_catalog_is_complete_scoped_and_preserves_metadata
     b.storage.create_instance(&other).await.unwrap();
     let created_at = (Utc::now() - Duration::days(3)).with_nanosecond(123_456_000).unwrap();
     for index in 0..1001 {
-        b.storage.restore_externalized_entry(&ExternalizedEntry {
+        async { b.storage.resources()?.restore_externalized_entry(&ExternalizedEntry {
             instance_id: instance.id, ref_key: format!("payload{index:04}"), payload: payload(index),
             created_at, expires_at: if index % 2 == 0 { None } else { Some(created_at + Duration::days(30)) },
-        }).await.unwrap();
+        }).await }.await.unwrap();
     }
-    assert!(b.storage.list_externalized_entries(other.id, None, 1000).await.unwrap().is_empty());
-    assert!(b.storage.list_externalized_entries(instance.id, None, 0).await.unwrap().is_empty());
-    assert_eq!(b.storage.list_externalized_entries(instance.id, None, u32::MAX).await.unwrap().len(), 1000);
+    assert!(async { b.storage.resources()?.list_externalized_entries(other.id, None, 1000).await }.await.unwrap().is_empty());
+    assert!(async { b.storage.resources()?.list_externalized_entries(instance.id, None, 0).await }.await.unwrap().is_empty());
+    assert_eq!(async { b.storage.resources()?.list_externalized_entries(instance.id, None, u32::MAX).await }.await.unwrap().len(), 1000);
     let mut all = Vec::new();
     let mut after = None;
     loop {
-        let page = b.storage.list_externalized_entries(instance.id, after.as_deref(), 137).await.unwrap();
+        let page = async { b.storage.resources()?.list_externalized_entries(instance.id, after.as_deref(), 137).await }.await.unwrap();
         if page.is_empty() { break; }
         after = page.last().map(|entry| entry.ref_key.clone());
         all.extend(page);
@@ -48,7 +49,7 @@ backend_test!(async fn payload_catalog_is_complete_scoped_and_preserves_metadata
     let mut collision = all[0].clone();
     collision.instance_id = other.id;
     collision.payload = json!("must not overwrite the owner");
-    assert!(b.storage.restore_externalized_entry(&collision).await.is_err());
-    assert_eq!(b.storage.get_externalized_state(instance.id, &all[0].ref_key).await.unwrap(), Some(payload(0)));
-    assert!(b.storage.get_externalized_state(other.id, &all[0].ref_key).await.unwrap().is_none());
+    assert!(async { b.storage.resources()?.restore_externalized_entry(&collision).await }.await.is_err());
+    assert_eq!(async { b.storage.resources()?.get_externalized_state(instance.id, &all[0].ref_key).await }.await.unwrap(), Some(payload(0)));
+    assert!(async { b.storage.resources()?.get_externalized_state(other.id, &all[0].ref_key).await }.await.unwrap().is_none());
 });

@@ -1,7 +1,24 @@
 use super::super::history::CatalogNativeState;
 use super::super::tests::{fixture, limits as hot_limits, native_fixture, request, scope};
 use super::*;
-use orch8_storage::{InstanceStore, ResourceStore};
+use orch8_storage::InstanceStore;
+use orch8_storage::OptionalCapabilities as _;
+
+async fn purge_native_run(
+    sqlite: &std::sync::Arc<orch8_storage::sqlite::SqliteStorage>,
+    id: orch8_types::ids::InstanceId,
+) {
+    crate::storage::scopes::test_support::drain_noop_terminal_policies(sqlite.clone()).await;
+    assert_eq!(
+        sqlite
+            .resources()
+            .unwrap()
+            .purge_terminal_instances(&[id])
+            .await
+            .unwrap(),
+        1
+    );
+}
 
 #[tokio::test]
 async fn archive_releases_hot_quota_keeps_dedup_and_outcome_after_native_gc() {
@@ -85,7 +102,7 @@ async fn archive_releases_hot_quota_keeps_dedup_and_outcome_after_native_gc() {
             .await
             .unwrap()
     );
-    assert_eq!(sqlite.purge_terminal_instances(&[run.id]).await.unwrap(), 1);
+    purge_native_run(&sqlite, run.id).await;
     assert!(
         storage
             .prepare_materialization(&scope, run.id)
@@ -118,7 +135,7 @@ async fn purged_materialization_archives_unknown_without_inventing_outcome() {
         .update_instance_state(run.id, InstanceState::Failed, None)
         .await
         .unwrap();
-    sqlite.purge_terminal_instances(&[run.id]).await.unwrap();
+    purge_native_run(&sqlite, run.id).await;
     let receipt = storage
         .archive_catalog_run(&scope, run.id, "ack", limits())
         .await
@@ -494,7 +511,7 @@ async fn populated_version_55_upgrade_preserves_input_and_archive_survives_reope
         .await
         .unwrap()
         .unwrap();
-    sqlite.purge_terminal_instances(&[run.id]).await.unwrap();
+    purge_native_run(&sqlite, run.id).await;
     storage.pool().close().await;
     drop(storage);
     drop(sqlite);
@@ -669,4 +686,79 @@ async fn restore_version_55_request_table(storage: &MobileStorage) {
         .execute(storage.pool())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn archived_native_policies_reconcile_without_dispatch_and_preserve_receipt() {
+    use orch8_types::terminal::TerminalPolicy;
+    let (storage, sqlite) = fixture().await;
+    let owner = scope(&storage, "archival", "one").await;
+    let run = storage
+        .prepare_catalog_run(
+            &owner,
+            request(Some("policy-reconciliation"), "{}"),
+            hot_limits(),
+        )
+        .await
+        .unwrap();
+    native_fixture(&sqlite, &run).await;
+    sqlite
+        .update_instance_state(run.id, InstanceState::Completed, None)
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    let claims = sqlite
+        .claim_terminal_intents(now, now + chrono::Duration::minutes(5), 64)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 3);
+    let receipt = storage
+        .archive_catalog_run(&owner, run.id, "archive", limits())
+        .await
+        .unwrap()
+        .unwrap();
+    for claim in claims {
+        assert!(
+            !sqlite.terminal_claim_is_current(&claim).await.unwrap(),
+            "archiving must keep native callback authority revoked"
+        );
+        assert!(
+            sqlite
+                .reconcile_terminal_claim(
+                    &claim,
+                    chrono::Utc::now() + chrono::Duration::seconds(30)
+                )
+                .await
+                .unwrap()
+        );
+        let status: String = sqlx::query_scalar("SELECT status FROM terminal_intents WHERE instance_id=?1 AND transition_version=?2 AND policy=?3")
+            .bind(run.id.to_string()).bind(claim.transition_version).bind(claim.policy.as_str()).fetch_one(sqlite.pool()).await.unwrap();
+        assert_eq!(
+            status, "ambiguous",
+            "permanently archived proof cannot remain on a retry loop"
+        );
+        if claim.policy == TerminalPolicy::Compensation {
+            assert!(
+                sqlite
+                    .begin_terminal_dispatch(&claim, "forbidden-archive-callback")
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    crate::storage::scopes::test_support::drain_noop_terminal_policies(sqlite.clone()).await;
+    let dispatched: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM terminal_dispatches WHERE instance_id=?1")
+            .bind(run.id.to_string())
+            .fetch_one(sqlite.pool())
+            .await
+            .unwrap();
+    assert_eq!(dispatched, 0);
+    assert_eq!(
+        storage
+            .archive_catalog_run(&owner, run.id, "archive", limits())
+            .await
+            .unwrap(),
+        Some(receipt)
+    );
 }

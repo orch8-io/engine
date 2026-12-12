@@ -11,6 +11,7 @@ use uuid::Uuid;
 use orch8_types::error::StorageError;
 use orch8_types::ids::InstanceId;
 use orch8_types::instance::InstanceState;
+use orch8_types::instance_tx::{InstanceChange, InstanceEventKind, InstanceTx, TxExpectation};
 use orch8_types::signal::{Signal, SignalType};
 
 use crate::StorageBackend;
@@ -20,27 +21,14 @@ use crate::StorageBackend;
 pub enum RetryOutcome {
     /// The instance was `Failed`, its run was reset and it is now `Scheduled`.
     Retried,
-    /// The instance was not `Failed` when the claim CAS ran (never failed, or
-    /// a concurrent retry/transition won the race). Nothing was touched.
+    /// The instance was missing or was no longer failed when read.
     NotFailed,
-    /// The run was reset but another actor moved the instance out of the
-    /// intermediate `Paused` claim state before it could be rescheduled
-    /// (e.g. an operator cancelled it mid-retry). Their transition is kept.
+    /// The snapshot changed between inspection and the retry transaction.
     Superseded,
 }
 
-/// Retry a `Failed` instance without a check-then-write race.
-///
-/// 1. CAS `Failed → Paused` claims the instance: only one retrier wins, and a
-///    `Paused` instance is never claimed by the scheduler while its tree is
-///    being wiped.
-/// 2. Delete the stale execution tree, clear sentinel outputs (real outputs
-///    are kept so completed side-effectful steps are skipped) and reset the
-///    run identity.
-/// 3. CAS `Paused → Scheduled` with an immediate fire time.
-///
-/// On a storage error during step 2 the claim is rolled back
-/// (`Paused → Failed`) so the instance stays in the DLQ for another attempt.
+/// Retry a failed instance atomically. Keep completed outputs so completed
+/// side-effectful steps can be skipped, and record the new run in the event log.
 pub async fn retry_failed_instance<S>(
     storage: &S,
     id: InstanceId,
@@ -49,54 +37,37 @@ where
     S: StorageBackend + ?Sized,
 {
     crate::delegation_publication::ensure_native_instance(storage, id).await?;
-    if !storage
-        .conditional_update_instance_state(id, InstanceState::Failed, InstanceState::Paused, None)
+    let Some(snapshot) = storage
+        .get_instance(id)
         .await?
-    {
+        .filter(|snapshot| snapshot.state == InstanceState::Failed)
+    else {
         return Ok(RetryOutcome::NotFailed);
-    }
-
-    let reset = async {
-        storage.delete_execution_tree(id).await?;
-        storage.delete_sentinel_block_outputs(id).await?;
-        storage
-            .reset_instance_run(id, &Uuid::now_v7().to_string())
-            .await
-    }
-    .await;
-
-    if let Err(e) = reset {
-        if let Err(rollback) = storage
-            .conditional_update_instance_state(
-                id,
-                InstanceState::Paused,
-                InstanceState::Failed,
-                None,
-            )
-            .await
+    };
+    let run_id = Uuid::now_v7();
+    let command = InstanceTx {
+        instance_id: id,
+        tenant_id: snapshot.tenant_id,
+        operation_id: run_id,
+        expect: TxExpectation::State(InstanceState::Failed),
+        expected_updated_at: Some(snapshot.updated_at),
+        claim_token: None,
+        changes: vec![InstanceChange::RetryFailed { run_id }],
+        events: vec![(
+            InstanceEventKind::Resumed,
+            serde_json::json!({"reason": "retry_failed", "from": "failed", "to": "scheduled"}),
+        )],
+    };
+    match storage.apply_instance_tx(&command).await {
+        Ok(_) => Ok(RetryOutcome::Retried),
+        Err(StorageError::Conflict(message))
+            if message == "instance expectation or execution claim changed" =>
         {
-            tracing::warn!(
-                instance_id = %id.into_uuid(),
-                error = %rollback,
-                "failed to roll back retry claim; instance left paused"
-            );
+            Ok(RetryOutcome::Superseded)
         }
-        return Err(e);
+        Err(StorageError::NotFound { .. }) => Ok(RetryOutcome::Superseded),
+        Err(error) => Err(error),
     }
-
-    let scheduled = storage
-        .conditional_update_instance_state(
-            id,
-            InstanceState::Paused,
-            InstanceState::Scheduled,
-            Some(Utc::now()),
-        )
-        .await?;
-    Ok(if scheduled {
-        RetryOutcome::Retried
-    } else {
-        RetryOutcome::Superseded
-    })
 }
 
 /// Outcome of [`request_cancel`].

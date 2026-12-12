@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Orch8.io API",
-    "description": "Durable task sequencing engine — REST API.\n\nAll versioned endpoints are available under the `/api/v1` prefix (canonical) and also at the bare path for backward compatibility. Bare-path responses carry Deprecation, Sunset, and successor-version +            Link headers. Health and metrics endpoints remain at the root +            (`/health/*`, `/metrics`).",
+    "description": "Durable task sequencing engine — REST API.\n\nAll versioned endpoints are available under the `/api/v1` prefix (canonical) and also at the bare path for backward compatibility. Bare-path responses carry Deprecation, Sunset, and successor-version Link headers. Health and metrics endpoints remain at the root (`/health/*`, `/metrics`).",
     "license": {
       "name": "BUSL-1.1"
     },
@@ -187,6 +187,134 @@
           },
           "404": {
             "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api-keys/inventory/page": {
+      "get": {
+        "tags": [
+          "api_keys"
+        ],
+        "operationId": "api_key_inventory_page",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Key owner tenant",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Exclusive public ID from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Up to 250 redacted keys ordered by public ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyInventoryPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query or cursor"
+          },
+          "403": {
+            "description": "Root authorization required"
+          }
+        }
+      }
+    },
+    "/api-keys/{id}": {
+      "get": {
+        "tags": [
+          "api_keys"
+        ],
+        "operationId": "get_api_key_metadata",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Public key ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Key owner tenant",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exact metadata or null for a tenant-scoped miss",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyLookup"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Root authorization required"
+          }
+        }
+      }
+    },
+    "/api-keys/{id}/scoped": {
+      "delete": {
+        "tags": [
+          "api_keys"
+        ],
+        "operationId": "revoke_tenant_api_key",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Public key ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Key owner tenant",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Tenant key revoked"
+          },
+          "403": {
+            "description": "Root authorization required"
+          },
+          "404": {
+            "description": "No key with this ID in the tenant"
           }
         }
       }
@@ -1156,9 +1284,58 @@
           "continuity"
         ],
         "operationId": "list_execution_budget_reservations",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Continuity execution ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Tenant that owns the execution",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "reservation_id",
+            "in": "query",
+            "description": "Find one stored reservation by ID, including outside the recent inventory",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
         "responses": {
-          "default": {
-            "description": "Continuity API response"
+          "200": {
+            "description": "Up to 1,000 recent records, or zero or one scoped record for an exact ID lookup",
+            "headers": {
+              "x-orch8-budget-reservation-lookup": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The requested UUID when an exact lookup was performed"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BudgetReservation"
+                  }
+                }
+              }
+            }
           }
         }
       },
@@ -1366,6 +1543,55 @@
         "responses": {
           "default": {
             "description": "Continuity API response"
+          }
+        }
+      }
+    },
+    "/continuity/executions/{id}/effects/{effect_id}": {
+      "get": {
+        "tags": [
+          "continuity"
+        ],
+        "operationId": "get_execution_effect",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Continuity execution ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ContinuityId"
+            }
+          },
+          {
+            "name": "effect_id",
+            "in": "path",
+            "description": "Stored effect receipt ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/EffectId"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Execution tenant",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exact scoped effect lookup",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionEffectLookup"
+                }
+              }
+            }
           }
         }
       }
@@ -1607,6 +1833,58 @@
         }
       }
     },
+    "/continuity/executions/{id}/invariants/results/{result_id}": {
+      "get": {
+        "tags": [
+          "continuity"
+        ],
+        "operationId": "get_invariant_result",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Continuity execution ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ContinuityId"
+            }
+          },
+          {
+            "name": "result_id",
+            "in": "path",
+            "description": "Stored invariant report ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/InvariantResultId"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Execution tenant",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exact report lookup",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvariantResultLookup"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Continuity execution not found"
+          }
+        }
+      }
+    },
     "/continuity/executions/{id}/locations": {
       "get": {
         "tags": [
@@ -1717,6 +1995,135 @@
         "responses": {
           "default": {
             "description": "Continuity API response"
+          }
+        }
+      }
+    },
+    "/continuity/executions/{id}/provenance/boundary": {
+      "get": {
+        "tags": [
+          "continuity"
+        ],
+        "operationId": "review_exact_provenance_boundary",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ContinuityId"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current ownership, stored head and append capabilities",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExactProvenanceReview"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "continuity"
+        ],
+        "operationId": "append_exact_provenance_boundary",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ContinuityId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExactProvenanceAppend"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The exact record inserted by this request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProvenanceEntry"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The reviewed observation changed"
+          }
+        }
+      }
+    },
+    "/continuity/executions/{id}/provenance/entries/{entry_id}": {
+      "get": {
+        "tags": [
+          "continuity"
+        ],
+        "operationId": "get_provenance_entry",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Continuity execution ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ContinuityId"
+            }
+          },
+          {
+            "name": "entry_id",
+            "in": "path",
+            "description": "Stored provenance entry ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Execution tenant",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Scoped stored entry lookup without chain verification",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProvenanceEntryLookup"
+                }
+              }
+            }
           }
         }
       }
@@ -2402,6 +2809,65 @@
         }
       }
     },
+    "/continuity/invariants/{rule_id}": {
+      "get": {
+        "tags": [
+          "continuity"
+        ],
+        "operationId": "get_invariant_rule",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "description": "Enabled invariant rule ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/InvariantId"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Rule tenant",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sequence_id",
+            "in": "query",
+            "description": "Rule sequence ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SequenceId"
+            }
+          },
+          {
+            "name": "sequence_version",
+            "in": "query",
+            "description": "Version to test for applicability",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exact enabled rule lookup",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvariantRuleLookup"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/continuity/migrations/plan": {
       "post": {
         "tags": [
@@ -2772,6 +3238,50 @@
         "responses": {
           "default": {
             "description": "Continuity API response"
+          }
+        }
+      }
+    },
+    "/credentials/inventory/page": {
+      "get": {
+        "tags": [
+          "credentials"
+        ],
+        "summary": "List up to 250 visible credentials in bytewise ID order.",
+        "operationId": "credential_inventory_page",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Requested tenant scope",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Exclusive credential ID from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Credential metadata page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialInventoryPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query or cursor"
           }
         }
       }
@@ -3944,6 +4454,71 @@
         }
       }
     },
+    "/federation/calls": {
+      "get": {
+        "tags": [
+          "federation"
+        ],
+        "operationId": "list_calls",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "instance_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "block_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FederationCallPage"
+                }
+              }
+            }
+          },
+          "400": {}
+        }
+      }
+    },
     "/federation/calls/{call_id}": {
       "get": {
         "tags": [
@@ -4680,17 +5255,118 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "execution_id",
+            "in": "query",
+            "description": "Find this execution in the bounded failure scan without changing the returned groups",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "Failed instances grouped by root-cause fingerprint,\n        ordered by affected count then recency",
+            "headers": {
+              "x-orch8-dlq-execution-scan": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "When execution_id is present: UUID followed by a colon and the matching fingerprint, or a hyphen if absent from the scan."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
                   "type": "array",
                   "items": {
                     "$ref": "#/components/schemas/DlqGroup"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/instances/dlq/groups/{fingerprint}/reproductions": {
+      "get": {
+        "tags": [
+          "instances"
+        ],
+        "operationId": "list_reproductions",
+        "parameters": [
+          {
+            "name": "fingerprint",
+            "in": "path",
+            "description": "Exact 16-character DLQ fingerprint",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Tenant that owns the evidence",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "reproduction_id",
+            "in": "query",
+            "description": "Find one stored record by ID outside the recent history limit",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "List records older than the last record of a previous page",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Up to 100 saved records in descending creation order, or zero or one scoped record for an exact ID lookup",
+            "headers": {
+              "x-orch8-dlq-reproduction-lookup": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The requested UUID when an exact lookup was performed"
+              },
+              "x-orch8-dlq-reproduction-next": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The UUID to send as after when an older page exists"
+              },
+              "x-orch8-dlq-reproduction-page": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The requested after UUID, or start for the first page"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DlqIncidentReproduction"
                   }
                 }
               }
@@ -5060,6 +5736,51 @@
         }
       }
     },
+    "/instances/{id}/checkpoints/{checkpoint_id}": {
+      "get": {
+        "tags": [
+          "instances"
+        ],
+        "operationId": "get_checkpoint",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Instance ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "checkpoint_id",
+            "in": "path",
+            "description": "Checkpoint ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exact checkpoint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Checkpoint"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No checkpoint found for this instance"
+          }
+        }
+      }
+    },
     "/instances/{id}/children": {
       "get": {
         "tags": [
@@ -5272,6 +5993,94 @@
         "responses": {
           "default": {
             "description": "Continuity API response"
+          }
+        }
+      }
+    },
+    "/instances/{id}/events": {
+      "get": {
+        "tags": [
+          "instances"
+        ],
+        "operationId": "list_instance_events",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Instance ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "after_seq",
+            "in": "query",
+            "description": "Exclusive committed sequence, or Last-Event-ID for SSE",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 1000",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "description": "Exclusive reconnect sequence for SSE; the greater of Last-Event-ID and after_seq is used",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Committed events; Accept: text/event-stream enables resumable SSE with sequence IDs and instance_event JSON data",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/InstanceEvent"
+                  }
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid cursor or limit"
+          },
+          "404": {
+            "description": "Instance not found"
+          },
+          "410": {
+            "description": "Event history expired; error.details.resume_after gives the earliest usable cursor"
+          },
+          "429": {
+            "description": "Concurrent event stream limit reached"
           }
         }
       }
@@ -5563,6 +6372,62 @@
           },
           "404": {
             "description": "Instance not found"
+          },
+          "503": {
+            "description": "Signing key not configured"
+          }
+        }
+      }
+    },
+    "/instances/{id}/receipts/{receipt_id}/export": {
+      "get": {
+        "tags": [
+          "receipts"
+        ],
+        "summary": "Sign one exact stored receipt without scanning the execution ledger.",
+        "operationId": "export_exact_receipt",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Execution instance ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/InstanceId"
+            }
+          },
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "description": "Stored effect receipt ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/EffectId"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Execution tenant",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Signed JSONL bundle scoped to one effect receipt",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Scoped execution or receipt not found"
           },
           "503": {
             "description": "Signing key not configured"
@@ -7864,6 +8729,44 @@
       }
     },
     "/rate-budgets/{key}": {
+      "get": {
+        "tags": [
+          "placement"
+        ],
+        "operationId": "get_budget",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "description": "Exact case-sensitive budget key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Tenant (root key only)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Scoped budget lookup with a null record for an absent key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RateBudgetLookup"
+                }
+              }
+            }
+          }
+        }
+      },
       "put": {
         "tags": [
           "placement"
@@ -7946,6 +8849,69 @@
           },
           "404": {
             "description": "Not found"
+          }
+        }
+      }
+    },
+    "/rate-budgets/{key}/change": {
+      "post": {
+        "tags": [
+          "placement"
+        ],
+        "operationId": "change_budget",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "description": "Exact case-sensitive budget key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Tenant (root key only)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RateBudgetChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Scoped stored budget or null after deletion",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RateBudgetLookup"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid key or bucket parameters"
+          },
+          "409": {
+            "description": "The reviewed settings differ. No change was applied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         }
       }
@@ -9070,11 +10036,54 @@
         "tags": [
           "continuity"
         ],
-        "description": "List the tenant's live runtime advertisements (`RuntimeCapabilities`). A device-session (`dst_`) caller receives only the runtimes it could delegate to now — other than itself, not draining, not expired, at least `registered` trust, advertising `orch8.delegation` — reduced to `runtime_id`, `kind`, `handlers`, `observed_at` and `expires_at`, with `trust` reported as `registered` and every other fact omitted.",
+        "summary": "List live runtime advertisements for the tenant.",
+        "description": "Device sessions can use the unfiltered list to discover eligible delegation\ndestinations. Those records include only runtime ID, kind, handlers, observation\ntime and expiry, with trust reported as registered. Exact UUID selection is\navailable to ordinary authorized tenant reads.",
         "operationId": "list_runtimes",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "description": "Tenant that owns the runtime registrations",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "runtime_id",
+            "in": "query",
+            "description": "Read one live runtime by UUID, independent of the list limit",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
         "responses": {
-          "default": {
-            "description": "Continuity API response"
+          "200": {
+            "description": "Live runtime advertisements. Device sessions receive only reduced delegation destinations from the unfiltered list.",
+            "headers": {
+              "x-orch8-runtime-id": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Confirmed exact runtime UUID, even when the result is empty"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RuntimeCapabilities"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant authorization or exact-read access is denied"
           }
         }
       }
@@ -10888,6 +11897,52 @@
             }
           },
           {
+            "name": "last_attempt_from",
+            "in": "query",
+            "description": "Inclusive latest-attempt UTC time (YYYY-MM-DDTHH:MM:SSZ)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "last_attempt_before",
+            "in": "query",
+            "description": "Exclusive latest-attempt UTC time (YYYY-MM-DDTHH:MM:SSZ)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Request a pagination receipt on the response",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "after_attempt_at",
+            "in": "query",
+            "description": "Canonical latest-attempt timestamp of the last delivery on the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after_delivery_id",
+            "in": "query",
+            "description": "Delivery UUID of the last delivery on the previous page",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "description": "Max rows (default 100, max 1000)",
@@ -10908,6 +11963,30 @@
                   "type": "string"
                 },
                 "description": "Confirmed execution UUID when an execution filter was applied"
+              },
+              "x-orch8-webhook-history-after": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Confirmed continuation timestamp and delivery UUID separated by a comma"
+              },
+              "x-orch8-webhook-history-has-older": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Whether more matching deliveries are available when page=true"
+              },
+              "x-orch8-webhook-last-attempt-before": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Confirmed exclusive upper time bound when supplied"
+              },
+              "x-orch8-webhook-last-attempt-from": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Confirmed inclusive lower time bound when supplied"
               }
             },
             "content": {
@@ -10998,7 +12077,110 @@
         }
       }
     },
+    "/webhooks/outbox/for-delivery/{id}": {
+      "get": {
+        "tags": [
+          "webhooks"
+        ],
+        "operationId": "list_parked_webhooks_for_delivery",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Previous delivery group UUID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Up to 1,000 parked rows for this exact delivery group",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ParkedWebhooksForDelivery"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Root authorization required"
+          }
+        }
+      }
+    },
+    "/webhooks/outbox/inventory/page": {
+      "get": {
+        "tags": [
+          "webhooks"
+        ],
+        "operationId": "parked_webhook_inventory_page",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Exclusive outbox UUID from the previous page",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Up to 250 parked delivery summaries in ascending UUID order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ParkedWebhookInventoryPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Root authorization required"
+          }
+        }
+      }
+    },
     "/webhooks/outbox/{id}": {
+      "get": {
+        "tags": [
+          "webhooks"
+        ],
+        "operationId": "get_parked_webhook",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Outbox entry UUID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exact parked row, or null when it is not parked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ParkedWebhookLookup"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Root authorization required"
+          }
+        }
+      },
       "delete": {
         "tags": [
           "webhooks"
@@ -11019,6 +12201,37 @@
         "responses": {
           "204": {
             "description": "Discarded"
+          }
+        }
+      }
+    },
+    "/webhooks/outbox/{id}/parked": {
+      "delete": {
+        "tags": [
+          "webhooks"
+        ],
+        "operationId": "discard_still_parked",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Parked entry UUID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Parked entry discarded"
+          },
+          "403": {
+            "description": "Root authorization required"
+          },
+          "409": {
+            "description": "The entry is absent or is no longer parked"
           }
         }
       }
@@ -11359,6 +12572,15 @@
             }
           },
           {
+            "name": "default_queue",
+            "in": "query",
+            "description": "Restrict to tasks without a named queue. Mutually exclusive with queue_name when true.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "description": "Max rows to return (≤ 1000)",
@@ -11384,6 +12606,14 @@
         "responses": {
           "200": {
             "description": "Worker tasks",
+            "headers": {
+              "x-orch8-worker-task-queue-filter": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Set to default when the default queue filter was applied."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -11394,6 +12624,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Invalid task filter"
           }
         }
       }
@@ -12667,6 +13900,116 @@
           "device_node"
         ]
       },
+      "ApiKeyInventoryPage": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "after",
+          "items",
+          "next_after"
+        ],
+        "properties": {
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Exclusive public ID cursor used by the requested page."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApiKeyMetadata"
+            }
+          },
+          "next_after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last public ID when another page is available."
+          },
+          "tenant_id": {
+            "type": "string"
+          }
+        }
+      },
+      "ApiKeyLookup": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "id",
+          "key"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ApiKeyMetadata"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tenant_id": {
+            "type": "string"
+          }
+        }
+      },
+      "ApiKeyMetadata": {
+        "type": "object",
+        "description": "Operator metadata, with neither the plaintext key nor its stored hash.",
+        "required": [
+          "id",
+          "tenant_id",
+          "name",
+          "capabilities",
+          "created_at",
+          "revoked"
+        ],
+        "properties": {
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApiCapability"
+            }
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "revoked": {
+            "type": "boolean"
+          },
+          "tenant_id": {
+            "type": "string"
+          }
+        }
+      },
       "ApplyRemediationRequest": {
         "type": "object",
         "required": [
@@ -13881,6 +15224,60 @@
           }
         }
       },
+      "BudgetReservation": {
+        "type": "object",
+        "required": [
+          "id",
+          "tenant_id",
+          "continuity_id",
+          "epoch",
+          "requested",
+          "estimation_version",
+          "state",
+          "created_at"
+        ],
+        "properties": {
+          "actual": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BudgetUsage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "continuity_id": {
+            "$ref": "#/components/schemas/ContinuityId"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "epoch": {
+            "$ref": "#/components/schemas/ExecutionEpoch"
+          },
+          "estimation_version": {
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/BudgetReservationId"
+          },
+          "requested": {
+            "$ref": "#/components/schemas/BudgetUsage"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReservationState"
+          },
+          "tenant_id": {
+            "$ref": "#/components/schemas/TenantId"
+          }
+        }
+      },
+      "BudgetReservationId": {
+        "type": "string",
+        "format": "uuid"
+      },
       "BudgetState": {
         "type": "string",
         "description": "Budget health derived from spend vs. limit.",
@@ -13934,6 +15331,44 @@
             "type": "integer",
             "format": "int64",
             "description": "Usage from models without a known price is not counted."
+          }
+        }
+      },
+      "BudgetUsage": {
+        "type": "object",
+        "description": "Observed or reserved non-token budget dimensions.",
+        "required": [
+          "cost_microunits",
+          "wall_time_ms",
+          "external_calls",
+          "bytes_transferred",
+          "energy_millijoules",
+          "attention_units"
+        ],
+        "properties": {
+          "attention_units": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "bytes_transferred": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "cost_microunits": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "energy_millijoules": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "external_calls": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "wall_time_ms": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -14392,6 +15827,57 @@
           },
           "instance_id": {
             "$ref": "#/components/schemas/InstanceId"
+          }
+        }
+      },
+      "CheckpointBoundary": {
+        "type": "object",
+        "required": [
+          "instance_id",
+          "continuity_id",
+          "epoch",
+          "sequence_id",
+          "sequence_version",
+          "block_id",
+          "checkpoint_sha256",
+          "created_at"
+        ],
+        "properties": {
+          "block_id": {
+            "$ref": "#/components/schemas/BlockId"
+          },
+          "checkpoint_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "checkpoint_sha256": {
+            "type": "string"
+          },
+          "continuity_id": {
+            "$ref": "#/components/schemas/ContinuityId"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "epoch": {
+            "$ref": "#/components/schemas/ExecutionEpoch"
+          },
+          "instance_id": {
+            "$ref": "#/components/schemas/InstanceId"
+          },
+          "provenance_head": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sequence_id": {
+            "$ref": "#/components/schemas/SequenceId"
+          },
+          "sequence_version": {
+            "type": "integer",
+            "format": "int32"
           }
         }
       },
@@ -15033,6 +16519,43 @@
           "runtime": {
             "type": "boolean",
             "description": "Allow reading `context.runtime`."
+          }
+        }
+      },
+      "ContinuityExecution": {
+        "type": "object",
+        "description": "Authoritative owner and epoch for one portable execution.",
+        "required": [
+          "continuity_id",
+          "tenant_id",
+          "current_instance_id",
+          "owner_runtime_id",
+          "epoch",
+          "state",
+          "updated_at"
+        ],
+        "properties": {
+          "continuity_id": {
+            "$ref": "#/components/schemas/ContinuityId"
+          },
+          "current_instance_id": {
+            "$ref": "#/components/schemas/InstanceId"
+          },
+          "epoch": {
+            "$ref": "#/components/schemas/ExecutionEpoch"
+          },
+          "owner_runtime_id": {
+            "$ref": "#/components/schemas/RuntimeId"
+          },
+          "state": {
+            "$ref": "#/components/schemas/OwnershipState"
+          },
+          "tenant_id": {
+            "$ref": "#/components/schemas/TenantId"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },
@@ -15779,6 +17302,105 @@
               "null"
             ],
             "format": "int32"
+          }
+        }
+      },
+      "CredentialInventoryEntry": {
+        "type": "object",
+        "description": "Credential inventory metadata projected without reading secret values.",
+        "required": [
+          "id",
+          "tenant_id",
+          "name",
+          "kind",
+          "enabled",
+          "has_refresh_token",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "has_refresh_token": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/CredentialKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "refresh_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "CredentialInventoryPage": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "after",
+          "items",
+          "next_after"
+        ],
+        "properties": {
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Exclusive ID cursor used for this page."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CredentialInventoryEntry"
+            }
+          },
+          "next_after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "ID to send as the next cursor. Null marks the end of the inventory."
+          },
+          "tenant_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Effective tenant scope. Null represents all credentials visible to the caller."
           }
         }
       },
@@ -16783,6 +18405,83 @@
           }
         }
       },
+      "DlqIncidentReproduction": {
+        "type": "object",
+        "description": "Durable regression evidence attached to one stable DLQ fingerprint.",
+        "required": [
+          "id",
+          "tenant_id",
+          "fingerprint",
+          "source_instance_id",
+          "stable_failure_code",
+          "status",
+          "missing_evidence",
+          "attempts",
+          "suggested_remediation",
+          "created_at"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "fixture": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExtractedTestFixture"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/IncidentCaseId"
+          },
+          "missing_evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "scenario": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GeneratedScenario"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_instance_id": {
+            "$ref": "#/components/schemas/InstanceId"
+          },
+          "stable_failure_code": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReproductionStatus"
+          },
+          "suggested_remediation": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tenant_id": {
+            "$ref": "#/components/schemas/TenantId"
+          }
+        }
+      },
       "DlqRetryMode": {
         "type": "string",
         "enum": [
@@ -17398,6 +19097,53 @@
           "internal"
         ]
       },
+      "ErrorDetail": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "details": {},
+          "docs_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`https://orch8.io/docs/errors#<error_code>`."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable public error code (`ORCH8-V005`) when the failure is a\ncatalogued validation error; see `docs/ERRORS.md`."
+          },
+          "message": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail"
+          }
+        }
+      },
       "EscalationDef": {
         "type": "object",
         "description": "Action to take when an SLA deadline is breached.",
@@ -17686,6 +19432,77 @@
           "inconclusive"
         ]
       },
+      "ExactProvenanceAppend": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "kind",
+          "payload_sha256",
+          "expected"
+        ],
+        "properties": {
+          "entry_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "UUID reserved by the caller before dispatch for read-only recovery."
+          },
+          "expected": {
+            "$ref": "#/components/schemas/ExactProvenanceBaseline"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "payload_sha256": {
+            "type": "string"
+          },
+          "tenant_id": {
+            "$ref": "#/components/schemas/TenantId"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExactProvenanceBaseline": {
+        "type": "object",
+        "required": [
+          "ownership"
+        ],
+        "properties": {
+          "current_head": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProvenanceEntry"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ownership": {
+            "$ref": "#/components/schemas/ContinuityExecution"
+          }
+        }
+      },
+      "ExactProvenanceReview": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ExactProvenanceBaseline"
+          },
+          {
+            "type": "object",
+            "required": [
+              "supports_entry_id"
+            ],
+            "properties": {
+              "supports_entry_id": {
+                "type": "boolean"
+              }
+            }
+          }
+        ]
+      },
       "ExecutionContext": {
         "type": "object",
         "description": "Multi-section execution context with different permission semantics.",
@@ -17706,6 +19523,35 @@
           "runtime": {
             "$ref": "#/components/schemas/RuntimeContext",
             "description": "Engine-managed runtime state. Read-only to step handlers."
+          }
+        }
+      },
+      "ExecutionEffectLookup": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "continuity_id",
+          "effect_id"
+        ],
+        "properties": {
+          "continuity_id": {
+            "$ref": "#/components/schemas/ContinuityId"
+          },
+          "effect": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EffectReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effect_id": {
+            "$ref": "#/components/schemas/EffectId"
+          },
+          "tenant_id": {
+            "$ref": "#/components/schemas/TenantId"
           }
         }
       },
@@ -18210,6 +20056,89 @@
           "llm"
         ]
       },
+      "ExtractedEffectMock": {
+        "type": "object",
+        "required": [
+          "block_id",
+          "kind",
+          "state",
+          "request_sha256",
+          "destination_fingerprint"
+        ],
+        "properties": {
+          "block_id": {
+            "$ref": "#/components/schemas/BlockId"
+          },
+          "destination_fingerprint": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/EffectKind"
+          },
+          "provider_receipt_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_sha256": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/EffectState"
+          }
+        }
+      },
+      "ExtractedTestFixture": {
+        "type": "object",
+        "required": [
+          "source",
+          "stable_id",
+          "sanitized_context",
+          "receipt_mocks",
+          "effect_mocks",
+          "sequence",
+          "contract",
+          "missing_evidence",
+          "complete"
+        ],
+        "properties": {
+          "complete": {
+            "type": "boolean"
+          },
+          "contract": {
+            "$ref": "#/components/schemas/ContractSuite"
+          },
+          "effect_mocks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExtractedEffectMock"
+            }
+          },
+          "missing_evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "receipt_mocks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sanitized_context": {},
+          "sequence": {
+            "$ref": "#/components/schemas/SequenceDefinition"
+          },
+          "source": {
+            "$ref": "#/components/schemas/CheckpointBoundary"
+          },
+          "stable_id": {
+            "type": "string"
+          }
+        }
+      },
       "FailRequest": {
         "type": "object",
         "required": [
@@ -18336,6 +20265,55 @@
           }
         }
       },
+      "FaultInjection": {
+        "type": "object",
+        "required": [
+          "point",
+          "kind",
+          "occurrence"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/FaultKind"
+          },
+          "occurrence": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "point": {
+            "$ref": "#/components/schemas/FaultPoint"
+          }
+        }
+      },
+      "FaultKind": {
+        "type": "string",
+        "enum": [
+          "worker_death",
+          "database_timeout",
+          "duplicate_delivery",
+          "stale_owner",
+          "offline_device",
+          "corrupt_capsule",
+          "expired_grant",
+          "provider_outage",
+          "delayed_approval"
+        ]
+      },
+      "FaultPoint": {
+        "type": "string",
+        "enum": [
+          "storage_before_write",
+          "storage_after_write",
+          "dispatch",
+          "effect_receipt",
+          "ownership_claim",
+          "device_sync",
+          "stream_append",
+          "external_call",
+          "approval"
+        ]
+      },
       "FederationAcceptance": {
         "type": "object",
         "description": "Scoped identifiers for a received envelope retained with its ledger entry.",
@@ -18461,6 +20439,66 @@
               "type": "string"
             },
             "description": "SHA-256 of each withheld top-level field (evidence, never the value)."
+          }
+        }
+      },
+      "FederationCallLocator": {
+        "type": "object",
+        "description": "Locator for an outbound call. Private invocation evidence is read separately.",
+        "required": [
+          "call_id",
+          "block_id",
+          "state"
+        ],
+        "properties": {
+          "block_id": {
+            "$ref": "#/components/schemas/BlockId"
+          },
+          "call_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "$ref": "#/components/schemas/FederationCallState"
+          }
+        }
+      },
+      "FederationCallPage": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "instance_id",
+          "items"
+        ],
+        "properties": {
+          "block_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BlockId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "instance_id": {
+            "$ref": "#/components/schemas/InstanceId"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FederationCallLocator"
+            }
+          },
+          "next_after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "tenant_id": {
+            "$ref": "#/components/schemas/TenantId"
           }
         }
       },
@@ -19056,6 +21094,62 @@
           }
         }
       },
+      "GeneratedScenario": {
+        "type": "object",
+        "required": [
+          "id",
+          "event_order",
+          "faults",
+          "max_steps",
+          "seed"
+        ],
+        "properties": {
+          "event_order": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "faults": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FaultInjection"
+            }
+          },
+          "handoff_delay_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Virtual handoff delay selected from the bounded timing state space.",
+            "minimum": 0
+          },
+          "id": {
+            "$ref": "#/components/schemas/ScenarioId"
+          },
+          "max_steps": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "policy_facts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Deterministically selected policy facts (for example locality or trust)."
+          },
+          "retry_attempt": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Retry attempt selected from the declared retry-policy state space.",
+            "minimum": 0
+          },
+          "seed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "GuardedEvaluation": {
         "type": "object",
         "required": [
@@ -19405,6 +21499,10 @@
           "operator_decision"
         ]
       },
+      "IncidentCaseId": {
+        "type": "string",
+        "format": "uuid"
+      },
       "IngestEventRequest": {
         "type": "object",
         "required": [
@@ -19572,6 +21670,61 @@
             "description": "Instance state at diagnosis time (engine state name)."
           }
         }
+      },
+      "InstanceEvent": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "instance_id",
+          "sequence",
+          "schema_version",
+          "operation_id",
+          "kind",
+          "created_at",
+          "payload"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "instance_id": {
+            "$ref": "#/components/schemas/InstanceId"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/InstanceEventKind"
+          },
+          "operation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "payload": {},
+          "schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "sequence": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "tenant_id": {
+            "$ref": "#/components/schemas/TenantId"
+          }
+        }
+      },
+      "InstanceEventKind": {
+        "type": "string",
+        "enum": [
+          "context_changed",
+          "await_registered",
+          "await_resolved",
+          "state_changed",
+          "output_saved",
+          "output_removed",
+          "resumed"
+        ]
       },
       "InstanceExplanation": {
         "type": "object",
@@ -19834,6 +21987,217 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "InvariantId": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "InvariantResult": {
+        "type": "object",
+        "required": [
+          "id",
+          "invariant_id",
+          "continuity_id",
+          "epoch",
+          "status",
+          "dedupe_key",
+          "evidence_sha256",
+          "summary",
+          "evaluated_at"
+        ],
+        "properties": {
+          "continuity_id": {
+            "$ref": "#/components/schemas/ContinuityId"
+          },
+          "dedupe_key": {
+            "type": "string"
+          },
+          "epoch": {
+            "$ref": "#/components/schemas/ExecutionEpoch"
+          },
+          "evaluated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "evidence_sha256": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "$ref": "#/components/schemas/InvariantResultId"
+          },
+          "invariant_id": {
+            "$ref": "#/components/schemas/InvariantId"
+          },
+          "status": {
+            "$ref": "#/components/schemas/EvidenceStatus"
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      },
+      "InvariantResultId": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "InvariantResultLookup": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "continuity_id",
+          "result_id"
+        ],
+        "properties": {
+          "continuity_id": {
+            "$ref": "#/components/schemas/ContinuityId"
+          },
+          "result": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InvariantResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result_id": {
+            "$ref": "#/components/schemas/InvariantResultId"
+          },
+          "tenant_id": {
+            "$ref": "#/components/schemas/TenantId"
+          }
+        }
+      },
+      "InvariantRule": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "type"
+            ],
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/EffectKind"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "effect_at_most_once"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "no_unknown_effects"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "states",
+              "type"
+            ],
+            "properties": {
+              "states": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "terminal_state_in"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "budget_within_limits"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "block_id",
+              "path",
+              "type"
+            ],
+            "properties": {
+              "block_id": {
+                "$ref": "#/components/schemas/BlockId"
+              },
+              "path": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "output_path_present"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "InvariantRuleLookup": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "sequence_id",
+          "sequence_version",
+          "rule_id"
+        ],
+        "properties": {
+          "rule": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowInvariant"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rule_id": {
+            "$ref": "#/components/schemas/InvariantId"
+          },
+          "sequence_id": {
+            "$ref": "#/components/schemas/SequenceId"
+          },
+          "sequence_version": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "tenant_id": {
+            "$ref": "#/components/schemas/TenantId"
           }
         }
       },
@@ -20773,6 +23137,15 @@
           "cancel_previous"
         ]
       },
+      "OwnershipState": {
+        "type": "string",
+        "enum": [
+          "owned",
+          "transferring",
+          "completed",
+          "compensating"
+        ]
+      },
       "ParallelDef": {
         "type": "object",
         "required": [
@@ -20791,6 +23164,133 @@
           },
           "id": {
             "$ref": "#/components/schemas/BlockId"
+          }
+        }
+      },
+      "ParkedWebhookInventoryPage": {
+        "type": "object",
+        "required": [
+          "after",
+          "items",
+          "next_after"
+        ],
+        "properties": {
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ParkedWebhookSummary"
+            }
+          },
+          "next_after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          }
+        }
+      },
+      "ParkedWebhookLookup": {
+        "type": "object",
+        "required": [
+          "outbox_id",
+          "entry"
+        ],
+        "properties": {
+          "entry": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WebhookOutboxEntry"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outbox_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "ParkedWebhookSummary": {
+        "type": "object",
+        "description": "Searchable parked delivery metadata. The payload is read separately on inspection.",
+        "required": [
+          "id",
+          "url",
+          "event_type",
+          "attempts",
+          "created_at"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "delivery_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "event_type": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "instance_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "ParkedWebhooksForDelivery": {
+        "type": "object",
+        "required": [
+          "delivery_id",
+          "items",
+          "limit",
+          "at_limit"
+        ],
+        "properties": {
+          "at_limit": {
+            "type": "boolean"
+          },
+          "delivery_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WebhookOutboxEntry"
+            }
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
           }
         }
       },
@@ -22021,6 +24521,36 @@
           }
         }
       },
+      "ProvenanceEntryLookup": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "continuity_id",
+          "entry_id"
+        ],
+        "properties": {
+          "continuity_id": {
+            "$ref": "#/components/schemas/ContinuityId"
+          },
+          "entry": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProvenanceEntry"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "entry_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "tenant_id": {
+            "$ref": "#/components/schemas/TenantId"
+          }
+        }
+      },
       "PruneCheckpointsRequest": {
         "type": "object",
         "required": [
@@ -22407,6 +24937,69 @@
           }
         }
       },
+      "RateBudgetChange": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "settings",
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "type": "string",
+                "enum": [
+                  "create"
+                ]
+              },
+              "settings": {
+                "$ref": "#/components/schemas/RateBudgetSettings"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "expected",
+              "settings",
+              "operation"
+            ],
+            "properties": {
+              "expected": {
+                "$ref": "#/components/schemas/RateBudgetSettings"
+              },
+              "operation": {
+                "type": "string",
+                "enum": [
+                  "update"
+                ]
+              },
+              "settings": {
+                "$ref": "#/components/schemas/RateBudgetSettings"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "expected",
+              "operation"
+            ],
+            "properties": {
+              "expected": {
+                "$ref": "#/components/schemas/RateBudgetSettings"
+              },
+              "operation": {
+                "type": "string",
+                "enum": [
+                  "delete"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Change one budget only if the stored settings still match the review."
+      },
       "RateBudgetList": {
         "type": "object",
         "description": "`GET /rate-budgets` response.",
@@ -22419,6 +25012,35 @@
             "items": {
               "$ref": "#/components/schemas/RateBudget"
             }
+          }
+        }
+      },
+      "RateBudgetLookup": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "key",
+          "conditional_write"
+        ],
+        "properties": {
+          "budget": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RateBudget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "conditional_write": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          },
+          "tenant_id": {
+            "$ref": "#/components/schemas/TenantId"
           }
         }
       },
@@ -22442,6 +25064,26 @@
             "description": "Tokens refilled per second (e.g. `25` for 25 req/s, `0.5` for 30/min)."
           }
         }
+      },
+      "RateBudgetSettings": {
+        "type": "object",
+        "description": "The operator-controlled settings of a rate budget.",
+        "required": [
+          "capacity",
+          "refill_per_sec"
+        ],
+        "properties": {
+          "capacity": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "refill_per_sec": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "additionalProperties": false
       },
       "ReconcileCompletionRequest": {
         "type": "object",
@@ -23273,6 +25915,22 @@
             }
           }
         }
+      },
+      "ReproductionStatus": {
+        "type": "string",
+        "enum": [
+          "reproduced",
+          "not_reproduced",
+          "insufficient_evidence"
+        ]
+      },
+      "ReservationState": {
+        "type": "string",
+        "enum": [
+          "reserved",
+          "reconciled",
+          "released"
+        ]
       },
       "ResidencyEvaluationDetails": {
         "type": "object",
@@ -24185,6 +26843,10 @@
             "minimum": 0
           }
         }
+      },
+      "ScenarioId": {
+        "type": "string",
+        "format": "uuid"
       },
       "SemanticDiff": {
         "type": "object",
@@ -27760,6 +30422,53 @@
           "rollback",
           "discard"
         ]
+      },
+      "WorkflowInvariant": {
+        "type": "object",
+        "required": [
+          "id",
+          "tenant_id",
+          "sequence_id",
+          "name",
+          "rule",
+          "commit_guard",
+          "enabled",
+          "created_at"
+        ],
+        "properties": {
+          "commit_guard": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "$ref": "#/components/schemas/InvariantId"
+          },
+          "name": {
+            "type": "string"
+          },
+          "rule": {
+            "$ref": "#/components/schemas/InvariantRule"
+          },
+          "sequence_id": {
+            "$ref": "#/components/schemas/SequenceId"
+          },
+          "sequence_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "tenant_id": {
+            "$ref": "#/components/schemas/TenantId"
+          }
+        }
       },
       "WorkflowRelease": {
         "type": "object",

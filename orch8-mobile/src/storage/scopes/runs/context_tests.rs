@@ -100,10 +100,14 @@ async fn contextual_callback_uses_frozen_owner_and_real_effect_for_all_four_scop
         assert_eq!(context.attempt(), 0);
         assert_eq!(input["account_id"], "FORGED_ACCOUNT");
         assert_eq!(input["owner_epoch"], 999);
-        let receipts = backend
-            .list_instance_effect_receipts(&instance.tenant_id, instance.id, 8)
-            .await
-            .unwrap();
+        let receipts = async {
+            backend
+                .continuity()?
+                .list_instance_effect_receipts(&instance.tenant_id, instance.id, 8)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(context.effect_id(), receipts[0].id);
         assert_eq!(receipts[0].state, EffectState::Committed);
@@ -201,10 +205,14 @@ async fn contextual_callback_keeps_original_identity_after_account_retirement_an
     let old = backend.get_instance(run.id).await.unwrap().unwrap();
     assert_eq!(old.state, InstanceState::Cancelled);
     assert!(old.context.data.get("late_host_output").is_none());
-    let receipts = backend
-        .list_instance_effect_receipts(&instance.tenant_id, run.id, 8)
-        .await
-        .unwrap();
+    let receipts = async {
+        backend
+            .continuity()?
+            .list_instance_effect_receipts(&instance.tenant_id, run.id, 8)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].id, before.effect_id());
     assert_ne!(
@@ -254,11 +262,15 @@ async fn contextual_callback_requires_durable_effect_admission_not_just_a_runnin
     ));
     assert!(shared.0.lock().unwrap().is_empty());
     assert!(
-        backend
-            .list_instance_effect_receipts(&ctx.tenant_id, ctx.instance_id, 8)
-            .await
-            .unwrap()
-            .is_empty()
+        async {
+            backend
+                .continuity()?
+                .list_instance_effect_receipts(&ctx.tenant_id, ctx.instance_id, 8)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_empty()
     );
     for receipt in hub.close() {
         receipt.await.unwrap();

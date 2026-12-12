@@ -263,9 +263,18 @@ async fn run_step_core(
     if let Some(ref cache_key) = exec.cache_key {
         let prefixed_key = format!("_cache:{cache_key}");
         let cached = if let Some(token) = claim_token {
-            match storage
-                .get_instance_kv_claimed(exec.instance_id, &exec.tenant_id, &prefixed_key, token)
-                .await?
+            match async {
+                storage
+                    .resources()?
+                    .get_instance_kv_claimed(
+                        exec.instance_id,
+                        &exec.tenant_id,
+                        &prefixed_key,
+                        token,
+                    )
+                    .await
+            }
+            .await?
             {
                 orch8_storage::ClaimedRead::Lost => {
                     return Err(EngineError::ClaimLost {
@@ -275,11 +284,15 @@ async fn run_step_core(
                 orch8_storage::ClaimedRead::Value(value) => value,
             }
         } else {
-            storage
-                .get_instance_kv(exec.instance_id, &prefixed_key)
-                .await
-                .ok()
-                .flatten()
+            async {
+                storage
+                    .resources()?
+                    .get_instance_kv(exec.instance_id, &prefixed_key)
+                    .await
+            }
+            .await
+            .ok()
+            .flatten()
         };
         if let Some(cached) = cached {
             info!(
@@ -439,14 +452,22 @@ async fn run_step_core(
             if let Some(ref ck) = cache_key {
                 let prefixed_key = format!("_cache:{ck}");
                 let saved = if let Some(token) = claim_token {
-                    storage
-                        .set_instance_kv_claimed(instance_id, &prefixed_key, &output, token)
-                        .await
+                    async {
+                        storage
+                            .resources()?
+                            .set_instance_kv_claimed(instance_id, &prefixed_key, &output, token)
+                            .await
+                    }
+                    .await
                 } else {
-                    storage
-                        .set_instance_kv(instance_id, &prefixed_key, &output)
-                        .await
-                        .map(|()| true)
+                    async {
+                        storage
+                            .resources()?
+                            .set_instance_kv(instance_id, &prefixed_key, &output)
+                            .await
+                    }
+                    .await
+                    .map(|()| true)
                 };
                 if matches!(saved, Ok(false)) {
                     return Err(EngineError::ClaimLost { instance_id });
@@ -526,18 +547,26 @@ async fn maybe_externalize(
         // same retry number (for example in a loop), so key by output identity.
         let ref_key = format!("{}:{}:{}", row.instance_id, row.block_id.as_str(), row.id);
         if let Some(token) = claim_token {
-            if !storage
-                .save_externalized_state_claimed(row.instance_id, &ref_key, &row.output, token)
-                .await?
+            if !async {
+                storage
+                    .resources()?
+                    .save_externalized_state_claimed(row.instance_id, &ref_key, &row.output, token)
+                    .await
+            }
+            .await?
             {
                 return Err(EngineError::ClaimLost {
                     instance_id: row.instance_id,
                 });
             }
         } else {
-            storage
-                .save_externalized_state(row.instance_id, &ref_key, &row.output)
-                .await?;
+            async {
+                storage
+                    .resources()?
+                    .save_externalized_state(row.instance_id, &ref_key, &row.output)
+                    .await
+            }
+            .await?;
         }
         row.output = serde_json::json!({"_externalized": true, "_ref": ref_key});
         row.output_ref = Some(ref_key);
@@ -907,11 +936,15 @@ mod tests {
             let reference = output.output_ref.as_deref().unwrap();
             assert_eq!(output.output["_ref"], reference);
             assert_eq!(
-                engine
-                    .storage
-                    .get_externalized_state(instance_id, reference)
-                    .await
-                    .unwrap(),
+                async {
+                    engine
+                        .storage
+                        .resources()?
+                        .get_externalized_state(instance_id, reference)
+                        .await
+                }
+                .await
+                .unwrap(),
                 Some(payload.clone()),
                 "later executions must not overwrite the payload of an older output"
             );

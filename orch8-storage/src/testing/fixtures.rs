@@ -16,13 +16,14 @@
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 
-use orch8_types::context::ExecutionContext;
+use orch8_types::context::{AuditEntry, ExecutionContext};
 use orch8_types::ids::{BlockId, InstanceId, Namespace, SequenceId, TenantId};
 use orch8_types::instance::{InstanceState, Priority, TaskInstance};
 use orch8_types::sequence::{
     BlockDefinition, RetryPolicy, SEQUENCE_SCHEMA_VERSION, SequenceDefinition, SequenceStatus,
     StepDef,
 };
+use orch8_types::worker::{WorkerTask, WorkerTaskState};
 
 /// A step with every optional field at its serde default (so `cancellable`
 /// is `true`, as in a user-submitted sequence). Mutate the returned value for
@@ -35,10 +36,209 @@ pub fn step(id: &str, handler: &str) -> StepDef {
 /// [`step`] with `params`.
 #[must_use]
 pub fn step_with_params(id: &str, handler: &str, params: Value) -> StepDef {
-    let mut step: StepDef = serde_json::from_value(json!({"id": id, "handler": handler}))
-        .expect("minimal StepDef JSON must deserialize");
-    step.params = params;
-    step
+    StepBuilder::new(id, handler).params(params).build()
+}
+
+/// Builder for a step with the same defaults as a submitted workflow.
+#[must_use]
+pub struct StepBuilder {
+    step: StepDef,
+}
+
+impl StepBuilder {
+    pub fn new(id: &str, handler: &str) -> Self {
+        Self {
+            step: serde_json::from_value(json!({"id": id, "handler": handler}))
+                .expect("minimal StepDef JSON must deserialize"),
+        }
+    }
+
+    pub fn params(mut self, params: Value) -> Self {
+        self.step.params = params;
+        self
+    }
+
+    pub fn queue(mut self, queue: &str) -> Self {
+        self.step.queue_name = Some(queue.into());
+        self
+    }
+
+    pub fn timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.step.timeout = Some(timeout);
+        self
+    }
+
+    pub fn retry(mut self, retry: RetryPolicy) -> Self {
+        self.step.retry = Some(retry);
+        self
+    }
+
+    pub fn cancellable(mut self, cancellable: bool) -> Self {
+        self.step.cancellable = cancellable;
+        self
+    }
+
+    #[must_use]
+    pub fn build(self) -> StepDef {
+        self.step
+    }
+}
+
+/// Builder for execution data. Runtime identity is opt-in; no run is started.
+#[must_use]
+#[derive(Default)]
+pub struct ExecutionContextBuilder {
+    context: ExecutionContext,
+}
+
+impl ExecutionContextBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Copy the instance context, retaining its run and binding its instance id.
+    pub fn for_instance(instance: &TaskInstance) -> Self {
+        let mut context = instance.context.clone();
+        context.runtime.instance_id = Some(instance.id.to_string());
+        Self { context }
+    }
+
+    pub fn data(mut self, data: Value) -> Self {
+        self.context.data = data;
+        self
+    }
+
+    pub fn config(mut self, config: Value) -> Self {
+        self.context.config = config;
+        self
+    }
+
+    pub fn run_id(mut self, run_id: &str) -> Self {
+        self.context.runtime.run_id = Some(run_id.into());
+        self
+    }
+
+    pub fn current_step(mut self, block_id: &str) -> Self {
+        self.context.runtime.current_step = Some(BlockId::new(block_id));
+        self
+    }
+
+    pub fn attempt(mut self, attempt: u32) -> Self {
+        self.context.runtime.attempt = attempt;
+        self
+    }
+
+    pub fn audit(mut self, entry: AuditEntry) -> Self {
+        self.context.audit.push(entry);
+        self
+    }
+
+    #[must_use]
+    pub fn build(self) -> ExecutionContext {
+        self.context
+    }
+}
+
+/// Builder for a pending worker task. No worker lease or accepted effect is
+/// manufactured. The default timestamp is fixed; generated task ids are unique.
+#[must_use]
+pub struct WorkerTaskBuilder {
+    task: WorkerTask,
+}
+
+impl WorkerTaskBuilder {
+    pub fn new(instance_id: InstanceId, block_id: &str, handler: &str) -> Self {
+        let mut context = ExecutionContext::default();
+        context.runtime.instance_id = Some(instance_id.to_string());
+        Self {
+            task: WorkerTask {
+                id: uuid::Uuid::now_v7(),
+                instance_id,
+                block_id: BlockId::new(block_id),
+                handler_name: handler.into(),
+                queue_name: None,
+                requirements: orch8_types::continuity::CapsuleRequirements::default(),
+                params: json!({}),
+                context: serde_json::to_value(context).expect("ExecutionContext must serialize"),
+                attempt: 1,
+                timeout_ms: None,
+                heartbeat_timeout_secs: None,
+                wait_for_callback: false,
+                state: WorkerTaskState::Pending,
+                worker_id: None,
+                claimed_at: None,
+                heartbeat_at: None,
+                claim_epoch: 0,
+                resume_checkpoint: None,
+                checkpoint_seq: 0,
+                completed_at: None,
+                output: None,
+                error_message: None,
+                error_retryable: None,
+                created_at: DateTime::UNIX_EPOCH,
+                effect_id: None,
+                continuity_epoch: None,
+                lease_secs: None,
+                carries_credentials: false,
+                claimed_runtime_kind: None,
+            },
+        }
+    }
+
+    /// Inherit the step's queue, timeout and params and the instance's context/run.
+    pub fn for_step(instance: &TaskInstance, step: &StepDef) -> Self {
+        let mut builder = Self::new(instance.id, step.id.as_str(), &step.handler)
+            .params(step.params.clone())
+            .context(ExecutionContextBuilder::for_instance(instance).build());
+        builder.task.queue_name.clone_from(&step.queue_name);
+        builder.task.timeout_ms = step.timeout.map(|timeout| {
+            i64::try_from(timeout.as_millis())
+                .expect("fixture step timeout must fit i64 milliseconds")
+        });
+        builder
+    }
+
+    pub fn id(mut self, id: uuid::Uuid) -> Self {
+        self.task.id = id;
+        self
+    }
+
+    pub fn params(mut self, params: Value) -> Self {
+        self.task.carries_credentials = orch8_types::worker::contains_credential_reference(&params);
+        self.task.params = params;
+        self
+    }
+
+    pub fn context(mut self, mut context: ExecutionContext) -> Self {
+        context.runtime.instance_id = Some(self.task.instance_id.to_string());
+        self.task.context = serde_json::to_value(context).expect("ExecutionContext must serialize");
+        self
+    }
+
+    pub fn attempt(mut self, attempt: u16) -> Self {
+        self.task.attempt = attempt;
+        self
+    }
+
+    pub fn created_at(mut self, at: DateTime<Utc>) -> Self {
+        self.task.created_at = at;
+        self
+    }
+
+    /// Explicitly create a claimed fixture for lease-fencing scenarios.
+    pub fn claimed_by(mut self, worker: &str, at: DateTime<Utc>) -> Self {
+        self.task.state = WorkerTaskState::Claimed;
+        self.task.worker_id = Some(worker.into());
+        self.task.claimed_at = Some(at);
+        self.task.heartbeat_at = Some(at);
+        self.task.claim_epoch = 1;
+        self
+    }
+
+    #[must_use]
+    pub fn build(self) -> WorkerTask {
+        self.task
+    }
 }
 
 /// [`step`] wrapped as a [`BlockDefinition`].
@@ -175,7 +375,7 @@ impl InstanceBuilder {
                 priority: Priority::Normal,
                 timezone: "UTC".into(),
                 metadata: json!({}),
-                context: ExecutionContext::default(),
+                context: ExecutionContextBuilder::new().build(),
                 concurrency_key: None,
                 max_concurrency: None,
                 idempotency_key: None,
@@ -278,9 +478,129 @@ pub fn first_block_id(seq: &SequenceDefinition) -> BlockId {
     }
 }
 
+/// Explicitly acknowledge terminal-policy fixtures without executing callbacks.
+/// Use only when a test isolates unrelated retention behavior. This does not
+/// steal future leases or establish that real terminal side effects ran.
+pub async fn acknowledge_terminal_policies(storage: &dyn crate::StorageBackend) {
+    for _ in 0..1024 {
+        let now = Utc::now();
+        let claims = storage
+            .claim_terminal_intents(now, now + chrono::Duration::minutes(5), 64)
+            .await
+            .expect("claim terminal policy fixtures");
+        if claims.is_empty() {
+            return;
+        }
+        for claim in claims {
+            assert!(
+                storage
+                    .settle_terminal_intent(&claim, false, None)
+                    .await
+                    .expect("acknowledge terminal policy fixture")
+            );
+        }
+    }
+    panic!("terminal policy fixture acknowledgement exceeded its bounded batch budget");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_claim_requires_explicit_opt_in_and_context_is_bound_to_instance() {
+        let id = InstanceId::new();
+        let context = ExecutionContextBuilder::new().run_id("run").build();
+        let task = WorkerTaskBuilder::new(id, "step", "noop")
+            .params(json!({"token": "credentials://test/key"}))
+            .context(context)
+            .build();
+        assert_eq!(task.context["runtime"]["instance_id"], id.to_string());
+        assert_eq!(task.context["runtime"]["run_id"], "run");
+        assert!(task.carries_credentials);
+        assert_eq!(task.state, WorkerTaskState::Pending);
+        let at = DateTime::UNIX_EPOCH + Duration::seconds(30);
+        let claimed = WorkerTaskBuilder::new(id, "step", "noop")
+            .claimed_by("worker", at)
+            .build();
+        assert_eq!(claimed.state, WorkerTaskState::Claimed);
+        assert_eq!(claimed.worker_id.as_deref(), Some("worker"));
+        assert_eq!(claimed.claimed_at, Some(at));
+        assert_eq!(claimed.heartbeat_at, Some(at));
+        assert_eq!(claimed.claim_epoch, 1);
+        assert!(claimed.completed_at.is_none() && claimed.output.is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_builder_round_trips_through_storage_without_claiming() {
+        use crate::{InstanceStore, SequenceStore, WorkerStore};
+        let storage = crate::sqlite::SqliteStorage::in_memory().await.unwrap();
+        let step = StepBuilder::new("work", "external").queue("pool").build();
+        let seq = SequenceBuilder::new("tenant")
+            .step_def(step.clone())
+            .build();
+        let inst = InstanceBuilder::for_sequence(&seq).build();
+        storage.create_sequence(&seq).await.unwrap();
+        storage.create_instance(&inst).await.unwrap();
+        let task = WorkerTaskBuilder::for_step(&inst, &step).build();
+        storage.create_worker_task(&task).await.unwrap();
+        let stored = storage.get_worker_task(task.id).await.unwrap().unwrap();
+        assert_eq!(stored.instance_id, inst.id);
+        assert_eq!(stored.block_id, step.id);
+        assert_eq!(stored.context, task.context);
+        assert_eq!(stored.state, WorkerTaskState::Pending);
+        assert!(stored.claimed_at.is_none());
+        assert!(stored.worker_id.is_none());
+    }
+
+    #[test]
+    fn new_builders_preserve_scope_and_safe_deterministic_defaults() {
+        let step = StepBuilder::new("work", "external")
+            .params(json!({"x": 1}))
+            .queue("pool")
+            .timeout(std::time::Duration::from_secs(2))
+            .build();
+        assert!(step.cancellable);
+        let seq = SequenceBuilder::new("tenant")
+            .namespace("ns")
+            .step_def(step.clone())
+            .build();
+        let inst = InstanceBuilder::for_sequence(&seq).build();
+        let context = ExecutionContextBuilder::for_instance(&inst)
+            .data(json!({"input": 2}))
+            .config(json!({"mode": "test"}))
+            .run_id("run-1")
+            .build();
+        let inst = InstanceBuilder::for_sequence(&seq)
+            .id(inst.id)
+            .context(context)
+            .build();
+        let task = WorkerTaskBuilder::for_step(&inst, &step).build();
+        assert_eq!(task.instance_id, inst.id);
+        assert_eq!(task.block_id, step.id);
+        assert_eq!(task.handler_name, "external");
+        assert_eq!(task.queue_name.as_deref(), Some("pool"));
+        assert_eq!(task.timeout_ms, Some(2000));
+        assert_eq!(task.params, json!({"x": 1}));
+        assert_eq!(task.context["runtime"]["instance_id"], inst.id.to_string());
+        assert_eq!(task.context["runtime"]["run_id"], "run-1");
+        assert_eq!(task.context["data"], json!({"input": 2}));
+        assert_eq!(task.state, WorkerTaskState::Pending);
+        assert_eq!(task.claim_epoch, 0);
+        assert!(
+            task.worker_id.is_none() && task.claimed_at.is_none() && task.completed_at.is_none()
+        );
+        assert!(task.effect_id.is_none() && task.continuity_epoch.is_none());
+        assert_eq!(
+            task.created_at,
+            WorkerTaskBuilder::for_step(&inst, &step).build().created_at
+        );
+        assert_eq!(
+            serde_json::to_value(ExecutionContextBuilder::new().build()).unwrap(),
+            serde_json::to_value(ExecutionContext::default()).unwrap()
+        );
+        assert!(inst.next_fire_at.is_none());
+    }
 
     #[test]
     fn step_uses_serde_defaults_like_a_submitted_sequence() {

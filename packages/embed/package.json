@@ -79,5 +79,6 @@
     "overrides": {
       "minimatch": "^11.0.1"
     }
-  }
+  },
+  "packageManager": "pnpm@10.34.9"
 }

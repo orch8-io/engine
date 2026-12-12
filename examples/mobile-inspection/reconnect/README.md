@@ -45,7 +45,8 @@ The response contains the server execution ID and acknowledges receipt of the ex
 
 ## Supervisor decision
 
-Inspect the execution ID in the dashboard, wait for the worker to complete, then submit a supervisor decision.
+Open the execution in the dashboard and wait for the `approve_inspection`
+step to appear in Approvals before submitting a supervisor decision.
 
 ```sh
 orch8 signal "$EXECUTION_ID" custom:human_input:approve_inspection \

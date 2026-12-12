@@ -30,6 +30,8 @@ pub struct Orch8GrpcService {
     /// Semantic cap on a single instance's serialized `ExecutionContext`.
     /// Mirrors the HTTP path's `state.max_context_bytes`. `0` disables it.
     max_context_bytes: u32,
+    browser_output_max_bytes: usize,
+    circuit_breakers: Option<Arc<orch8_engine::circuit_breaker::CircuitBreakerRegistry>>,
     /// Process shutdown signal. Long-lived bidi streams (worker stream,
     /// artifact transfer) observe it and close, otherwise the server's
     /// graceful shutdown waits on them forever.
@@ -60,9 +62,36 @@ impl Orch8GrpcService {
         Self {
             storage,
             max_context_bytes,
+            browser_output_max_bytes:
+                orch8_engine::worker_completion::DEFAULT_BROWSER_OUTPUT_MAX_BYTES,
+            circuit_breakers: None,
             shutdown: tokio_util::sync::CancellationToken::new(),
             engine_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             provenance_signer: None,
+        }
+    }
+
+    /// Share worker admission limits and breaker accounting with HTTP.
+    #[must_use]
+    pub fn with_worker_completion_services(
+        mut self,
+        browser_output_max_bytes: usize,
+        circuit_breakers: Option<Arc<orch8_engine::circuit_breaker::CircuitBreakerRegistry>>,
+    ) -> Self {
+        self.browser_output_max_bytes = browser_output_max_bytes;
+        self.circuit_breakers = circuit_breakers;
+        self
+    }
+
+    fn worker_completion_services(
+        &self,
+    ) -> orch8_engine::worker_completion::WorkerCompletionServices<'_> {
+        orch8_engine::worker_completion::WorkerCompletionServices {
+            storage: self.storage.as_ref(),
+            max_context_bytes: self.max_context_bytes,
+            browser_output_max_bytes: self.browser_output_max_bytes,
+            circuit_breakers: self.circuit_breakers.as_deref(),
+            provenance_signer: self.provenance_signer(),
         }
     }
 
@@ -432,10 +461,14 @@ impl Orch8GrpcService {
             )
         })?;
         let capabilities = prepare_runtime_capabilities(json, handlers, expected_runtime_id)?;
-        self.storage
-            .upsert_runtime_capabilities(tenant, &capabilities)
-            .await
-            .map_err(storage_err)?;
+        async {
+            self.storage
+                .continuity()?
+                .upsert_runtime_capabilities(tenant, &capabilities)
+                .await
+        }
+        .await
+        .map_err(storage_err)?;
         Ok(capabilities)
     }
 
@@ -534,12 +567,15 @@ impl Orch8GrpcService {
         if tenant.is_some_and(|tenant| tenant != &instance.tenant_id) {
             return Err(Status::not_found("artifact"));
         }
-        let bytes = self
-            .storage
-            .get_artifact(&open.object_key)
-            .await
-            .map_err(storage_err)?
-            .ok_or_else(|| Status::not_found("artifact"))?;
+        let bytes = async {
+            self.storage
+                .resources()?
+                .get_artifact(&open.object_key)
+                .await
+        }
+        .await
+        .map_err(storage_err)?
+        .ok_or_else(|| Status::not_found("artifact"))?;
         let object_digest = Sha256::digest(&bytes).to_vec();
         if !open.expected_sha256.is_empty() && open.expected_sha256 != object_digest {
             return Err(Status::data_loss(
@@ -698,11 +734,14 @@ impl Orch8GrpcService {
                 // labels, residency, affinity) can reach it; others claim
                 // unplaced work only.
                 let advertised = match (tenant, *runtime_id) {
-                    (Some(tenant), Some(id)) => self
-                        .storage
-                        .get_runtime_capability(tenant, id, chrono::Utc::now())
-                        .await
-                        .map_err(storage_err)?,
+                    (Some(tenant), Some(id)) => async {
+                        self.storage
+                            .continuity()?
+                            .get_runtime_capability(tenant, id, chrono::Utc::now())
+                            .await
+                    }
+                    .await
+                    .map_err(storage_err)?,
                     _ => None,
                 };
                 let (earlier, later) = open.handler_names.split_at(demand_state.next_handler);
@@ -984,6 +1023,21 @@ fn engine_err(error: orch8_engine::error::EngineError) -> Status {
     }
 }
 
+fn worker_command_err(error: orch8_engine::worker_completion::WorkerCommandError) -> Status {
+    use orch8_engine::worker_completion::WorkerCommandError;
+    match error {
+        WorkerCommandError::Storage(error) => storage_err(error),
+        WorkerCommandError::Engine(error) => engine_err(error),
+        WorkerCommandError::NotFound(message) => Status::not_found(message),
+        WorkerCommandError::InvalidArgument(message) => Status::invalid_argument(message),
+        WorkerCommandError::ContextTooLarge(error) => Status::invalid_argument(error.to_string()),
+        error @ WorkerCommandError::BrowserOutputTooLarge { .. } => {
+            Status::resource_exhausted(error.to_string())
+        }
+        other => Status::failed_precondition(other.to_string()),
+    }
+}
+
 async fn get_worker_task_checked(
     storage: &Arc<dyn StorageBackend>,
     caller_tenant: Option<TenantId>,
@@ -1216,6 +1270,7 @@ impl Orch8Service for Orch8GrpcService {
             .create_instance(&instance)
             .await
             .map_err(storage_err)?;
+        orch8_engine::scheduler_wake::notify(&self.storage);
         orch8_storage::externalizing::unescape_literals(&mut instance.context.data);
         Ok(Response::new(proto::InstanceResponse {
             instance_json: to_json_string(&instance)?,
@@ -1264,6 +1319,9 @@ impl Orch8Service for Orch8GrpcService {
             .create_instances_batch(&instances)
             .await
             .map_err(storage_err)?;
+        if created > 0 {
+            orch8_engine::scheduler_wake::notify(&self.storage);
+        }
         Ok(Response::new(proto::CreateInstancesBatchResponse {
             created,
         }))
@@ -1351,15 +1409,17 @@ impl Orch8Service for Orch8GrpcService {
         // Cancel is a request to the scheduler's cancel path (saga
         // compensation + `on_cancel` hooks), never a direct column flip.
         if new_state == InstanceState::Cancelled {
-            return match orch8_storage::lifecycle::request_cancel(self.storage.as_ref(), id)
+            if orch8_storage::lifecycle::request_cancel(self.storage.as_ref(), id)
                 .await
                 .map_err(storage_err)?
+                == orch8_storage::lifecycle::CancelRequest::Terminal
             {
-                orch8_storage::lifecycle::CancelRequest::Terminal => Err(Status::aborted(
+                return Err(Status::aborted(
                     "instance state changed concurrently; re-read and retry",
-                )),
-                _ => Ok(Response::new(proto::Empty {})),
-            };
+                ));
+            }
+            orch8_engine::scheduler_wake::notify(&self.storage);
+            return Ok(Response::new(proto::Empty {}));
         }
         // CAS from the validated state (L3-14): a blind write would apply a
         // transition validated against a stale read (e.g. over a completion).
@@ -1374,6 +1434,7 @@ impl Orch8Service for Orch8GrpcService {
             ));
         }
 
+        orch8_engine::scheduler_wake::notify(&self.storage);
         // If this instance is a SubSequence child and the external transition
         // drove it to a terminal state, wake the parent so its SubSequence
         // node can observe the child's final state on the next tick. Without
@@ -1434,7 +1495,7 @@ impl Orch8Service for Orch8GrpcService {
         &self,
         req: Request<proto::SendSignalRequest>,
     ) -> Result<Response<proto::Empty>, Status> {
-        let signal: orch8_types::signal::Signal = from_json_str(&req.get_ref().signal_json)?;
+        let mut signal: orch8_types::signal::Signal = from_json_str(&req.get_ref().signal_json)?;
         // Cross-validate the top-level `instance_id` field against the one
         // embedded in the signal JSON — a client that fills both with
         // different values would otherwise be silently redirected to the
@@ -1455,10 +1516,14 @@ impl Orch8Service for Orch8GrpcService {
             .map_err(storage_err)?
             .ok_or_else(|| Status::not_found("instance not found"))?;
         enforce_tenant_match(&req, &inst.tenant_id, "instance")?;
+        orch8_engine::durable_await::stamp_response(self.storage.as_ref(), &inst, &mut signal)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
         self.storage
             .enqueue_signal_if_active(&signal)
             .await
             .map_err(storage_err)?;
+        orch8_engine::scheduler_wake::notify(&self.storage);
         Ok(Response::new(proto::Empty {}))
     }
 
@@ -1543,14 +1608,14 @@ impl Orch8Service for Orch8GrpcService {
             )));
         }
 
-        // CAS-claimed retry shared with the HTTP/MCP/batch paths: a racing
-        // retry loses the `Failed → Paused` claim instead of wiping the tree
-        // of the run the winner just started.
+        // Use the same guarded cleanup and restart as the HTTP retry paths.
         match orch8_storage::lifecycle::retry_failed_instance(self.storage.as_ref(), id)
             .await
             .map_err(storage_err)?
         {
-            orch8_storage::lifecycle::RetryOutcome::Retried => {}
+            orch8_storage::lifecycle::RetryOutcome::Retried => {
+                orch8_engine::scheduler_wake::notify(&self.storage);
+            }
             _ => {
                 return Err(Status::aborted(
                     "instance state changed concurrently during retry",
@@ -1599,6 +1664,9 @@ impl Orch8Service for Orch8GrpcService {
                 .await
                 .map_err(storage_err)?
         };
+        if updated > 0 {
+            orch8_engine::scheduler_wake::notify(&self.storage);
+        }
         Ok(Response::new(proto::BulkUpdateStateResponse { updated }))
     }
 
@@ -1618,6 +1686,9 @@ impl Orch8Service for Orch8GrpcService {
             .bulk_reschedule(&filter, offset_secs)
             .await
             .map_err(storage_err)?;
+        if updated > 0 {
+            orch8_engine::scheduler_wake::notify(&self.storage);
+        }
         Ok(Response::new(proto::BulkRescheduleResponse { updated }))
     }
 
@@ -2184,6 +2255,7 @@ impl Orch8Service for Orch8GrpcService {
         &self,
         req: Request<proto::CompleteTaskRequest>,
     ) -> Result<Response<proto::Empty>, Status> {
+        use orch8_engine::worker_completion::{CompleteCommand, WorkerReport};
         let task_id = parse_uuid(&req.get_ref().task_id)?;
         ensure_recorded_reporter(
             &self.storage,
@@ -2193,92 +2265,30 @@ impl Orch8Service for Orch8GrpcService {
             req.get_ref().claim_epoch,
         )
         .await?;
-        let caller_tenant = caller_tenant(&req).cloned();
-        let replay_claim =
-            WorkerClaim::new(req.get_ref().worker_id.clone(), req.get_ref().claim_epoch);
-        // Acceptance is independent of hot history and current workflow ownership.
-        // Replaying an acknowledgement never applies caller-supplied output again.
-        if let Some(receipt) = self
-            .storage
-            .get_worker_accepted_outcome(caller_tenant.as_ref(), task_id, &replay_claim)
-            .await
-            .map_err(storage_err)?
-        {
-            orch8_engine::delegation::integrate_completed_worker_outcome(
-                self.storage.as_ref(),
-                &receipt.tenant_id,
-                task_id,
-                &replay_claim,
-                self.max_context_bytes,
-            )
-            .await
-            .map_err(engine_err)?;
-            return Ok(Response::new(proto::Empty {}));
-        }
-        let (pre_task, pre_instance) =
-            get_worker_task_checked(&self.storage, caller_tenant, task_id).await?;
-        // W3C trace context echoed by the worker (gRPC metadata `traceparent`)
-        // continues the dispatch trace into the completion.
+        let tenant = caller_tenant(&req).cloned();
         let traceparent = req
             .metadata()
             .get("traceparent")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        orch8_engine::trace_context::completion_span(
-            task_id,
-            pre_task.instance_id.into_uuid(),
-            traceparent.as_deref(),
-        )
-        .in_scope(|| tracing::info!(block_id = %pre_task.block_id, "worker completion received"));
         let inner = req.into_inner();
-        let claim = WorkerClaim::new(inner.worker_id.clone(), inner.claim_epoch);
-        ensure_worker_claim(&self.storage, &pre_task, &claim, "complete").await?;
-        let output: serde_json::Value = from_json_str(&inner.output_json)?;
-
-        // Use the same projection as HTTP admission and durable recovery.
-        let projected = orch8_storage::worker_outcome::project_worker_completion_context(
-            self.storage.as_ref(),
-            &pre_instance,
-            &pre_task,
-            &claim,
-            &output,
-        )
-        .await
-        .map_err(storage_err)?;
-        projected
-            .check_size(self.max_context_bytes)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
-
-        // Storage settles the original admitted effect and accepts its result together.
-        let updated = self
-            .storage
-            .complete_worker_task(task_id, &claim, &output)
+        let claim = WorkerClaim::new(inner.worker_id, inner.claim_epoch);
+        let output =
+            from_json_str(&inner.output_json).map_err(|status| status.message().to_owned());
+        let command = CompleteCommand {
+            report: WorkerReport {
+                tenant: tenant.as_ref(),
+                task_id,
+                claim: &claim,
+            },
+            output,
+            logs: &[],
+            bound_browser: false,
+            traceparent: traceparent.as_deref(),
+        };
+        orch8_engine::worker_completion::complete(&self.worker_completion_services(), command)
             .await
-            .map_err(storage_err)?;
-        if !updated {
-            return Err(Status::failed_precondition("worker task lease changed"));
-        }
-        // Which runtime produced the output (audit + provenance chain), the
-        // same record the HTTP completion writes.
-        orch8_engine::provenance::record_worker_output_provenance(
-            self.storage.as_ref(),
-            self.provenance_signer(),
-            &pre_instance.tenant_id,
-            &pre_task,
-            &output,
-        )
-        .await;
-
-        orch8_engine::delegation::integrate_completed_worker_outcome(
-            self.storage.as_ref(),
-            &pre_instance.tenant_id,
-            task_id,
-            &claim,
-            self.max_context_bytes,
-        )
-        .await
-        .map_err(engine_err)?;
-
+            .map_err(worker_command_err)?;
         Ok(Response::new(proto::Empty {}))
     }
 
@@ -2286,12 +2296,8 @@ impl Orch8Service for Orch8GrpcService {
         &self,
         req: Request<proto::FailTaskRequest>,
     ) -> Result<Response<proto::Empty>, Status> {
+        use orch8_engine::worker_completion::{FailCommand, WorkerReport};
         let task_id = parse_uuid(&req.get_ref().task_id)?;
-        if req.get_ref().error_code.as_ref().is_some_and(|code| {
-            code.is_empty() || code.len() > 256 || code.chars().any(char::is_control)
-        }) {
-            return Err(Status::invalid_argument("invalid worker error code"));
-        }
         ensure_recorded_reporter(
             &self.storage,
             &req,
@@ -2300,46 +2306,23 @@ impl Orch8Service for Orch8GrpcService {
             req.get_ref().claim_epoch,
         )
         .await?;
-        let caller_tenant = caller_tenant(&req).cloned();
-        let report_claim =
-            WorkerClaim::new(req.get_ref().worker_id.clone(), req.get_ref().claim_epoch);
-        if let Some(report) = self
-            .storage
-            .get_worker_resolution_outcome(caller_tenant.as_ref(), task_id, Some(&report_claim))
-            .await
-            .map_err(storage_err)?
-            && report.event == orch8_types::worker::WorkerAttemptEventKind::Failed
-        {
-            return Ok(Response::new(proto::Empty {}));
-        }
-        let (pre_task, instance) =
-            get_worker_task_checked(&self.storage, caller_tenant, task_id).await?;
+        let tenant = caller_tenant(&req).cloned();
         let inner = req.into_inner();
-        let claim = WorkerClaim::new(inner.worker_id.clone(), inner.claim_epoch);
-        // Idempotent re-report by the same lease holder (mirrors HTTP).
-        if pre_task.state == WorkerTaskState::Failed
-            && pre_task.worker_id.as_deref() == Some(claim.worker_id.as_str())
-            && pre_task.claim_epoch == claim.claim_epoch
-        {
-            return Ok(Response::new(proto::Empty {}));
-        }
-        ensure_worker_claim(&self.storage, &pre_task, &claim, "fail").await?;
-        // Same fenced single-transaction resolution as HTTP fail, the reaper
-        // and timeouts: receipt `unknown`, then retry policy / fail node.
-        let failed = orch8_engine::worker_lease::fail_worker_task_with_error(
-            self.storage.as_ref(),
-            &instance,
-            &pre_task,
-            &claim,
-            &inner.message,
-            inner.retryable,
-            inner.error_code.as_deref(),
-        )
-        .await
-        .map_err(engine_err)?;
-        if !failed {
-            return Err(Status::failed_precondition("worker task lease changed"));
-        }
+        let claim = WorkerClaim::new(inner.worker_id, inner.claim_epoch);
+        let command = FailCommand {
+            report: WorkerReport {
+                tenant: tenant.as_ref(),
+                task_id,
+                claim: &claim,
+            },
+            message: &inner.message,
+            retryable: inner.retryable,
+            error_code: inner.error_code.as_deref(),
+            logs: &[],
+        };
+        orch8_engine::worker_completion::fail(&self.worker_completion_services(), command)
+            .await
+            .map_err(worker_command_err)?;
         Ok(Response::new(proto::Empty {}))
     }
 
@@ -2428,8 +2411,7 @@ impl Orch8Service for Orch8GrpcService {
             created_at: now,
             updated_at: now,
         };
-        self.storage
-            .create_resource_pool(&pool)
+        async { self.storage.resources()?.create_resource_pool(&pool).await }
             .await
             .map_err(storage_err)?;
         Ok(Response::new(proto::PoolResponse {
@@ -2442,9 +2424,7 @@ impl Orch8Service for Orch8GrpcService {
         req: Request<proto::GetPoolRequest>,
     ) -> Result<Response<proto::PoolResponse>, Status> {
         let id = parse_uuid(&req.get_ref().id)?;
-        let pool = self
-            .storage
-            .get_resource_pool(id)
+        let pool = async { self.storage.resources()?.get_resource_pool(id).await }
             .await
             .map_err(storage_err)?
             .ok_or_else(|| Status::not_found("pool not found"))?;
@@ -2461,11 +2441,14 @@ impl Orch8Service for Orch8GrpcService {
         let body_tenant = TenantId::unchecked(req.get_ref().tenant_id.clone());
         // Caller-tenant override: tenant-scoped clients see only their pools.
         let tenant_id = scoped_tenant_id(&req, Some(&body_tenant)).unwrap_or(body_tenant);
-        let pools = self
-            .storage
-            .list_resource_pools(&tenant_id)
-            .await
-            .map_err(storage_err)?;
+        let pools = async {
+            self.storage
+                .resources()?
+                .list_resource_pools(&tenant_id)
+                .await
+        }
+        .await
+        .map_err(storage_err)?;
         let json: Result<Vec<_>, _> = pools.iter().map(|p| to_json_string(p)).collect();
         Ok(Response::new(proto::ListPoolsResponse {
             pools_json: json?,
@@ -2477,15 +2460,12 @@ impl Orch8Service for Orch8GrpcService {
         req: Request<proto::DeletePoolRequest>,
     ) -> Result<Response<proto::Empty>, Status> {
         let id = parse_uuid(&req.get_ref().id)?;
-        let pool = self
-            .storage
-            .get_resource_pool(id)
+        let pool = async { self.storage.resources()?.get_resource_pool(id).await }
             .await
             .map_err(storage_err)?
             .ok_or_else(|| Status::not_found("pool not found"))?;
         enforce_tenant_match(&req, &pool.tenant_id, "pool")?;
-        self.storage
-            .delete_resource_pool(id)
+        async { self.storage.resources()?.delete_resource_pool(id).await }
             .await
             .map_err(storage_err)?;
         Ok(Response::new(proto::Empty {}))
@@ -2498,9 +2478,7 @@ impl Orch8Service for Orch8GrpcService {
         let pool_id = parse_uuid(&req.get_ref().pool_id)?;
         // Resources inherit tenancy from the pool — tenant-check the pool
         // before allowing a write to it.
-        let pool = self
-            .storage
-            .get_resource_pool(pool_id)
+        let pool = async { self.storage.resources()?.get_resource_pool(pool_id).await }
             .await
             .map_err(storage_err)?
             .ok_or_else(|| Status::not_found("pool not found"))?;
@@ -2551,8 +2529,7 @@ impl Orch8Service for Orch8GrpcService {
             warmup_start_cap: r.warmup_start_cap,
             created_at: chrono::Utc::now(),
         };
-        self.storage
-            .add_pool_resource(&resource)
+        async { self.storage.resources()?.add_pool_resource(&resource).await }
             .await
             .map_err(storage_err)?;
         Ok(Response::new(proto::ResourceResponse {
@@ -2565,16 +2542,12 @@ impl Orch8Service for Orch8GrpcService {
         req: Request<proto::ListResourcesRequest>,
     ) -> Result<Response<proto::ListResourcesResponse>, Status> {
         let pool_id = parse_uuid(&req.get_ref().pool_id)?;
-        let pool = self
-            .storage
-            .get_resource_pool(pool_id)
+        let pool = async { self.storage.resources()?.get_resource_pool(pool_id).await }
             .await
             .map_err(storage_err)?
             .ok_or_else(|| Status::not_found("pool not found"))?;
         enforce_tenant_match(&req, &pool.tenant_id, "pool")?;
-        let resources = self
-            .storage
-            .list_pool_resources(pool_id)
+        let resources = async { self.storage.resources()?.list_pool_resources(pool_id).await }
             .await
             .map_err(storage_err)?;
         let json: Result<Vec<_>, _> = resources.iter().map(|r| to_json_string(r)).collect();
@@ -2590,9 +2563,7 @@ impl Orch8Service for Orch8GrpcService {
         let pool_id = parse_uuid(&req.get_ref().pool_id)?;
         let resource_id = parse_uuid(&req.get_ref().resource_id)?;
         // Gate pool-membership writes on tenant ownership of the pool.
-        let pool = self
-            .storage
-            .get_resource_pool(pool_id)
+        let pool = async { self.storage.resources()?.get_resource_pool(pool_id).await }
             .await
             .map_err(storage_err)?
             .ok_or_else(|| Status::not_found("pool not found"))?;
@@ -2611,9 +2582,7 @@ impl Orch8Service for Orch8GrpcService {
         }
 
         let upd: UpdateReq = from_json_str(&inner.update_json)?;
-        let resources = self
-            .storage
-            .list_pool_resources(pool_id)
+        let resources = async { self.storage.resources()?.list_pool_resources(pool_id).await }
             .await
             .map_err(storage_err)?;
         let mut resource = resources
@@ -2647,10 +2616,14 @@ impl Orch8Service for Orch8GrpcService {
             resource.warmup_start_cap = warmup_start_cap;
         }
 
-        self.storage
-            .update_pool_resource(&resource)
-            .await
-            .map_err(storage_err)?;
+        async {
+            self.storage
+                .resources()?
+                .update_pool_resource(&resource)
+                .await
+        }
+        .await
+        .map_err(storage_err)?;
         Ok(Response::new(proto::ResourceResponse {
             resource_json: to_json_string(&resource)?,
         }))
@@ -2666,25 +2639,25 @@ impl Orch8Service for Orch8GrpcService {
         // the resource actually lives in that pool — otherwise a
         // tenant-scoped client could delete a foreign-tenant resource by
         // pointing a pool they own at it.
-        let pool = self
-            .storage
-            .get_resource_pool(pool_id)
+        let pool = async { self.storage.resources()?.get_resource_pool(pool_id).await }
             .await
             .map_err(storage_err)?
             .ok_or_else(|| Status::not_found("pool not found"))?;
         enforce_tenant_match(&req, &pool.tenant_id, "pool")?;
-        let resources = self
-            .storage
-            .list_pool_resources(pool_id)
+        let resources = async { self.storage.resources()?.list_pool_resources(pool_id).await }
             .await
             .map_err(storage_err)?;
         if !resources.iter().any(|r| r.id == resource_id) {
             return Err(Status::not_found("resource not found"));
         }
-        self.storage
-            .delete_pool_resource(resource_id)
-            .await
-            .map_err(storage_err)?;
+        async {
+            self.storage
+                .resources()?
+                .delete_pool_resource(resource_id)
+                .await
+        }
+        .await
+        .map_err(storage_err)?;
         Ok(Response::new(proto::Empty {}))
     }
 }

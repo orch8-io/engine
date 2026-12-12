@@ -4,7 +4,8 @@ use orch8_api::test_harness::{
     TestServer, spawn_test_server, spawn_test_server_with_artifacts,
     spawn_test_server_with_context_limit,
 };
-use orch8_storage::{AdminStore, ResourceStore};
+use orch8_storage::AdminStore;
+use orch8_storage::OptionalCapabilities as _;
 use orch8_types::audit::AuditLogEntry;
 use orch8_types::ids::{InstanceId, TenantId};
 use reqwest::{Client, StatusCode};
@@ -252,20 +253,28 @@ async fn shared_wasm_upload_requires_the_digest_and_the_owning_tenant() {
         let result: Value = uploaded.json().await.unwrap();
         assert_eq!(result["source"], format!("wasm-artifact:sha256:{hash}"));
     }
-    let stored = server
-        .storage
-        .get_shared_wasm_module("publisher", &digest, 64)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.as_ref(), wasm);
-    assert!(
+    let stored = async {
         server
             .storage
-            .get_shared_wasm_module("neighbor", &digest, 64)
+            .resources()?
+            .get_shared_wasm_module("publisher", &digest, 64)
             .await
-            .unwrap()
-            .is_none()
+    }
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stored.as_ref(), wasm);
+    assert!(
+        async {
+            server
+                .storage
+                .resources()?
+                .get_shared_wasm_module("neighbor", &digest, 64)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
 }
 

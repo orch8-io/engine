@@ -1,9 +1,7 @@
 use chrono::{Duration, Utc};
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::sqlite::SqliteStorage;
-use orch8_storage::{
-    ContinuityStore, InstanceStore, InvariantStore, LiveMigrationTransition, ResourceStore,
-    SequenceStore,
-};
+use orch8_storage::{InstanceStore, LiveMigrationTransition, SequenceStore};
 use orch8_types::checkpoint::Checkpoint;
 use orch8_types::context::ExecutionContext;
 use orch8_types::continuity::{
@@ -39,39 +37,61 @@ async fn external_capsule_import_is_idempotent_and_instance_bound() {
     let capsule_id = CapsuleId::new();
     let runtime_id = RuntimeId::new();
     let first_instance = InstanceId::new();
-    let bound = storage
-        .record_external_capsule_import(&tenant, capsule_id, runtime_id, first_instance, Utc::now())
-        .await
-        .unwrap();
+    let bound = async {
+        storage
+            .continuity()?
+            .record_external_capsule_import(
+                &tenant,
+                capsule_id,
+                runtime_id,
+                first_instance,
+                Utc::now(),
+            )
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(bound, first_instance);
     assert!(
-        storage
-            .is_capsule_import_instance(&tenant, capsule_id, runtime_id, first_instance)
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .is_capsule_import_instance(&tenant, capsule_id, runtime_id, first_instance)
+                .await
+        }
+        .await
+        .unwrap()
     );
 
-    let retry_with_another_instance = storage
-        .record_external_capsule_import(
-            &tenant,
-            capsule_id,
-            runtime_id,
-            InstanceId::new(),
-            Utc::now(),
-        )
-        .await
-        .unwrap();
+    let retry_with_another_instance = async {
+        storage
+            .continuity()?
+            .record_external_capsule_import(
+                &tenant,
+                capsule_id,
+                runtime_id,
+                InstanceId::new(),
+                Utc::now(),
+            )
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(retry_with_another_instance, first_instance);
 
-    let collision = storage
-        .record_external_capsule_import(
-            &tenant,
-            CapsuleId::new(),
-            runtime_id,
-            first_instance,
-            Utc::now(),
-        )
-        .await;
+    let collision = async {
+        storage
+            .continuity()?
+            .record_external_capsule_import(
+                &tenant,
+                CapsuleId::new(),
+                runtime_id,
+                first_instance,
+                Utc::now(),
+            )
+            .await
+    }
+    .await;
     assert!(matches!(collision, Err(StorageError::Conflict(_))));
 }
 
@@ -87,19 +107,25 @@ fn continuity_stream(tenant_id: TenantId, now: chrono::DateTime<Utc>) -> Continu
 }
 
 async fn seed_continuity_stream(storage: &SqliteStorage, stream: &ContinuityStream) {
-    storage
-        .create_continuity_execution(&ContinuityExecution {
-            continuity_id: stream.continuity_id,
-            tenant_id: stream.tenant_id.clone(),
-            current_instance_id: InstanceId::new(),
-            owner_runtime_id: RuntimeId::new(),
-            epoch: stream.epoch,
-            state: OwnershipState::Owned,
-            updated_at: stream.created_at,
-        })
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&ContinuityExecution {
+                continuity_id: stream.continuity_id,
+                tenant_id: stream.tenant_id.clone(),
+                current_instance_id: InstanceId::new(),
+                owner_runtime_id: RuntimeId::new(),
+                epoch: stream.epoch,
+                state: OwnershipState::Owned,
+                updated_at: stream.created_at,
+            })
+            .await
+    }
+    .await
+    .unwrap();
+    async { storage.continuity()?.create_continuity_stream(stream).await }
         .await
         .unwrap();
-    storage.create_continuity_stream(stream).await.unwrap();
 }
 
 #[tokio::test]
@@ -110,27 +136,48 @@ async fn continuity_stream_round_trip_is_tenant_scoped() {
     seed_continuity_stream(&storage, &stream).await;
 
     assert_eq!(
-        storage
-            .get_continuity_stream(&stream.tenant_id, stream.stream_id)
-            .await
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .get_continuity_stream(&stream.tenant_id, stream.stream_id)
+                .await
+        }
+        .await
+        .unwrap(),
         Some(stream.clone())
     );
     assert_eq!(
-        storage
-            .get_continuity_stream(&tenant("tenant-b"), stream.stream_id)
-            .await
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .get_continuity_stream(&tenant("tenant-b"), stream.stream_id)
+                .await
+        }
+        .await
+        .unwrap(),
         None
     );
     assert_eq!(
-        storage
-            .get_continuity_stream(&stream.tenant_id, StreamId::new())
-            .await
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .get_continuity_stream(&stream.tenant_id, StreamId::new())
+                .await
+        }
+        .await
+        .unwrap(),
         None
     );
-    assert!(storage.create_continuity_stream(&stream).await.is_err());
+    assert!(
+        async {
+            storage
+                .continuity()?
+                .create_continuity_stream(&stream)
+                .await
+        }
+        .await
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -152,9 +199,13 @@ async fn continuity_stream_schema_rejects_negative_epoch_and_reader_rejects_bad_
         .await
         .unwrap();
     assert!(matches!(
-        storage
-            .get_continuity_stream(&stream.tenant_id, stream.stream_id)
-            .await,
+        async {
+            storage
+                .continuity()?
+                .get_continuity_stream(&stream.tenant_id, stream.stream_id)
+                .await
+        }
+        .await,
         Err(orch8_types::error::StorageError::Query(_))
     ));
 
@@ -167,9 +218,13 @@ async fn continuity_stream_schema_rejects_negative_epoch_and_reader_rejects_bad_
     .await
     .unwrap();
     assert!(matches!(
-        storage
-            .get_continuity_stream(&stream.tenant_id, stream.stream_id)
-            .await,
+        async {
+            storage
+                .continuity()?
+                .get_continuity_stream(&stream.tenant_id, stream.stream_id)
+                .await
+        }
+        .await,
         Err(orch8_types::error::StorageError::Query(_))
     ));
 }
@@ -180,18 +235,22 @@ async fn federation_receipts_admit_one_concurrent_delivery() {
     let tenant_id = tenant("tenant-federation-receipt");
     let continuity_id = ContinuityId::new();
     let now = Utc::now();
-    storage
-        .create_continuity_execution(&ContinuityExecution {
-            continuity_id,
-            tenant_id: tenant_id.clone(),
-            current_instance_id: InstanceId::new(),
-            owner_runtime_id: RuntimeId::new(),
-            epoch: ExecutionEpoch::initial(),
-            state: OwnershipState::Owned,
-            updated_at: now,
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&ContinuityExecution {
+                continuity_id,
+                tenant_id: tenant_id.clone(),
+                current_instance_id: InstanceId::new(),
+                owner_runtime_id: RuntimeId::new(),
+                epoch: ExecutionEpoch::initial(),
+                state: OwnershipState::Owned,
+                updated_at: now,
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let envelope = FederationEnvelope {
         id: FederationMessageId::new(),
         peer_id: FederationPeerId::new(),
@@ -210,19 +269,27 @@ async fn federation_receipts_admit_one_concurrent_delivery() {
         let envelope = envelope.clone();
         let digest = digest.clone();
         tokio::spawn(async move {
-            storage
-                .accept_federation_message(&envelope, &digest, now)
-                .await
-                .unwrap()
+            async {
+                storage
+                    .continuity()?
+                    .accept_federation_message(&envelope, &digest, now)
+                    .await
+            }
+            .await
+            .unwrap()
         })
     };
     let right = {
         let storage = std::sync::Arc::clone(&storage);
         tokio::spawn(async move {
-            storage
-                .accept_federation_message(&envelope, &digest, now)
-                .await
-                .unwrap()
+            async {
+                storage
+                    .continuity()?
+                    .accept_federation_message(&envelope, &digest, now)
+                    .await
+            }
+            .await
+            .unwrap()
         })
     };
     let accepted = [left.await.unwrap(), right.await.unwrap()];
@@ -232,11 +299,12 @@ async fn federation_receipts_admit_one_concurrent_delivery() {
 #[tokio::test]
 async fn compensation_runs_are_durable_and_version_cas_protected() {
     let storage = SqliteStorage::in_memory().await.unwrap();
+    let continuity = storage.continuity().unwrap();
     let tenant_id = tenant("tenant-compensation");
     let continuity_id = ContinuityId::new();
     let instance_id = InstanceId::new();
     let now = Utc::now();
-    storage
+    continuity
         .create_continuity_execution(&ContinuityExecution {
             continuity_id,
             tenant_id: tenant_id.clone(),
@@ -278,9 +346,9 @@ async fn compensation_runs_are_durable_and_version_cas_protected() {
         updated_at: now,
         completed_at: None,
     };
-    assert!(storage.create_compensation_run(&run).await.unwrap());
+    assert!(continuity.create_compensation_run(&run).await.unwrap());
     assert_eq!(
-        storage
+        continuity
             .get_compensation_run(&tenant_id, run.id)
             .await
             .unwrap()
@@ -293,7 +361,7 @@ async fn compensation_runs_are_durable_and_version_cas_protected() {
     let mut duplicate_active = run.clone();
     duplicate_active.id = CompensationRunId::new();
     assert!(
-        !storage
+        !continuity
             .create_compensation_run(&duplicate_active)
             .await
             .unwrap(),
@@ -305,13 +373,13 @@ async fn compensation_runs_are_durable_and_version_cas_protected() {
     claimed.steps[0].state = CompensationStepState::Claimed;
     claimed.steps[0].lease_owner = Some("worker-a".into());
     assert!(
-        storage
+        continuity
             .cas_compensation_run(&tenant_id, 0, &claimed)
             .await
             .unwrap()
     );
     assert!(
-        !storage
+        !continuity
             .cas_compensation_run(&tenant_id, 0, &claimed)
             .await
             .unwrap(),
@@ -346,25 +414,37 @@ async fn stale_runtime_heartbeat_cannot_replace_newer_capabilities() {
         observed_at: now,
         expires_at: now + Duration::minutes(2),
     };
-    storage
-        .upsert_runtime_capabilities(&tenant, &current)
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .upsert_runtime_capabilities(&tenant, &current)
+            .await
+    }
+    .await
+    .unwrap();
 
     let mut stale = current.clone();
     stale.handlers = vec!["stale".into()];
     stale.observed_at = now - Duration::seconds(1);
     stale.expires_at = now + Duration::minutes(4);
-    storage
-        .upsert_runtime_capabilities(&tenant, &stale)
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .upsert_runtime_capabilities(&tenant, &stale)
+            .await
+    }
+    .await
+    .unwrap();
 
     assert_eq!(
-        storage
-            .list_runtime_capabilities(&tenant, now, 10)
-            .await
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .list_runtime_capabilities(&tenant, now, 10)
+                .await
+        }
+        .await
+        .unwrap(),
         [current]
     );
 }
@@ -372,6 +452,7 @@ async fn stale_runtime_heartbeat_cannot_replace_newer_capabilities() {
 #[tokio::test]
 async fn ownership_cas_allows_only_one_epoch_winner() {
     let storage = SqliteStorage::in_memory().await.unwrap();
+    let continuity = storage.continuity().unwrap();
     let tenant = tenant("tenant-a");
     let continuity_id = ContinuityId::new();
     let source = RuntimeId::new();
@@ -385,18 +466,18 @@ async fn ownership_cas_allows_only_one_epoch_winner() {
         state: OwnershipState::Owned,
         updated_at: now,
     };
-    storage
+    continuity
         .create_continuity_execution(&execution)
         .await
         .unwrap();
     assert_eq!(
-        storage
+        continuity
             .get_continuity_execution_by_instance(&tenant, execution.current_instance_id)
             .await
             .unwrap(),
         Some(execution.clone())
     );
-    let initial_locations = storage
+    let initial_locations = continuity
         .list_continuity_locations(&tenant, continuity_id, 10)
         .await
         .unwrap();
@@ -411,19 +492,19 @@ async fn ownership_cas_allows_only_one_epoch_winner() {
     next.updated_at = now + Duration::seconds(1);
 
     assert!(
-        storage
-            .cas_continuity_owner(&tenant, continuity_id, execution.epoch, source, &next,)
+        continuity
+            .cas_continuity_owner(&tenant, continuity_id, execution.epoch, source, &next)
             .await
             .unwrap()
     );
     assert!(
-        !storage
-            .cas_continuity_owner(&tenant, continuity_id, execution.epoch, source, &next,)
+        !continuity
+            .cas_continuity_owner(&tenant, continuity_id, execution.epoch, source, &next)
             .await
             .unwrap(),
         "stale owners must not win a second claim"
     );
-    let locations = storage
+    let locations = continuity
         .list_continuity_locations(&tenant, continuity_id, 10)
         .await
         .unwrap();
@@ -433,15 +514,15 @@ async fn ownership_cas_allows_only_one_epoch_winner() {
     assert_eq!(locations[1].instance_id, next.current_instance_id);
     assert!(locations[1].handoff_id.is_none());
     assert!(
-        storage
-            .list_continuity_locations(&TenantId::new("tenant-b").unwrap(), continuity_id, 10,)
+        continuity
+            .list_continuity_locations(&TenantId::new("tenant-b").unwrap(), continuity_id, 10)
             .await
             .unwrap()
             .is_empty(),
         "location history must be tenant scoped"
     );
     assert!(
-        storage
+        continuity
             .get_continuity_execution(&TenantId::new("tenant-b").unwrap(), continuity_id)
             .await
             .unwrap()
@@ -458,18 +539,22 @@ async fn effect_state_cas_and_provenance_are_durable() {
     let runtime = RuntimeId::new();
     let instance = InstanceId::new();
     let now = Utc::now();
-    storage
-        .create_continuity_execution(&ContinuityExecution {
-            continuity_id,
-            tenant_id: tenant.clone(),
-            current_instance_id: instance,
-            owner_runtime_id: runtime,
-            epoch: ExecutionEpoch::initial(),
-            state: OwnershipState::Owned,
-            updated_at: now,
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&ContinuityExecution {
+                continuity_id,
+                tenant_id: tenant.clone(),
+                current_instance_id: instance,
+                owner_runtime_id: runtime,
+                epoch: ExecutionEpoch::initial(),
+                state: OwnershipState::Owned,
+                updated_at: now,
+            })
+            .await
+    }
+    .await
+    .unwrap();
 
     let receipt = EffectReceipt {
         id: EffectId::new(),
@@ -488,11 +573,20 @@ async fn effect_state_cas_and_provenance_are_durable() {
         created_at: now,
         updated_at: now,
     };
-    storage.create_effect_receipt(&receipt).await.unwrap();
+    async { storage.continuity()?.create_effect_receipt(&receipt).await }
+        .await
+        .unwrap();
     let mut duplicate = receipt.clone();
     duplicate.destination_fingerprint = "different".into();
     assert_eq!(
-        storage.ensure_effect_receipt(&duplicate).await.unwrap(),
+        async {
+            storage
+                .continuity()?
+                .ensure_effect_receipt(&duplicate)
+                .await
+        }
+        .await
+        .unwrap(),
         receipt,
         "ensure must return the first durable receipt rather than overwrite evidence"
     );
@@ -501,16 +595,24 @@ async fn effect_state_cas_and_provenance_are_durable() {
         .transition(EffectState::Unknown, now + Duration::seconds(1))
         .unwrap();
     assert!(
-        storage
-            .cas_effect_receipt(&tenant, receipt.id, EffectState::Dispatched, &unknown)
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .cas_effect_receipt(&tenant, receipt.id, EffectState::Dispatched, &unknown)
+                .await
+        }
+        .await
+        .unwrap()
     );
     assert!(
-        !storage
-            .cas_effect_receipt(&tenant, receipt.id, EffectState::Dispatched, &unknown)
-            .await
-            .unwrap()
+        !async {
+            storage
+                .continuity()?
+                .cas_effect_receipt(&tenant, receipt.id, EffectState::Dispatched, &unknown)
+                .await
+        }
+        .await
+        .unwrap()
     );
 
     assert_provenance_chain_is_structural_and_fork_safe(&storage, &tenant, continuity_id, now)
@@ -537,12 +639,16 @@ async fn assert_provenance_chain_is_structural_and_fork_safe(
         signature: None,
         created_at: now,
     };
-    storage.append_provenance(&provenance).await.unwrap();
+    async { storage.continuity()?.append_provenance(&provenance).await }
+        .await
+        .unwrap();
     let mut fork = provenance.clone();
     fork.id = uuid::Uuid::now_v7();
     fork.entry_sha256 = "d".repeat(64);
     assert!(
-        storage.append_provenance(&fork).await.is_err(),
+        async { storage.continuity()?.append_provenance(&fork).await }
+            .await
+            .is_err(),
         "one predecessor must not admit two chain children"
     );
     let follower = ProvenanceEntry {
@@ -552,19 +658,29 @@ async fn assert_provenance_chain_is_structural_and_fork_safe(
         created_at: now - Duration::days(1),
         ..provenance.clone()
     };
-    storage.append_provenance(&follower).await.unwrap();
+    async { storage.continuity()?.append_provenance(&follower).await }
+        .await
+        .unwrap();
     assert_eq!(
-        storage
-            .get_provenance_head(tenant, continuity_id)
-            .await
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .get_provenance_head(tenant, continuity_id)
+                .await
+        }
+        .await
+        .unwrap(),
         Some(follower.clone())
     );
     assert_eq!(
-        storage
-            .list_provenance(tenant, continuity_id, 10)
-            .await
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .list_provenance(tenant, continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap(),
         [provenance, follower]
     );
 }
@@ -587,23 +703,38 @@ async fn incident_reproductions_are_durable_and_tenant_scoped() {
         suggested_remediation: vec!["verify provider health".into()],
         created_at: Utc::now(),
     };
-    storage.save_incident_reproduction(&record).await.unwrap();
-    let listed = storage
-        .list_incident_reproductions(&tenant, &record.fingerprint, 10)
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .save_incident_reproduction(&record)
+            .await
+    }
+    .await
+    .unwrap();
+    let listed = async {
+        storage
+            .continuity()?
+            .list_incident_reproductions(&tenant, &record.fingerprint, 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, record.id);
     assert!(
-        storage
-            .list_incident_reproductions(
-                &TenantId::new("tenant-incident-other").unwrap(),
-                &record.fingerprint,
-                10,
-            )
-            .await
-            .unwrap()
-            .is_empty()
+        async {
+            storage
+                .continuity()?
+                .list_incident_reproductions(
+                    &TenantId::new("tenant-incident-other").unwrap(),
+                    &record.fingerprint,
+                    10,
+                )
+                .await
+        }
+        .await
+        .unwrap()
+        .is_empty()
     );
 }
 
@@ -614,18 +745,22 @@ async fn guarded_effect_dispatch_has_one_concurrent_winner() {
     let continuity_id = ContinuityId::new();
     let instance = InstanceId::new();
     let now = Utc::now();
-    storage
-        .create_continuity_execution(&ContinuityExecution {
-            continuity_id,
-            tenant_id: tenant.clone(),
-            current_instance_id: instance,
-            owner_runtime_id: RuntimeId::new(),
-            epoch: ExecutionEpoch::initial(),
-            state: OwnershipState::Owned,
-            updated_at: now,
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&ContinuityExecution {
+                continuity_id,
+                tenant_id: tenant.clone(),
+                current_instance_id: instance,
+                owner_runtime_id: RuntimeId::new(),
+                epoch: ExecutionEpoch::initial(),
+                state: OwnershipState::Owned,
+                updated_at: now,
+            })
+            .await
+    }
+    .await
+    .unwrap();
 
     let prepared = |block: &str, created_at| EffectReceipt {
         id: EffectId::new(),
@@ -646,8 +781,12 @@ async fn guarded_effect_dispatch_has_one_concurrent_winner() {
     };
     let first = prepared("charge-a", now);
     let second = prepared("charge-b", now + Duration::milliseconds(1));
-    storage.create_effect_receipt(&first).await.unwrap();
-    storage.create_effect_receipt(&second).await.unwrap();
+    async { storage.continuity()?.create_effect_receipt(&first).await }
+        .await
+        .unwrap();
+    async { storage.continuity()?.create_effect_receipt(&second).await }
+        .await
+        .unwrap();
 
     let mut first_dispatch = first.clone();
     first_dispatch
@@ -658,16 +797,30 @@ async fn guarded_effect_dispatch_has_one_concurrent_winner() {
         .transition(EffectState::Dispatched, now + Duration::seconds(1))
         .unwrap();
     let (first_outcome, second_outcome) = tokio::join!(
-        storage.dispatch_effect_receipt_at_most_once(&tenant, &first_dispatch),
-        storage.dispatch_effect_receipt_at_most_once(&tenant, &second_dispatch),
+        async {
+            storage
+                .continuity()?
+                .dispatch_effect_receipt_at_most_once(&tenant, &first_dispatch)
+                .await
+        },
+        async {
+            storage
+                .continuity()?
+                .dispatch_effect_receipt_at_most_once(&tenant, &second_dispatch)
+                .await
+        },
     );
 
     assert_eq!(first_outcome.unwrap(), EffectDispatchOutcome::Dispatched);
     assert_eq!(second_outcome.unwrap(), EffectDispatchOutcome::Duplicate);
-    let receipts = storage
-        .list_effect_receipts(&tenant, continuity_id, 10)
-        .await
-        .unwrap();
+    let receipts = async {
+        storage
+            .continuity()?
+            .list_effect_receipts(&tenant, continuity_id, 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(
         receipts
             .iter()
@@ -691,18 +844,22 @@ async fn what_if_summaries_are_durable_and_tenant_scoped() {
     let continuity_id = ContinuityId::new();
     let instance_id = InstanceId::new();
     let now = Utc::now();
-    storage
-        .create_continuity_execution(&ContinuityExecution {
-            continuity_id,
-            tenant_id: tenant_id.clone(),
-            current_instance_id: instance_id,
-            owner_runtime_id: RuntimeId::new(),
-            epoch: ExecutionEpoch::initial(),
-            state: OwnershipState::Owned,
-            updated_at: now,
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&ContinuityExecution {
+                continuity_id,
+                tenant_id: tenant_id.clone(),
+                current_instance_id: instance_id,
+                owner_runtime_id: RuntimeId::new(),
+                epoch: ExecutionEpoch::initial(),
+                state: OwnershipState::Owned,
+                updated_at: now,
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let run = WhatIfRunRecord {
         scenario: WhatIfScenario {
             id: ScenarioId::new(),
@@ -733,21 +890,31 @@ async fn what_if_summaries_are_durable_and_tenant_scoped() {
         summary: serde_json::json!({"cost_delta": 42}),
         created_at: now,
     };
-    storage.save_what_if_run(&run).await.unwrap();
+    async { storage.invariants()?.save_what_if_run(&run).await }
+        .await
+        .unwrap();
 
     assert_eq!(
-        storage
-            .list_what_if_runs(&tenant_id, continuity_id, 10)
-            .await
-            .unwrap(),
+        async {
+            storage
+                .invariants()?
+                .list_what_if_runs(&tenant_id, continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap(),
         [run]
     );
     assert!(
-        storage
-            .list_what_if_runs(&tenant("tenant-other"), continuity_id, 10)
-            .await
-            .unwrap()
-            .is_empty()
+        async {
+            storage
+                .invariants()?
+                .list_what_if_runs(&tenant("tenant-other"), continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_empty()
     );
 }
 
@@ -808,10 +975,14 @@ async fn live_migration_transition_atomically_advances_and_rolls_back() {
         state: OwnershipState::Owned,
         updated_at: now,
     };
-    storage
-        .create_continuity_execution(&execution)
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&execution)
+            .await
+    }
+    .await
+    .unwrap();
     let source_checkpoint = Checkpoint {
         id: uuid::Uuid::now_v7(),
         instance_id,
@@ -844,8 +1015,17 @@ async fn live_migration_transition_atomically_advances_and_rolls_back() {
         applied_at: None,
         rolled_back_at: None,
     };
-    storage.save_checkpoint(&source_checkpoint).await.unwrap();
-    storage.save_live_migration(&record).await.unwrap();
+    async {
+        storage
+            .resources()?
+            .save_checkpoint(&source_checkpoint)
+            .await
+    }
+    .await
+    .unwrap();
+    async { storage.continuity()?.save_live_migration(&record).await }
+        .await
+        .unwrap();
     let mut applied_execution = execution.clone();
     applied_execution.epoch = execution.epoch.checked_next().unwrap();
     applied_execution.updated_at = now + Duration::seconds(1);
@@ -856,8 +1036,9 @@ async fn live_migration_transition_atomically_advances_and_rolls_back() {
     let mut target_context = source_context.clone();
     target_context.data["migrated"] = serde_json::json!(true);
     assert!(
-        storage
-            .commit_live_migration_transition(LiveMigrationTransition {
+        async {
+            storage
+            .continuity()?.commit_live_migration_transition(LiveMigrationTransition {
                 tenant_id: &tenant_id,
                 expected_record: &record,
                 next_record: &applied_record,
@@ -885,9 +1066,10 @@ async fn live_migration_transition_atomically_advances_and_rolls_back() {
                     created_at: applied_execution.updated_at,
                 },
                 forbid_effects_epoch: None,
-            })
-            .await
-            .unwrap()
+            }).await
+        }
+        .await
+        .unwrap()
     );
     let applied_instance = storage.get_instance(instance_id).await.unwrap().unwrap();
     assert_eq!(applied_instance.sequence_id, target_sequence);
@@ -917,45 +1099,58 @@ async fn live_migration_transition_atomically_advances_and_rolls_back() {
         created_at: applied_execution.updated_at,
         updated_at: applied_execution.updated_at,
     };
-    storage.create_effect_receipt(&target_effect).await.unwrap();
-    assert!(
-        !storage
-            .commit_live_migration_transition(LiveMigrationTransition {
-                tenant_id: &tenant_id,
-                expected_record: &applied_record,
-                next_record: &rolled_record,
-                expected_execution: &applied_execution,
-                next_execution: &rolled_execution,
-                expected_instance_state: InstanceState::Paused,
-                expected_target_sequence: &source_def,
-                expected_instance_updated_at: applied_execution.updated_at,
-                expected_source_fingerprint: &local_transition_fingerprint(
-                    &storage,
-                    &applied_execution,
-                    record.plan.id,
-                    applied_execution.updated_at
-                )
-                .await,
-                expected_checkpoint_id: storage
-                    .get_latest_checkpoint(instance_id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .id,
-                next_instance_state: InstanceState::Waiting,
-                next_fire_at: None,
-                next_sequence_id: source_sequence,
-                next_context: &source_context,
-                checkpoint: &Checkpoint {
-                    id: uuid::Uuid::now_v7(),
-                    instance_id,
-                    checkpoint_data: source_checkpoint.checkpoint_data.clone(),
-                    created_at: rolled_execution.updated_at,
-                },
-                forbid_effects_epoch: Some(applied_execution.epoch),
-            })
+    async {
+        storage
+            .continuity()?
+            .create_effect_receipt(&target_effect)
             .await
-            .unwrap(),
+    }
+    .await
+    .unwrap();
+    assert!(
+        !async {
+            storage
+                .continuity()?
+                .commit_live_migration_transition(LiveMigrationTransition {
+                    tenant_id: &tenant_id,
+                    expected_record: &applied_record,
+                    next_record: &rolled_record,
+                    expected_execution: &applied_execution,
+                    next_execution: &rolled_execution,
+                    expected_instance_state: InstanceState::Paused,
+                    expected_target_sequence: &source_def,
+                    expected_instance_updated_at: applied_execution.updated_at,
+                    expected_source_fingerprint: &local_transition_fingerprint(
+                        &storage,
+                        &applied_execution,
+                        record.plan.id,
+                        applied_execution.updated_at,
+                    )
+                    .await,
+                    expected_checkpoint_id: storage
+                        .resources()
+                        .unwrap()
+                        .get_latest_checkpoint(instance_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .id,
+                    next_instance_state: InstanceState::Waiting,
+                    next_fire_at: None,
+                    next_sequence_id: source_sequence,
+                    next_context: &source_context,
+                    checkpoint: &Checkpoint {
+                        id: uuid::Uuid::now_v7(),
+                        instance_id,
+                        checkpoint_data: source_checkpoint.checkpoint_data.clone(),
+                        created_at: rolled_execution.updated_at,
+                    },
+                    forbid_effects_epoch: Some(applied_execution.epoch),
+                })
+                .await
+        }
+        .await
+        .unwrap(),
         "provider-visible target effects must block rollback"
     );
     let mut unknown = target_effect.clone();
@@ -963,90 +1158,112 @@ async fn live_migration_transition_atomically_advances_and_rolls_back() {
         .transition(EffectState::Unknown, now + Duration::seconds(3))
         .unwrap();
     assert!(
-        storage
-            .cas_effect_receipt(
-                &tenant_id,
-                target_effect.id,
-                EffectState::Dispatched,
-                &unknown,
-            )
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .cas_effect_receipt(
+                    &tenant_id,
+                    target_effect.id,
+                    EffectState::Dispatched,
+                    &unknown,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     target_effect = unknown;
     target_effect
         .transition(EffectState::Compensated, now + Duration::seconds(4))
         .unwrap();
     assert!(
-        storage
-            .cas_effect_receipt(
-                &tenant_id,
-                target_effect.id,
-                EffectState::Unknown,
-                &target_effect,
-            )
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .cas_effect_receipt(
+                    &tenant_id,
+                    target_effect.id,
+                    EffectState::Unknown,
+                    &target_effect,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     assert!(
-        storage
-            .commit_live_migration_transition(LiveMigrationTransition {
-                tenant_id: &tenant_id,
-                expected_record: &applied_record,
-                next_record: &rolled_record,
-                expected_execution: &applied_execution,
-                next_execution: &rolled_execution,
-                expected_instance_state: InstanceState::Paused,
-                expected_target_sequence: &source_def,
-                expected_instance_updated_at: applied_execution.updated_at,
-                expected_source_fingerprint: &local_transition_fingerprint(
-                    &storage,
-                    &applied_execution,
-                    record.plan.id,
-                    applied_execution.updated_at
-                )
-                .await,
-                expected_checkpoint_id: storage
-                    .get_latest_checkpoint(instance_id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .id,
-                next_instance_state: InstanceState::Waiting,
-                next_fire_at: None,
-                next_sequence_id: source_sequence,
-                next_context: &source_context,
-                checkpoint: &Checkpoint {
-                    id: uuid::Uuid::now_v7(),
-                    instance_id,
-                    checkpoint_data: source_checkpoint.checkpoint_data,
-                    created_at: rolled_execution.updated_at,
-                },
-                forbid_effects_epoch: Some(applied_execution.epoch),
-            })
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .commit_live_migration_transition(LiveMigrationTransition {
+                    tenant_id: &tenant_id,
+                    expected_record: &applied_record,
+                    next_record: &rolled_record,
+                    expected_execution: &applied_execution,
+                    next_execution: &rolled_execution,
+                    expected_instance_state: InstanceState::Paused,
+                    expected_target_sequence: &source_def,
+                    expected_instance_updated_at: applied_execution.updated_at,
+                    expected_source_fingerprint: &local_transition_fingerprint(
+                        &storage,
+                        &applied_execution,
+                        record.plan.id,
+                        applied_execution.updated_at,
+                    )
+                    .await,
+                    expected_checkpoint_id: storage
+                        .resources()
+                        .unwrap()
+                        .get_latest_checkpoint(instance_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .id,
+                    next_instance_state: InstanceState::Waiting,
+                    next_fire_at: None,
+                    next_sequence_id: source_sequence,
+                    next_context: &source_context,
+                    checkpoint: &Checkpoint {
+                        id: uuid::Uuid::now_v7(),
+                        instance_id,
+                        checkpoint_data: source_checkpoint.checkpoint_data,
+                        created_at: rolled_execution.updated_at,
+                    },
+                    forbid_effects_epoch: Some(applied_execution.epoch),
+                })
+                .await
+        }
+        .await
+        .unwrap()
     );
     let restored = storage.get_instance(instance_id).await.unwrap().unwrap();
     assert_eq!(restored.sequence_id, source_sequence);
     assert_eq!(restored.state, InstanceState::Waiting);
     assert_eq!(restored.context.data, source_context.data);
     assert_eq!(
-        storage
-            .get_continuity_execution(&tenant_id, continuity_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .epoch,
+        async {
+            storage
+                .continuity()?
+                .get_continuity_execution(&tenant_id, continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap()
+        .epoch,
         rolled_execution.epoch
     );
     assert_eq!(
-        storage
-            .get_live_migration(&tenant_id, record.plan.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
+        async {
+            storage
+                .continuity()?
+                .get_live_migration(&tenant_id, record.plan.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap()
+        .state,
         LiveMigrationState::RolledBack
     );
 }
@@ -1059,18 +1276,22 @@ async fn grants_are_single_use_and_stream_retractions_are_resumable() {
     let continuity_id = ContinuityId::new();
     let runtime = RuntimeId::new();
     let now = Utc::now();
-    storage
-        .create_continuity_execution(&ContinuityExecution {
-            continuity_id,
-            tenant_id: tenant.clone(),
-            current_instance_id: InstanceId::new(),
-            owner_runtime_id: runtime,
-            epoch: ExecutionEpoch::initial(),
-            state: OwnershipState::Owned,
-            updated_at: now,
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&ContinuityExecution {
+                continuity_id,
+                tenant_id: tenant.clone(),
+                current_instance_id: InstanceId::new(),
+                owner_runtime_id: runtime,
+                epoch: ExecutionEpoch::initial(),
+                state: OwnershipState::Owned,
+                updated_at: now,
+            })
+            .await
+    }
+    .await
+    .unwrap();
 
     let grant = ContinuationGrant {
         id: ContinuationGrantId::new(),
@@ -1087,92 +1308,133 @@ async fn grants_are_single_use_and_stream_retractions_are_resumable() {
         consumed_at: None,
         signing_key_id: "grant-v1".into(),
     };
-    storage.create_continuation_grant(&grant).await.unwrap();
-    assert!(
+    async {
         storage
-            .consume_continuation_grant(
-                &tenant,
-                grant.id,
-                &grant.nonce_sha256,
-                now + Duration::seconds(1),
-            )
+            .continuity()?
+            .create_continuation_grant(&grant)
             .await
-            .unwrap()
+    }
+    .await
+    .unwrap();
+    assert!(
+        async {
+            storage
+                .continuity()?
+                .consume_continuation_grant(
+                    &tenant,
+                    grant.id,
+                    &grant.nonce_sha256,
+                    now + Duration::seconds(1),
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     assert!(
-        !storage
-            .consume_continuation_grant(
-                &tenant,
-                grant.id,
-                &grant.nonce_sha256,
-                now + Duration::seconds(2),
-            )
-            .await
-            .unwrap(),
+        !async {
+            storage
+                .continuity()?
+                .consume_continuation_grant(
+                    &tenant,
+                    grant.id,
+                    &grant.nonce_sha256,
+                    now + Duration::seconds(2),
+                )
+                .await
+        }
+        .await
+        .unwrap(),
         "a continuation nonce must not be replayable"
     );
     assert_eq!(
-        storage
-            .get_continuation_grant(&tenant, grant.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
+        async {
+            storage
+                .continuity()?
+                .get_continuation_grant(&tenant, grant.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap()
+        .state,
         ContinuationGrantState::Consumed
     );
 
     let stream_id = StreamId::new();
-    storage
-        .create_continuity_stream(&ContinuityStream {
-            stream_id,
-            tenant_id: tenant.clone(),
-            continuity_id,
-            epoch: ExecutionEpoch::initial(),
-            created_at: now,
-            expires_at: now + Duration::minutes(5),
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_stream(&ContinuityStream {
+                stream_id,
+                tenant_id: tenant.clone(),
+                continuity_id,
+                epoch: ExecutionEpoch::initial(),
+                created_at: now,
+                expires_at: now + Duration::minutes(5),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     for sequence in 0..=1 {
         assert!(
-            storage
-                .append_stream_frame(&StreamFrame {
-                    stream_id,
-                    tenant_id: tenant.clone(),
-                    continuity_id,
-                    epoch: ExecutionEpoch::initial(),
-                    sequence,
-                    checkpoint_sha256: "b".repeat(64),
-                    state: StreamFrameState::Committed,
-                    payload: serde_json::json!({"token": sequence}),
-                    created_at: now + Duration::milliseconds(i64::try_from(sequence).unwrap()),
-                    expires_at: now + Duration::minutes(5),
-                })
-                .await
-                .unwrap()
+            async {
+                storage
+                    .continuity()?
+                    .append_stream_frame(&StreamFrame {
+                        stream_id,
+                        tenant_id: tenant.clone(),
+                        continuity_id,
+                        epoch: ExecutionEpoch::initial(),
+                        sequence,
+                        checkpoint_sha256: "b".repeat(64),
+                        state: StreamFrameState::Committed,
+                        payload: serde_json::json!({"token": sequence}),
+                        created_at: now + Duration::milliseconds(i64::try_from(sequence).unwrap()),
+                        expires_at: now + Duration::minutes(5),
+                    })
+                    .await
+            }
+            .await
+            .unwrap()
         );
     }
-    let mut skipped = storage
-        .list_stream_frames(&tenant, stream_id, Some(0), now, 10)
-        .await
-        .unwrap()[0]
+    let mut skipped = async {
+        storage
+            .continuity()?
+            .list_stream_frames(&tenant, stream_id, Some(0), now, 10)
+            .await
+    }
+    .await
+    .unwrap()[0]
         .clone();
     skipped.sequence = 3;
     assert!(
-        !storage.append_stream_frame(&skipped).await.unwrap(),
+        !async { storage.continuity()?.append_stream_frame(&skipped).await }
+            .await
+            .unwrap(),
         "non-contiguous stream frames must be rejected atomically"
     );
     assert_eq!(
-        storage
-            .retract_stream_frames(&tenant, stream_id, ExecutionEpoch::initial(), 0,)
-            .await
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .retract_stream_frames(&tenant, stream_id, ExecutionEpoch::initial(), 0)
+                .await
+        }
+        .await
+        .unwrap(),
         1
     );
-    let resumed = storage
-        .list_stream_frames(&tenant, stream_id, Some(0), now, 10)
-        .await
-        .unwrap();
+    let resumed = async {
+        storage
+            .continuity()?
+            .list_stream_frames(&tenant, stream_id, Some(0), now, 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(resumed.len(), 1);
     assert_eq!(resumed[0].state, StreamFrameState::Retracted);
 
@@ -1195,12 +1457,23 @@ async fn grants_are_single_use_and_stream_retractions_are_resumable() {
         }],
         created_at: now,
     };
-    storage.save_placement_decision(&decision).await.unwrap();
-    assert_eq!(
+    async {
         storage
-            .get_placement_decision(&tenant, decision.id)
+            .continuity()?
+            .save_placement_decision(&decision)
             .await
-            .unwrap(),
+    }
+    .await
+    .unwrap();
+    assert_eq!(
+        async {
+            storage
+                .continuity()?
+                .get_placement_decision(&tenant, decision.id)
+                .await
+        }
+        .await
+        .unwrap(),
         Some(decision)
     );
 }
@@ -1223,10 +1496,14 @@ async fn export_and_accept_commit_ownership_atomically() {
         state: OwnershipState::Owned,
         updated_at: now,
     };
-    storage
-        .create_continuity_execution(&execution)
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&execution)
+            .await
+    }
+    .await
+    .unwrap();
     let quiescing = ExecutionHandoff {
         id: HandoffId::new(),
         continuity_id,
@@ -1243,7 +1520,9 @@ async fn export_and_accept_commit_ownership_atomically() {
         created_at: now,
         updated_at: now,
     };
-    storage.create_handoff(&quiescing).await.unwrap();
+    async { storage.continuity()?.create_handoff(&quiescing).await }
+        .await
+        .unwrap();
     let mut exported = quiescing.clone();
     exported.state = HandoffState::Exported;
     exported.capsule_id = Some(orch8_types::continuity::CapsuleId::new());
@@ -1252,16 +1531,24 @@ async fn export_and_accept_commit_ownership_atomically() {
     transferring.state = OwnershipState::Transferring;
 
     assert!(
-        storage
-            .commit_handoff_export(&tenant, &quiescing, &exported, &execution, &transferring,)
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .commit_handoff_export(&tenant, &quiescing, &exported, &execution, &transferring)
+                .await
+        }
+        .await
+        .unwrap()
     );
     assert!(
-        !storage
-            .commit_handoff_export(&tenant, &quiescing, &exported, &execution, &transferring,)
-            .await
-            .unwrap()
+        !async {
+            storage
+                .continuity()?
+                .commit_handoff_export(&tenant, &quiescing, &exported, &execution, &transferring)
+                .await
+        }
+        .await
+        .unwrap()
     );
     let mut accepted_handoff = exported.clone();
     accepted_handoff.state = HandoffState::Accepted;
@@ -1298,22 +1585,30 @@ async fn export_and_accept_commit_ownership_atomically() {
     accepted_execution.current_instance_id = destination_instance.id;
     accepted_execution.state = OwnershipState::Owned;
     assert!(
-        storage
-            .accept_handoff(
-                &tenant,
-                &exported,
-                &accepted_handoff,
-                &transferring,
-                &accepted_execution,
-            )
-            .await
-            .unwrap()
-    );
-    let current = storage
-        .get_continuity_execution(&tenant, continuity_id)
+        async {
+            storage
+                .continuity()?
+                .accept_handoff(
+                    &tenant,
+                    &exported,
+                    &accepted_handoff,
+                    &transferring,
+                    &accepted_execution,
+                )
+                .await
+        }
         .await
         .unwrap()
-        .unwrap();
+    );
+    let current = async {
+        storage
+            .continuity()?
+            .get_continuity_execution(&tenant, continuity_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(current.epoch.get(), 1);
     assert_eq!(current.owner_runtime_id, destination);
 
@@ -1322,15 +1617,19 @@ async fn export_and_accept_commit_ownership_atomically() {
     resumed.version = 4;
     resumed.updated_at = now + Duration::seconds(1);
     assert!(
-        storage
-            .resume_handoff(
-                &tenant,
-                &accepted_handoff,
-                &resumed,
-                destination_instance.id,
-            )
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .resume_handoff(
+                    &tenant,
+                    &accepted_handoff,
+                    &resumed,
+                    destination_instance.id,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     assert_eq!(
         storage
@@ -1342,15 +1641,19 @@ async fn export_and_accept_commit_ownership_atomically() {
         InstanceState::Scheduled
     );
     assert!(
-        !storage
-            .resume_handoff(
-                &tenant,
-                &accepted_handoff,
-                &resumed,
-                destination_instance.id,
-            )
-            .await
-            .unwrap(),
+        !async {
+            storage
+                .continuity()?
+                .resume_handoff(
+                    &tenant,
+                    &accepted_handoff,
+                    &resumed,
+                    destination_instance.id,
+                )
+                .await
+        }
+        .await
+        .unwrap(),
         "stale resume attempts must change neither handoff nor instance"
     );
 }
@@ -1361,17 +1664,21 @@ async fn local_transition_fingerprint(
     id: orch8_types::continuity_advanced::MigrationPlanId,
     updated_at: chrono::DateTime<Utc>,
 ) -> String {
-    let result = storage
-        .prepare_local_migration_snapshot(
-            &orch8_storage::local_migration::LocalMigrationSnapshotRequest {
-                execution: execution.clone(),
-                migration_id: id,
-                expected_instance_updated_at: updated_at,
-                mobile_access: None,
-            },
-        )
-        .await
-        .unwrap();
+    let result = async {
+        storage
+            .continuity()?
+            .prepare_local_migration_snapshot(
+                &orch8_storage::local_migration::LocalMigrationSnapshotRequest {
+                    execution: execution.clone(),
+                    migration_id: id,
+                    expected_instance_updated_at: updated_at,
+                    mobile_access: None,
+                },
+            )
+            .await
+    }
+    .await
+    .unwrap();
     let orch8_storage::local_migration::LocalMigrationSnapshotCapture::Ready(snapshot) = result
     else {
         panic!("local source proof refused")

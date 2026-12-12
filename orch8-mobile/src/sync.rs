@@ -2479,6 +2479,7 @@ mod tests {
             .update_instance_state(instance.id, InstanceState::Completed, None)
             .await
             .unwrap();
+        crate::storage::scopes::test_support::drain_noop_terminal_policies(backend.clone()).await;
         let mut v3 = make_test_sequence("habit", Utc::now());
         v3.version = 3;
         orch.upsert_sequence(&v3).await.unwrap();

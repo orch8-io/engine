@@ -99,9 +99,13 @@ pub(crate) async fn get_timeline(
         sort_ascending: false,
     };
     let (execution, mut tasks) = tokio::try_join!(
-        state
-            .storage
-            .get_continuity_execution_touching_instance(tenant, instance_id),
+        async {
+            state
+                .storage
+                .continuity()?
+                .get_continuity_execution_touching_instance(tenant, instance_id)
+                .await
+        },
         state.storage.list_worker_tasks(&filter, &pagination),
     )
     .map_err(|error| ApiError::from_storage(error, "runtime timeline"))?;
@@ -112,11 +116,15 @@ pub(crate) async fn get_timeline(
         events: Vec::new(),
     };
     if let Some(continuity_id) = result.continuity_id {
-        let locations = state
-            .storage
-            .list_continuity_locations(tenant, continuity_id, LIMIT)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "runtime locations"))?;
+        let locations = async {
+            state
+                .storage
+                .continuity()?
+                .list_continuity_locations(tenant, continuity_id, LIMIT)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "runtime locations"))?;
         result.truncated |= locations.len() == LIMIT as usize;
         let mut visited = std::collections::HashSet::from([instance_id]);
         let former_owners: Vec<_> = locations

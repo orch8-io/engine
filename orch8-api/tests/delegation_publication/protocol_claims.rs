@@ -37,12 +37,15 @@ async fn incompatible(b: TestBackend) {
         let runtime: RuntimeId =
             serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone())
                 .unwrap();
-        let mut caps = b
-            .storage
-            .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
-            .await
-            .unwrap()
-            .unwrap();
+        let mut caps = async {
+            b.storage
+                .continuity()?
+                .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         let mut protocol = ready_protocol();
         match case {
             0 => {}
@@ -171,12 +174,15 @@ async fn missing_history_backlog(b: TestBackend) {
     let published = accepted(&server, &f.request).await;
     let runtime: RuntimeId =
         serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone()).unwrap();
-    let caps = b
-        .storage
-        .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
-        .await
-        .unwrap()
-        .unwrap();
+    let caps = async {
+        b.storage
+            .continuity()?
+            .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
         poll(&server, &f, &caps).await["tasks"][0]["id"],
         published["mailbox_task_id"],
@@ -222,18 +228,24 @@ async fn exact_protocol(
     f: &Fixture,
     task: Uuid,
 ) -> DelegationProtocolCapabilities {
-    let graph = b
-        .storage
-        .get_published_delegation_definition(&f.owner.tenant_id, task)
-        .await
-        .unwrap()
-        .unwrap();
-    let input = b
-        .storage
-        .get_published_delegation_input(&f.owner.tenant_id, task)
-        .await
-        .unwrap()
-        .unwrap();
+    let graph = async {
+        b.storage
+            .continuity()?
+            .get_published_delegation_definition(&f.owner.tenant_id, task)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
+    let input = async {
+        b.storage
+            .continuity()?
+            .get_published_delegation_input(&f.owner.tenant_id, task)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let wire = graph.wire().reference();
     let mut protocol = ready_protocol();
     protocol.max_definition_payload_bytes = wire.payload_bytes;
@@ -252,19 +264,26 @@ async fn destination_preflight(b: TestBackend) {
         let runtime: RuntimeId =
             serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone())
                 .unwrap();
-        let mut caps = b
-            .storage
-            .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
-            .await
-            .unwrap()
-            .unwrap();
+        let mut caps = async {
+            b.storage
+                .continuity()?
+                .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         let mut protocol = ready_protocol();
         protocol.max_input_payload_bytes = 1;
         caps.delegation_protocol = if missing { None } else { Some(protocol) };
-        b.storage
-            .upsert_runtime_capabilities(&f.owner.tenant_id, &caps)
-            .await
-            .unwrap();
+        async {
+            b.storage
+                .continuity()?
+                .upsert_runtime_capabilities(&f.owner.tenant_id, &caps)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(
             claim(&server, &f.request).await.status(),
             reqwest::StatusCode::CONFLICT
@@ -283,10 +302,14 @@ async fn destination_preflight(b: TestBackend) {
             );
         }
         caps.delegation_protocol = Some(ready_protocol());
-        b.storage
-            .upsert_runtime_capabilities(&f.owner.tenant_id, &caps)
-            .await
-            .unwrap();
+        async {
+            b.storage
+                .continuity()?
+                .upsert_runtime_capabilities(&f.owner.tenant_id, &caps)
+                .await
+        }
+        .await
+        .unwrap();
         accepted(&server, &f.request).await;
     }
 }
@@ -302,12 +325,15 @@ async fn no_reconstruction(b: TestBackend) {
     }).await;
     let runtime: RuntimeId =
         serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone()).unwrap();
-    let caps = b
-        .storage
-        .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
-        .await
-        .unwrap()
-        .unwrap();
+    let caps = async {
+        b.storage
+            .continuity()?
+            .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert!(
         poll(&server, &f, &caps).await["tasks"]
             .as_array()
@@ -342,12 +368,15 @@ async fn expired_publication(b: TestBackend) {
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     let runtime: RuntimeId =
         serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone()).unwrap();
-    let caps = b
-        .storage
-        .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
-        .await
-        .unwrap()
-        .unwrap();
+    let caps = async {
+        b.storage
+            .continuity()?
+            .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert!(
         poll(&server, &f, &caps).await["tasks"]
             .as_array()

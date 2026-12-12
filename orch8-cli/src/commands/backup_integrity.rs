@@ -96,7 +96,7 @@ async fn check_reference(
     report: &mut Report,
 ) -> Result<()> {
     report.references += 1;
-    let kind = match storage.get_externalized_state(id, key).await {
+    let kind = match async { storage.resources()?.get_externalized_state(id, key).await }.await {
         Ok(Some(value)) if is_vault_reference(&value) => IssueKind::VaultPayloadUnverified,
         Ok(Some(value)) if !FieldEncryptor::is_encrypted(&value) => return Ok(()),
         Ok(Some(_)) | Err(_) => IssueKind::UnreadablePayload,

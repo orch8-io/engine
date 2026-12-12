@@ -1,7 +1,8 @@
 use chrono::Utc;
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::{
-    ContinuityStore as _, InstanceStore as _, OutputStore as _, ResourceStore as _,
-    SchedulingStore as _, SequenceStore as _, SignalStore as _,
+    InstanceStore as _, OutputStore as _, SchedulingStore as _, SequenceStore as _,
+    SignalStore as _,
 };
 use orch8_types::context::ExecutionContext;
 use orch8_types::continuity::{
@@ -12,6 +13,7 @@ use orch8_types::instance::{InstanceState, Priority, TaskInstance};
 use orch8_types::output::BlockOutput;
 use orch8_types::sequence::SequenceDefinition;
 use orch8_types::signal::{Signal, SignalType};
+use serde_json::json;
 
 use super::*;
 
@@ -179,10 +181,14 @@ async fn terminal_history_keeps_original_records_without_dispatch_authority() {
     runs[2].parent_instance_id = Some(runs[0].id);
     for run in &runs {
         source.create_instance(run).await.unwrap();
-        source
-            .set_instance_kv(run.id, "retained", &json!(true))
-            .await
-            .unwrap();
+        async {
+            source
+                .resources()?
+                .set_instance_kv(run.id, "retained", &json!(true))
+                .await
+        }
+        .await
+        .unwrap();
     }
     let target = orch8_api::test_harness::spawn_test_server().await;
     let mut arguments = args(&target.base_url, &path);
@@ -203,11 +209,15 @@ async fn terminal_history_keeps_original_records_without_dispatch_authority() {
         assert_eq!(restored.metadata, run.metadata);
         assert_eq!(restored.parent_instance_id, run.parent_instance_id);
         assert_eq!(
-            target
-                .storage
-                .get_instance_kv(run.id, "retained")
-                .await
-                .unwrap(),
+            async {
+                target
+                    .storage
+                    .resources()?
+                    .get_instance_kv(run.id, "retained")
+                    .await
+            }
+            .await
+            .unwrap(),
             Some(json!(true))
         );
         assert!(
@@ -291,12 +301,16 @@ async fn target_domain_mismatch_never_commits_source_ownership() {
     let source = storage.get_instance(run.id).await.unwrap().unwrap();
     assert_eq!(source.metadata[MIGRATION_METADATA_KEY]["phase"], "fenced");
     assert_eq!(source.state, InstanceState::Waiting);
-    let target_owner = target
-        .storage
-        .get_continuity_execution_by_instance(&sequence.tenant_id, run.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let target_owner = async {
+        target
+            .storage
+            .continuity()?
+            .get_continuity_execution_by_instance(&sequence.tenant_id, run.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(target_owner.state, OwnershipState::Transferring);
 }
 
@@ -311,10 +325,14 @@ async fn target_without_a_used_capability_leaves_source_unfenced() {
     let stateful = instance(&seq, InstanceState::Waiting);
     source.create_sequence(&seq).await.unwrap();
     source.create_instance(&stateful).await.unwrap();
-    source
-        .set_instance_kv(stateful.id, "balance", &json!(42))
-        .await
-        .unwrap();
+    async {
+        source
+            .resources()?
+            .set_instance_kv(stateful.id, "balance", &json!(42))
+            .await
+    }
+    .await
+    .unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -356,11 +374,15 @@ async fn target_without_a_used_capability_leaves_source_unfenced() {
     assert_eq!(untouched.state, InstanceState::Waiting);
     assert!(untouched.metadata.get(MIGRATION_METADATA_KEY).is_none());
     assert!(
-        source
-            .get_continuity_execution_by_instance(&seq.tenant_id, stateful.id)
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            source
+                .continuity()?
+                .get_continuity_execution_by_instance(&seq.tenant_id, stateful.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -377,30 +399,42 @@ async fn migrates_kv_versions_expiry_and_checkpoint_history_before_release() {
     source.create_sequence(&seq).await.unwrap();
     source.create_instance(&run).await.unwrap();
     let now = Utc::now();
-    source
-        .set_instance_kv_expiring(
-            run.id,
-            "balance",
-            &json!(42),
-            now + chrono::Duration::hours(1),
-        )
-        .await
-        .unwrap();
-    let rows = source
-        .list_instance_kv_page(run.id, None, 10)
-        .await
-        .unwrap();
+    async {
+        source
+            .resources()?
+            .set_instance_kv_expiring(
+                run.id,
+                "balance",
+                &json!(42),
+                now + chrono::Duration::hours(1),
+            )
+            .await
+    }
+    .await
+    .unwrap();
+    let rows = async {
+        source
+            .resources()?
+            .list_instance_kv_page(run.id, None, 10)
+            .await
+    }
+    .await
+    .unwrap();
     let checkpoint_ids = [uuid::Uuid::now_v7(), uuid::Uuid::now_v7()];
     for (index, id) in checkpoint_ids.iter().enumerate() {
-        source
-            .save_checkpoint(&orch8_types::checkpoint::Checkpoint {
-                id: *id,
-                instance_id: run.id,
-                checkpoint_data: json!({"sequence_number": index + 1}),
-                created_at: now + chrono::Duration::seconds(i64::try_from(index).unwrap()),
-            })
-            .await
-            .unwrap();
+        async {
+            source
+                .resources()?
+                .save_checkpoint(&orch8_types::checkpoint::Checkpoint {
+                    id: *id,
+                    instance_id: run.id,
+                    checkpoint_data: json!({"sequence_number": index + 1}),
+                    created_at: now + chrono::Duration::seconds(i64::try_from(index).unwrap()),
+                })
+                .await
+        }
+        .await
+        .unwrap();
     }
 
     let target = orch8_api::test_harness::spawn_test_server().await;
@@ -409,45 +443,69 @@ async fn migrates_kv_versions_expiry_and_checkpoint_history_before_release() {
     assert_eq!(first.migrated, vec![run.id.to_string()]);
     assert!(first.refused.is_empty());
     assert_eq!(
-        target
-            .storage
-            .list_instance_kv_page(run.id, None, 10)
-            .await
-            .unwrap(),
+        async {
+            target
+                .storage
+                .resources()?
+                .list_instance_kv_page(run.id, None, 10)
+                .await
+        }
+        .await
+        .unwrap(),
         rows
     );
     assert_eq!(
-        target
-            .storage
-            .get_instance_kv(run.id, "balance")
-            .await
-            .unwrap(),
+        async {
+            target
+                .storage
+                .resources()?
+                .get_instance_kv(run.id, "balance")
+                .await
+        }
+        .await
+        .unwrap(),
         Some(json!(42))
     );
-    let checkpoints = target.storage.list_checkpoints(run.id, 5).await.unwrap();
+    let checkpoints = async {
+        target
+            .storage
+            .resources()?
+            .list_checkpoints(run.id, 5)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(
         checkpoints.iter().map(|cp| cp.id).collect::<Vec<_>>(),
         [checkpoint_ids[1], checkpoint_ids[0]]
     );
     assert_eq!(checkpoints[0].checkpoint_data["sequence_number"], 2);
     assert_eq!(
-        target
-            .storage
-            .get_latest_checkpoint(run.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .id,
+        async {
+            target
+                .storage
+                .resources()?
+                .get_latest_checkpoint(run.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap()
+        .id,
         checkpoint_ids[1]
     );
     assert_eq!(
-        target
-            .storage
-            .get_continuity_execution_by_instance(&seq.tenant_id, run.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
+        async {
+            target
+                .storage
+                .continuity()?
+                .get_continuity_execution_by_instance(&seq.tenant_id, run.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap()
+        .state,
         OwnershipState::Owned,
     );
     let http = crate::build_client(None, Some("acme")).unwrap();
@@ -470,12 +528,16 @@ async fn migrates_kv_versions_expiry_and_checkpoint_history_before_release() {
         assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
     }
     assert_eq!(
-        target
-            .storage
-            .list_checkpoints(run.id, 5)
-            .await
-            .unwrap()
-            .len(),
+        async {
+            target
+                .storage
+                .resources()?
+                .list_checkpoints(run.id, 5)
+                .await
+        }
+        .await
+        .unwrap()
+        .len(),
         2
     );
     let accepted = http
@@ -571,12 +633,16 @@ async fn migrates_in_flight_state_fences_source_and_is_idempotent() {
         1
     );
     let tenant = TenantId::new("acme").unwrap();
-    let owned = target
-        .storage
-        .get_continuity_execution_by_instance(&tenant, waiting.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let owned = async {
+        target
+            .storage
+            .continuity()?
+            .get_continuity_execution_by_instance(&tenant, waiting.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(owned.epoch.get(), 1);
     assert_eq!(owned.state, OwnershipState::Owned);
 
@@ -587,11 +653,15 @@ async fn migrates_in_flight_state_fences_source_and_is_idempotent() {
     let local = source.get_instance(waiting.id).await.unwrap().unwrap();
     assert_eq!(local.state, InstanceState::Paused);
     assert_eq!(local.metadata[MIGRATION_METADATA_KEY]["phase"], "committed");
-    let fence = source
-        .get_continuity_execution_by_instance(&tenant, waiting.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let fence = async {
+        source
+            .continuity()?
+            .get_continuity_execution_by_instance(&tenant, waiting.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(fence.state, OwnershipState::Transferring);
     assert_eq!(fence.epoch.get(), 1);
     assert_eq!(fence.owner_runtime_id, owned.owner_runtime_id);
@@ -603,11 +673,15 @@ async fn migrates_in_flight_state_fences_source_and_is_idempotent() {
     );
     // The refused instance was never fenced.
     assert!(
-        source
-            .get_continuity_execution_by_instance(&tenant, busy.id)
-            .await
-            .unwrap()
-            .is_none_or(|e| e.state == OwnershipState::Owned)
+        async {
+            source
+                .continuity()?
+                .get_continuity_execution_by_instance(&tenant, busy.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none_or(|e| e.state == OwnershipState::Owned)
     );
     drop(source);
 
@@ -654,23 +728,31 @@ async fn migrates_unknown_effect_beyond_legacy_receipt_limit() {
     };
     for _ in 0..10_000 {
         receipt.id = EffectId::new();
-        source.create_effect_receipt(&receipt).await.unwrap();
+        async { source.continuity()?.create_effect_receipt(&receipt).await }
+            .await
+            .unwrap();
     }
     receipt.id = EffectId::new();
     receipt.state = EffectState::Unknown;
     receipt.created_at = now + chrono::Duration::seconds(1);
     receipt.updated_at = receipt.created_at;
-    source.create_effect_receipt(&receipt).await.unwrap();
+    async { source.continuity()?.create_effect_receipt(&receipt).await }
+        .await
+        .unwrap();
     drop(source);
 
     let target = orch8_api::test_harness::spawn_test_server().await;
     let report = migrate(&args(&target.base_url, &db), None).await.unwrap();
     assert_eq!(report.migrated, vec![waiting.id.to_string()]);
-    let ledger = target
-        .storage
-        .summarize_effect_receipts(&waiting.tenant_id, scope.continuity_id)
-        .await
-        .unwrap();
+    let ledger = async {
+        target
+            .storage
+            .continuity()?
+            .summarize_effect_receipts(&waiting.tenant_id, scope.continuity_id)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(ledger.unresolved_count, 1);
     assert_eq!(ledger.unknown_count, 1);
     assert_eq!(
@@ -680,17 +762,21 @@ async fn migrates_unknown_effect_beyond_legacy_receipt_limit() {
     assert_eq!(ledger.receipt_count, 10_001);
     // The engine consults this lookup before allowing an external dispatch.
     assert_eq!(
-        target
-            .storage
-            .find_unresolved_effect_receipt(
-                &waiting.tenant_id,
-                scope.continuity_id,
-                waiting.id,
-                &receipt.block_id,
-                receipt.attempt,
-            )
-            .await
-            .unwrap(),
+        async {
+            target
+                .storage
+                .continuity()?
+                .find_unresolved_effect_receipt(
+                    &waiting.tenant_id,
+                    scope.continuity_id,
+                    waiting.id,
+                    &receipt.block_id,
+                    receipt.attempt,
+                )
+                .await
+        }
+        .await
+        .unwrap(),
         Some(receipt),
     );
 }
@@ -879,7 +965,8 @@ async fn live_migration_keeps_artifact_references_in_externalized_outputs() {
     let run = instance(&seq, InstanceState::Waiting);
     source.create_instance(&run).await.unwrap();
     let bytes = vec![0x87; MIGRATION_CHUNK_BYTES + 13];
-    let artifact = source
+    let source_resources = source.resources().unwrap();
+    let artifact = source_resources
         .put_artifact(run.id, "application/octet-stream", bytes.clone().into())
         .await
         .unwrap();
@@ -892,7 +979,7 @@ async fn live_migration_keeps_artifact_references_in_externalized_outputs() {
         created_at: Utc::now(),
         expires_at: None,
     };
-    source
+    source_resources
         .restore_externalized_entry(&externalized)
         .await
         .unwrap();
@@ -948,16 +1035,16 @@ async fn live_migration_keeps_artifact_references_in_externalized_outputs() {
     arguments.source_artifacts_dir = Some(artifacts_dir);
     let report = migrate(&arguments, None).await.unwrap();
     assert_eq!(report.migrated, [run.id.to_string()]);
+    let target_resources = target.storage.resources().unwrap();
     assert_eq!(
-        target
-            .storage
+        target_resources
             .get_externalized_state(run.id, &ref_key)
             .await
             .unwrap(),
         Some(externalized.payload)
     );
     assert_eq!(
-        target.storage.get_artifact(&artifact.key).await.unwrap(),
+        target_resources.get_artifact(&artifact.key).await.unwrap(),
         Some(bytes)
     );
 }
@@ -1240,12 +1327,16 @@ async fn staged_only_migration_keeps_the_source_fenced_until_target_import() {
         Some("fenced")
     );
     assert_eq!(
-        storage
-            .get_continuity_execution_by_instance(&run.tenant_id, run.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
+        async {
+            storage
+                .continuity()?
+                .get_continuity_execution_by_instance(&run.tenant_id, run.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap()
+        .state,
         OwnershipState::Transferring
     );
 
@@ -1356,4 +1447,144 @@ async fn stage_only_keeps_verified_coordinates_when_a_later_batch_fails() {
         Some("fenced")
     );
     server.abort();
+}
+
+struct DelayedMigrationAcknowledgement {
+    base: String,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DelayedMigrationAcknowledgement {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn delayed_migration_acknowledgement() -> DelayedMigrationAcknowledgement {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let observed = entered.clone();
+    let resumed = release.clone();
+    let import = move |axum::Json(request): axum::Json<MigrationImportRequest>| {
+        let observed = observed.clone();
+        let resumed = resumed.clone();
+        async move {
+            if !request.instances.is_empty() {
+                observed.notify_one();
+                resumed.notified().await;
+            }
+            axum::Json(MigrationImportResponse {
+                migration_id: request.migration_id,
+                target_runtime_id: target_runtime_id(request.migration_id),
+                sequences: orch8_types::migration::SequenceImportCounts {
+                    created: u64::try_from(request.sequences.len()).unwrap(),
+                    existing: 0,
+                },
+                instances: request
+                    .instances
+                    .iter()
+                    .map(|migrated| orch8_types::migration::ImportedInstance {
+                        instance_id: migrated.instance.id,
+                        status: ImportStatus::Imported,
+                        epoch: migrated.continuity.epoch.checked_next().unwrap().get(),
+                        domain_digests: migrated.domain_digests.clone(),
+                    })
+                    .collect(),
+            })
+        }
+    };
+    let app = axum::Router::new()
+        .route(
+            "/api/v1/migrations/capabilities",
+            axum::routing::get(|| async { axum::Json(MigrationCapabilities::current()) }),
+        )
+        .route(
+            "/api/v1/migrations/import",
+            axum::routing::post(import.clone()),
+        )
+        .route("/api/v1/migrations/import/v1", axum::routing::post(import));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    DelayedMigrationAcknowledgement {
+        base,
+        entered,
+        release,
+        task,
+    }
+}
+
+#[tokio::test]
+async fn migration_commit_cannot_overwrite_cancellation_after_the_source_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.db");
+    let native = SqliteStorage::file(path.to_str().unwrap()).await.unwrap();
+    let seq = sequence("acme");
+    native.create_sequence(&seq).await.unwrap();
+    let exported = instance(&seq, InstanceState::Waiting);
+    native.create_instance(&exported).await.unwrap();
+    let target = delayed_migration_acknowledgement().await;
+    let mut arguments = args(&target.base, &path);
+    let migration_id = uuid::Uuid::now_v7();
+    arguments.migration_id = Some(migration_id);
+    let attempt = tokio::spawn(async move { migrate(&arguments, None).await });
+    tokio::time::timeout(Duration::from_secs(5), target.entered.notified())
+        .await
+        .unwrap();
+    // The target has read the exported snapshot, but its acknowledgement is
+    // delayed. A subsequent operator stop must win every source-side write.
+    assert!(
+        native
+            .conditional_update_instance_state(
+                exported.id,
+                InstanceState::Waiting,
+                InstanceState::Cancelled,
+                None,
+            )
+            .await
+            .unwrap()
+    );
+    target.release.notify_one();
+    let report = tokio::time::timeout(Duration::from_secs(5), attempt)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(report.migrated.is_empty());
+    assert_eq!(report.refused.len(), 1);
+    assert_eq!(report.refused[0].instance_id, exported.id.to_string());
+    let current = native.get_instance(exported.id).await.unwrap().unwrap();
+    assert_eq!(current.state, InstanceState::Cancelled);
+    assert_eq!(
+        phase(&current, &migration_id.to_string()).as_deref(),
+        Some("fenced")
+    );
+    let owner = native
+        .continuity()
+        .unwrap()
+        .get_continuity_execution_by_instance(&exported.tenant_id, exported.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        owner.epoch,
+        orch8_types::continuity::ExecutionEpoch::initial()
+    );
+    assert_ne!(
+        owner.owner_runtime_id,
+        RuntimeId::from_uuid(target_runtime_id(migration_id))
+    );
+    let events = native
+        .list_instance_events(&exported.tenant_id, exported.id, 0, 100)
+        .await
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.payload["source"] == "cloud_migration")
+    );
 }

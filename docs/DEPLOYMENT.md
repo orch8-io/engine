@@ -328,18 +328,24 @@ Minimum viable:
 
 The release workflow tests the candidate binaries against the previous stable
 release on a disposable PostgreSQL database. It upgrades the schema while
-the previous server is live, checks cross-version reads, and requires the
-candidate to finish an outstanding worker task under a fresh lease. The
-superseded lease must fail completion. The fixture also restarts the
-previous server against the upgraded schema. A failing qualification blocks
-image publication.
+the previous server is live and verifies that the previous server can finish
+work on the prepared schema. The candidate must refuse activation until the
+previous fleet has stopped. After activation, the candidate must finish an
+outstanding worker task under a fresh lease and reject the superseded lease.
+A failing qualification blocks image publication.
 
-Before a rolling schema upgrade, roll the previous fleet's connections onto
+Before schema preparation, roll the previous fleet's connections onto
 a PostgreSQL URL with `statement-cache-capacity=0`, keeping its existing URL
 settings. This lets the previous SQLx pool prepare fresh statements as table
 row shapes change. The release fixture applies this setting to the previous
 server and verifies that a worker can complete an effect under the lease it
 still owns after migration.
+
+For the 0.8.0 cutover, take an offline backup, drain and stop every old Orch8
+node, and close its database connections and any unmarked administrative
+sessions before starting the current fleet. The first current server activates
+writer protocol 1. The database then fences writes from the previous binary.
+Restoring the pre-cutover backup is required for a downgrade after activation.
 
 Legacy tasks can have an effect receipt without a task-to-receipt binding.
 The migration preserves the original claim while its dispatched or unknown

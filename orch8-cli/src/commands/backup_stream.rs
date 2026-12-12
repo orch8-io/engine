@@ -264,9 +264,10 @@ impl BackupSpool {
             offset += u64::from(PAYLOAD_PAGE);
         }
 
+        let resources = storage.resources()?;
         let mut after = None;
         loop {
-            let payloads = storage
+            let payloads = resources
                 .list_externalized_entries(id, after.as_deref(), PAYLOAD_PAGE)
                 .await?;
             if payloads.is_empty() {
@@ -279,7 +280,7 @@ impl BackupSpool {
         }
         let mut after = None;
         loop {
-            let checkpoints = storage
+            let checkpoints = resources
                 .list_checkpoint_page(id, after, PAYLOAD_PAGE)
                 .await?;
             if checkpoints.is_empty() {
@@ -305,7 +306,7 @@ impl BackupSpool {
         }
         let mut after = None;
         loop {
-            let entries = storage
+            let entries = resources
                 .list_instance_kv_page(id, after.as_deref(), PAYLOAD_PAGE)
                 .await?;
             if entries.is_empty() {
@@ -348,14 +349,18 @@ impl BackupSpool {
             self.append("effect_scopes.jsonl", scope)?;
             let mut after = None;
             loop {
-                let page = storage
-                    .page_effect_receipts(
-                        &scope.owner.tenant_id,
-                        scope.owner.continuity_id,
-                        after.as_ref(),
-                        PAYLOAD_PAGE,
-                    )
-                    .await?;
+                let page = async {
+                    storage
+                        .continuity()?
+                        .page_effect_receipts(
+                            &scope.owner.tenant_id,
+                            scope.owner.continuity_id,
+                            after.as_ref(),
+                            PAYLOAD_PAGE,
+                        )
+                        .await
+                }
+                .await?;
                 for receipt in &page.receipts {
                     self.append("effect_receipts.jsonl", receipt)?;
                 }

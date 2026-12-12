@@ -334,6 +334,7 @@ impl Engine {
             }
             return Err(error.into());
         }
+        orch8_engine::scheduler_wake::notify(&self.inner.storage);
         Ok(instance.id)
     }
 
@@ -415,6 +416,7 @@ impl Engine {
             }
             match self.inner.storage.create_instances_batch(&missing).await {
                 Ok(_) => {
+                    orch8_engine::scheduler_wake::notify(&self.inner.storage);
                     for instance in missing {
                         resolved.insert(
                             instance.idempotency_key.expect("batch keys are required"),
@@ -520,12 +522,15 @@ impl Engine {
             && let Some(reference) = row.output_ref.as_deref()
             && !matches!(reference, "__in_progress__" | "__retry__" | "__error__")
         {
-            row.output = self
-                .inner
-                .storage
-                .get_externalized_state(instance_id, reference)
-                .await?
-                .ok_or_else(|| Error::NotFound(format!("payload of block output {}", row.id)))?;
+            row.output = async {
+                self.inner
+                    .storage
+                    .resources()?
+                    .get_externalized_state(instance_id, reference)
+                    .await
+            }
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("payload of block output {}", row.id)))?;
         }
         Ok(output)
     }
@@ -540,11 +545,14 @@ impl Engine {
         // Resolve through the tenant-scoped instance API first so an unknown
         // ID is distinguishable from a known instance with no effects.
         self.scoped_instance(id).await?;
-        Ok(self
-            .inner
-            .storage
-            .list_instance_effect_receipts(&self.inner.tenant, id, 1_000)
-            .await?)
+        Ok(async {
+            self.inner
+                .storage
+                .continuity()?
+                .list_instance_effect_receipts(&self.inner.tenant, id, 1_000)
+                .await
+        }
+        .await?)
     }
 
     /// Seed a durable block output before manual execution starts.
@@ -658,16 +666,26 @@ impl Engine {
         signal_type: SignalType,
         payload: serde_json::Value,
     ) -> Result<(), Error> {
-        self.scoped_instance(id).await?;
-        let signal = Signal {
+        let instance = self.scoped_instance(id).await?;
+        let mut signal = Signal {
             id: uuid::Uuid::now_v7(),
             instance_id: id,
             signal_type,
             payload,
             delivered: false,
-            created_at: Utc::now(),
+            created_at: self.inner.config.clock.now(),
             delivered_at: None,
         };
+
+        // Capture one current wait generation before enqueue, preserving
+        // explicit caller tags. Manual-clock replies must share the gate's
+        // time domain, rather than appearing to arrive months after expiry.
+        orch8_engine::durable_await::stamp_response(
+            self.inner.storage.as_ref(),
+            &instance,
+            &mut signal,
+        )
+        .await?;
 
         // Atomic enqueue: rejects if the instance is terminal (or missing),
         // mirroring the HTTP API's behavior.
@@ -711,6 +729,7 @@ impl Engine {
             }
         }
 
+        orch8_engine::scheduler_wake::notify(&self.inner.storage);
         Ok(())
     }
 }
@@ -718,6 +737,58 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn committed_facade_create_batch_and_signal_emit_local_scheduler_wakes() {
+        let (engine, _release) = blocked_tick_loop().await;
+        let sequence: SequenceDefinition = serde_json::from_value(serde_json::json!({
+            "id":uuid::Uuid::now_v7(),"tenant_id":"default","namespace":"default","name":"wake-entrypoints","version":1,
+            "created_at":Utc::now(),"blocks":[{"type":"step","id":"work","handler":"noop"}]
+        })).unwrap();
+        let sequence = engine.upsert_sequence(sequence).await.unwrap();
+        let wake = orch8_engine::scheduler_wake::subscribe(&engine.inner.storage);
+        let instance = engine
+            .create_instance(sequence, CreateInstanceOptions::default())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::ZERO, wake.notified())
+            .await
+            .unwrap();
+        let options = CreateInstanceOptions {
+            idempotency_key: Some("wake-batch".into()),
+            ..CreateInstanceOptions::default()
+        };
+        engine
+            .create_instance_batch(vec![(sequence, options)])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::ZERO, wake.notified())
+            .await
+            .unwrap();
+        engine
+            .send_signal(
+                instance,
+                SignalType::Custom("hint".into()),
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::ZERO, wake.notified())
+            .await
+            .unwrap();
+        assert!(
+            engine
+                .create_instance(SequenceId::new(), CreateInstanceOptions::default())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::ZERO, wake.notified())
+                .await
+                .is_err()
+        );
+        engine.inner.tick_task.lock().await.take().unwrap().abort();
+    }
 
     /// Install a scheduler task whose completion is controlled by the test.
     async fn blocked_tick_loop() -> (Engine, Arc<tokio::sync::Notify>) {

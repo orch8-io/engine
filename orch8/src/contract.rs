@@ -583,9 +583,13 @@ fn collect_outputs(
     for output in raw {
         let block = output.block_id.as_str();
         if block.starts_with('_') {
-            continue; // engine-internal sentinel rows
+            continue;
         }
-        if !seeded.contains_key(block) && seen.insert(block.to_owned()) {
+        // Gate admission has a canonical output, but does not execute a handler.
+        if output.output.get("_orch8_human_gate").is_none()
+            && !seeded.contains_key(block)
+            && seen.insert(block.to_owned())
+        {
             executed.push(block.to_owned());
         }
         outputs.insert(block.to_owned(), output.output); // last attempt wins
@@ -985,6 +989,73 @@ mod tests {
             let report = run(&definition, &contract).await;
             assert!(report.passed, "{:?}", report.cases[0].failures);
             assert_eq!(report.cases[0].logical_duration_ms, 1001);
+        }
+    }
+
+    #[test]
+    fn gate_admission_preserves_outputs_without_reordering_handler_coverage() {
+        let instance_id = orch8_types::ids::InstanceId::new();
+        let row = |block: &str, value: Value| BlockOutput {
+            id: uuid::Uuid::now_v7(),
+            instance_id,
+            block_id: orch8_types::ids::BlockId::new(block),
+            output: value,
+            output_ref: None,
+            output_size: 0,
+            attempt: 0,
+            created_at: chrono::Utc::now(),
+        };
+        let handlers = vec![
+            row("open", json!({})),
+            row("approval", json!({"handler":true})),
+            row("after", json!({})),
+        ];
+        let answer = row("approval", json!({"value":"yes","_orch8_human_gate":true}));
+        let mut before = vec![answer.clone()];
+        before.extend(handlers.clone());
+        let (executed, outputs) = collect_outputs(before, &HashMap::new());
+        assert_eq!(executed, ["open", "approval", "after"]);
+        assert_eq!(outputs["approval"], json!({"handler":true}));
+        let mut after = handlers;
+        after.push(answer.clone());
+        let (executed, outputs) = collect_outputs(after, &HashMap::new());
+        assert_eq!(executed, ["open", "approval", "after"]);
+        assert_eq!(outputs["approval"], answer.output);
+    }
+
+    #[tokio::test]
+    async fn finite_human_gate_replies_use_virtual_clock_before_and_after_wall_time() {
+        let definition = seq(json!([
+            {"type":"step","id":"open","handler":"begin"},
+            {"type":"step","id":"approval","handler":"approve",
+             "wait_for_input":{"prompt":"Approve?","timeout":1000}},
+            {"type":"step","id":"after","handler":"finish"}
+        ]));
+        let contract = suite(json!([{
+            "name":"approval within its own time domain",
+            "mocks":[{"handler":"begin","type":"success","output":{}},
+                     {"handler":"approve","type":"success","output":{}},
+                     {"handler":"finish","type":"success","output":{"done":true}}],
+            "signals":[{"signal_type":"custom:human_input:approval","payload":{"value":"yes"}}],
+            "max_logical_duration_ms":1000,
+            "expect":{"terminal_state":"completed",
+                      "path":{"traversed":["open","approval","after"],"ordered":true},
+                      "assertions":[{"context":{"path":"approval"},"op":"equals","value":"yes"}],
+                      "call_counts":[{"handler":"approve","min":1,"max":1},{"handler":"finish","min":1,"max":1}]}
+        }]));
+        // Relative dates make the old wall-clock stamp observably too late
+        // and too early, independent of the calendar date running this test.
+        for start_time in [
+            Utc::now() - chrono::Duration::days(365),
+            Utc::now() + chrono::Duration::days(365),
+        ] {
+            let options = RunOptions {
+                start_time,
+                ..RunOptions::default()
+            };
+            let report = run_suite(&definition, &contract, &options).await.unwrap();
+            assert!(report.passed, "{:?}", report.cases[0].failures);
+            assert_eq!(report.cases[0].logical_duration_ms, 0);
         }
     }
 

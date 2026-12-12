@@ -6,12 +6,13 @@
 //! secret redaction), `__retry__`/no-output evidence paths, filters and
 //! tenant scoping, the full bulk-gating matrix, limits, and idempotency.
 
+use orch8_storage::OptionalCapabilities as _;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use orch8_api::test_harness::{TestServer, spawn_test_server};
-use orch8_storage::{ContinuityStore, InstanceStore, OutputStore};
+use orch8_storage::{InstanceStore, OutputStore};
 use orch8_types::continuity_advanced::IncidentCaseId;
 use orch8_types::dlq::{DlqIncidentReproduction, ReproductionStatus};
 use orch8_types::ids::{BlockId, InstanceId, TenantId};
@@ -38,7 +39,7 @@ async fn ctx() -> Ctx {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // The request sequence verifies storage, listing, and exact lookup together.
+#[allow(clippy::too_many_lines)] // Keep the scoped lookup and pagination checks on the same reproduction history.
 async fn reproduction_lookup_resolves_an_older_record_under_exact_scope() {
     let ctx = ctx().await;
     let tenant = TenantId::new("t1").unwrap();
@@ -57,21 +58,29 @@ async fn reproduction_lookup_resolves_an_older_record_under_exact_scope() {
         suggested_remediation: vec![],
         created_at: Utc::now(),
     };
-    ctx.srv
-        .storage
-        .save_incident_reproduction(&oldest)
-        .await
-        .unwrap();
-    for seconds in 1..=100 {
+    async {
         ctx.srv
             .storage
-            .save_incident_reproduction(&DlqIncidentReproduction {
-                id: IncidentCaseId::new(),
-                created_at: oldest.created_at + chrono::Duration::seconds(seconds - 1),
-                ..oldest.clone()
-            })
+            .continuity()?
+            .save_incident_reproduction(&oldest)
             .await
-            .unwrap();
+    }
+    .await
+    .unwrap();
+    for seconds in 1..=100 {
+        async {
+            ctx.srv
+                .storage
+                .continuity()?
+                .save_incident_reproduction(&DlqIncidentReproduction {
+                    id: IncidentCaseId::new(),
+                    created_at: oldest.created_at + chrono::Duration::seconds(seconds - 1),
+                    ..oldest.clone()
+                })
+                .await
+        }
+        .await
+        .unwrap();
     }
     let path = format!(
         "{}/instances/dlq/groups/{fingerprint}/reproductions",
@@ -101,15 +110,19 @@ async fn reproduction_lookup_resolves_an_older_record_under_exact_scope() {
     assert_eq!(rows.len(), 100);
     assert!(!rows.iter().any(|row| row.id == oldest.id));
     assert_eq!(cursor, rows.last().unwrap().id.to_string());
-    ctx.srv
-        .storage
-        .save_incident_reproduction(&DlqIncidentReproduction {
-            id: IncidentCaseId::new(),
-            created_at: oldest.created_at + chrono::Duration::seconds(100),
-            ..oldest.clone()
-        })
-        .await
-        .unwrap();
+    async {
+        ctx.srv
+            .storage
+            .continuity()?
+            .save_incident_reproduction(&DlqIncidentReproduction {
+                id: IncidentCaseId::new(),
+                created_at: oldest.created_at + chrono::Duration::seconds(100),
+                ..oldest.clone()
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let page = ctx
         .client
         .get(&path)

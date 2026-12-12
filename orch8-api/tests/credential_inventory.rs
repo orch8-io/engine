@@ -11,7 +11,7 @@ use reqwest::StatusCode;
 use serde_json::Value;
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // Pages share the same scoped credential inventory.
+#[allow(clippy::too_many_lines)] // One inventory scenario checks pagination, metadata, and tenant scope together.
 async fn credential_metadata_pages_reach_beyond_the_legacy_limit_and_preserve_scope() {
     let storage = Arc::new(SqliteStorage::in_memory().await.unwrap());
     let now = Utc::now();

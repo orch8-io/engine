@@ -4,12 +4,11 @@
 
 use chrono::{Duration, Utc};
 use serde_json::json;
-use uuid::Uuid;
 
 use orch8_storage::backend_test;
-use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder};
+use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder, WorkerTaskBuilder};
 use orch8_types::filter::Pagination;
-use orch8_types::ids::{BlockId, InstanceId};
+use orch8_types::ids::InstanceId;
 use orch8_types::worker::{WorkerTask, WorkerTaskState};
 use orch8_types::worker_filter::WorkerTaskFilter;
 
@@ -22,37 +21,13 @@ fn task(
 ) -> WorkerTask {
     let terminal = matches!(state, WorkerTaskState::Completed | WorkerTaskState::Failed);
     let at = Utc::now() - Duration::seconds(age_secs);
-    WorkerTask {
-        id: Uuid::now_v7(),
-        instance_id,
-        block_id: BlockId::new(format!("step_{n}")),
-        handler_name: handler.into(),
-        queue_name: None,
-        requirements: orch8_types::continuity::CapsuleRequirements::default(),
-        params: json!({}),
-        context: json!({}),
-        attempt: 1,
-        timeout_ms: None,
-        state,
-        worker_id: None,
-        claimed_at: None,
-        heartbeat_at: None,
-        claim_epoch: 0,
-        resume_checkpoint: None,
-        checkpoint_seq: 0,
-        completed_at: terminal.then_some(at),
-        output: None,
-        error_message: None,
-        error_retryable: None,
-        created_at: at,
-        effect_id: None,
-        continuity_epoch: None,
-        heartbeat_timeout_secs: None,
-        wait_for_callback: false,
-        lease_secs: None,
-        carries_credentials: false,
-        claimed_runtime_kind: None,
-    }
+    let mut task = WorkerTaskBuilder::new(instance_id, &format!("step_{n}"), handler)
+        .created_at(at)
+        .build();
+    task.state = state;
+    task.completed_at = terminal.then_some(at);
+    task.context = json!({});
+    task
 }
 
 backend_test!(

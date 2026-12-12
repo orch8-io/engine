@@ -136,13 +136,17 @@ pub trait ExecutionControl: Send + Sync {
     ) -> Result<bool, EngineError> {
         if let Some(claim) = self.execution_claim() {
             same_instance(claim, call.instance_id)?;
-            ContinuityStore::create_federation_call_claimed(self.backend(), call, claim.token)
-                .await?
-                .ok_or(EngineError::ClaimLost {
-                    instance_id: claim.instance_id,
-                })
+            ContinuityStore::create_federation_call_claimed(
+                self.backend().continuity()?,
+                call,
+                claim.token,
+            )
+            .await?
+            .ok_or(EngineError::ClaimLost {
+                instance_id: claim.instance_id,
+            })
         } else {
-            Ok(ContinuityStore::create_federation_call(self.backend(), call).await?)
+            Ok(ContinuityStore::create_federation_call(self.backend().continuity()?, call).await?)
         }
     }
 
@@ -266,7 +270,7 @@ pub trait ExecutionControl: Send + Sync {
         id: InstanceId,
         key: &str,
     ) -> Result<Option<serde_json::Value>, StorageError> {
-        ResourceStore::get_externalized_state(self.backend(), id, key).await
+        ResourceStore::get_externalized_state(self.backend().resources()?, id, key).await
     }
     async fn merge_context_data(
         &self,
@@ -329,7 +333,7 @@ pub trait ExecutionControl: Send + Sync {
             held(
                 claim,
                 ResourceStore::save_externalized_state_claimed(
-                    self.backend(),
+                    self.backend().resources()?,
                     id,
                     key,
                     value,
@@ -338,7 +342,7 @@ pub trait ExecutionControl: Send + Sync {
                 .await?,
             )
         } else {
-            ResourceStore::save_externalized_state(self.backend(), id, key, value)
+            ResourceStore::save_externalized_state(self.backend().resources()?, id, key, value)
                 .await
                 .map_err(EngineError::Storage)
         }
@@ -447,7 +451,7 @@ pub trait ExecutionControl: Send + Sync {
         if let Some(claim) = self.execution_claim() {
             same_instance(claim, id)?;
             ContinuityStore::retire_effect_attempts_for_blocks_claimed(
-                self.backend(),
+                self.backend().continuity()?,
                 tenant,
                 id,
                 blocks,
@@ -456,9 +460,14 @@ pub trait ExecutionControl: Send + Sync {
             .await?
             .ok_or(EngineError::ClaimLost { instance_id: id })
         } else {
-            ContinuityStore::retire_effect_attempts_for_blocks(self.backend(), tenant, id, blocks)
-                .await
-                .map_err(EngineError::Storage)
+            ContinuityStore::retire_effect_attempts_for_blocks(
+                self.backend().continuity()?,
+                tenant,
+                id,
+                blocks,
+            )
+            .await
+            .map_err(EngineError::Storage)
         }
     }
     async fn conditional_update_claimed_instance_state(

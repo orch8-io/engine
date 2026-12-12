@@ -38,7 +38,9 @@ fn device(device_id: &str, tenant_id: &str, push_token: Option<&str>) -> MobileD
 }
 
 async fn register(s: &impl Store, registration: MobileDevice) {
-    s.register_mobile_device(&registration).await.unwrap();
+    async { s.register_mobile_device(&registration).await }
+        .await
+        .unwrap();
 }
 
 /// Registers `device-a` for `tenant-a` with `token-a`.
@@ -137,12 +139,16 @@ async fn command_with_wake_persists_command_and_claimable_wake(s: &impl Store) {
         created_at: String::new(),
         acked_at: None,
     };
-    let wake_id = s
-        .create_mobile_command_with_wake(&command, "tenant-a", now)
+    let wake_id = async {
+        s.create_mobile_command_with_wake(&command, "tenant-a", now)
+            .await
+    }
+    .await
+    .unwrap();
+    assert_eq!(claim_one(s, now).await.id, wake_id);
+    let pending = async { s.fetch_pending_commands("device-a", 10).await }
         .await
         .unwrap();
-    assert_eq!(claim_one(s, now).await.id, wake_id);
-    let pending = s.fetch_pending_commands("device-a", 10).await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].id, "cmd-1");
 }
@@ -333,7 +339,10 @@ async fn invalid_token_quarantines_the_device_and_stops_its_wakes(s: &impl Store
         .await
         .unwrap();
 
-    let quarantined = s.get_mobile_device("device-a").await.unwrap().unwrap();
+    let quarantined = async { s.get_mobile_device("device-a").await }
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!quarantined.active);
     assert_eq!(quarantined.push_token, None);
     enqueue(s, "cmd-2", now).await;
@@ -348,7 +357,10 @@ async fn other_terminal_reasons_keep_the_device_registered(s: &impl Store) {
     s.record_wake_outcome(&wake, &terminal(PushTerminalReason::PermanentFailure), now)
         .await
         .unwrap();
-    let registered = s.get_mobile_device("device-a").await.unwrap().unwrap();
+    let registered = async { s.get_mobile_device("device-a").await }
+        .await
+        .unwrap()
+        .unwrap();
     assert!(registered.active);
     assert_eq!(registered.push_token.as_deref(), Some("token-a"));
 }
@@ -362,19 +374,27 @@ async fn invalid_token_cleanup_spares_a_token_reregistered_mid_flight(s: &impl S
     s.record_wake_outcome(&wake, &terminal(PushTerminalReason::InvalidToken), now)
         .await
         .unwrap();
-    let registered = s.get_mobile_device("device-a").await.unwrap().unwrap();
+    let registered = async { s.get_mobile_device("device-a").await }
+        .await
+        .unwrap()
+        .unwrap();
     assert!(registered.active);
     assert_eq!(registered.push_token.as_deref(), Some("token-b"));
 }
 
 async fn device_registration_refuses_cross_tenant_overwrite(s: &impl Store) {
     standard(s).await;
-    let err = s
-        .register_mobile_device(&device("device-a", "tenant-b", Some("attacker")))
-        .await
-        .unwrap_err();
+    let err = async {
+        s.register_mobile_device(&device("device-a", "tenant-b", Some("attacker")))
+            .await
+    }
+    .await
+    .unwrap_err();
     assert!(matches!(err, StorageError::Conflict(_)), "got {err:?}");
-    let registered = s.get_mobile_device("device-a").await.unwrap().unwrap();
+    let registered = async { s.get_mobile_device("device-a").await }
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(registered.tenant_id, "tenant-a");
     assert_eq!(registered.push_token.as_deref(), Some("token-a"));
 }

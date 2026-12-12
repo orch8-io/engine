@@ -19,6 +19,12 @@ pub enum StorageError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("event cursor is ahead of committed history")]
+    InvalidEventCursor,
+
+    #[error("event cursor expired; resume after sequence {resume_after}")]
+    ExpiredEventCursor { resume_after: u64 },
+
     /// A durable admission or usage ceiling was reached. Distinct from a
     /// uniqueness conflict so APIs can return retry/backoff semantics.
     #[error("quota exceeded: {0}")]

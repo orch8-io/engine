@@ -385,17 +385,20 @@ impl InstanceLifecycleManager {
         else {
             return Ok(0);
         };
-        let deleted = self
-            .storage
-            .delete_terminal_instances(cutoff, TERMINAL_PURGE_BATCH)
-            .await?;
+        let deleted = async {
+            self.storage
+                .resources()?
+                .delete_terminal_instances(cutoff, TERMINAL_PURGE_BATCH)
+                .await
+        }
+        .await?;
         if deleted > 0 {
             info!(deleted, "purged terminal instances past retention");
         }
         let now = std::time::Instant::now();
         self.sweep_finished_delegations(now).await;
         if self.compaction_due(deleted, now) {
-            self.storage.compact_storage().await?;
+            async { self.storage.resources()?.compact_storage().await }.await?;
         }
         Ok(deleted)
     }
@@ -602,6 +605,23 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // Terminal retention must keep owed policies. Deliver the fixture's
+        // no-op terminal policies through the real scheduler before asserting
+        // age-based GC; zero permits keep the unrelated live run untouched.
+        crate::storage::scopes::test_support::drain_noop_terminal_policies(
+            lifecycle.storage.clone(),
+        )
+        .await;
+        assert_eq!(
+            lifecycle
+                .storage
+                .get_instance(live)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            InstanceState::Scheduled
+        );
         let long_ago = (chrono::Utc::now() - chrono::Duration::days(40))
             .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
         for id in [old, live] {

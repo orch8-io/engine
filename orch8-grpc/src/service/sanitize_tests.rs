@@ -160,12 +160,16 @@ async fn resource_warmup_dates_reject_invalid_values_without_mutation() {
         .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
     assert!(
-        service
-            .storage
-            .list_pool_resources(pool.id)
-            .await
-            .unwrap()
-            .is_empty()
+        async {
+            service
+                .storage
+                .resources()?
+                .list_pool_resources(pool.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_empty()
     );
     let response = service
         .add_resource(Request::new(AddResourceRequest {
@@ -186,12 +190,16 @@ async fn resource_warmup_dates_reject_invalid_values_without_mutation() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
-    let persisted = service
-        .storage
-        .list_pool_resources(pool.id)
-        .await
-        .unwrap()
-        .remove(0);
+    let persisted = async {
+        service
+            .storage
+            .resources()?
+            .list_pool_resources(pool.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .remove(0);
     assert_eq!(persisted.warmup_start, resource.warmup_start);
     assert_eq!(persisted.name, resource.name);
 }

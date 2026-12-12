@@ -4,10 +4,9 @@
 //! cargo test -p orch8-storage --test mobile_sync_coverage
 //! ```
 
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::sqlite::SqliteStorage;
-use orch8_storage::{
-    MobileApprovalRequest, MobileCommand, MobileDevice, MobileInstanceStatus, MobileSyncStore,
-};
+use orch8_storage::{MobileApprovalRequest, MobileCommand, MobileDevice, MobileInstanceStatus};
 
 async fn store() -> SqliteStorage {
     SqliteStorage::in_memory().await.unwrap()
@@ -79,9 +78,14 @@ fn make_command(device_id: &str, cmd_type: &str) -> MobileCommand {
 async fn register_and_get_device() {
     let s = store().await;
     let device = make_device("dev-1", "t1");
-    s.register_mobile_device(&device).await.unwrap();
+    async { s.mobile_sync()?.register_mobile_device(&device).await }
+        .await
+        .unwrap();
 
-    let fetched = s.get_mobile_device("dev-1").await.unwrap().unwrap();
+    let fetched = async { s.mobile_sync()?.get_mobile_device("dev-1").await }
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(fetched.device_id, "dev-1");
     assert_eq!(fetched.tenant_id, "t1");
     assert_eq!(fetched.platform, "ios");
@@ -94,13 +98,20 @@ async fn register_device_upserts_on_conflict() {
     let s = store().await;
     let mut device = make_device("dev-1", "t1");
     device.platform = "ios".into();
-    s.register_mobile_device(&device).await.unwrap();
+    async { s.mobile_sync()?.register_mobile_device(&device).await }
+        .await
+        .unwrap();
 
     device.platform = "android".into();
     device.push_token = Some("new_tok".into());
-    s.register_mobile_device(&device).await.unwrap();
+    async { s.mobile_sync()?.register_mobile_device(&device).await }
+        .await
+        .unwrap();
 
-    let fetched = s.get_mobile_device("dev-1").await.unwrap().unwrap();
+    let fetched = async { s.mobile_sync()?.get_mobile_device("dev-1").await }
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(fetched.platform, "android");
     assert_eq!(fetched.push_token.as_deref(), Some("new_tok"));
 }
@@ -108,18 +119,32 @@ async fn register_device_upserts_on_conflict() {
 #[tokio::test]
 async fn get_nonexistent_device_returns_none() {
     let s = store().await;
-    assert!(s.get_mobile_device("nope").await.unwrap().is_none());
+    assert!(
+        async { s.mobile_sync()?.get_mobile_device("nope").await }
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
 async fn update_device_last_sync() {
     let s = store().await;
-    s.register_mobile_device(&make_device("dev-1", "t1"))
+    async {
+        s.mobile_sync()?
+            .register_mobile_device(&make_device("dev-1", "t1"))
+            .await
+    }
+    .await
+    .unwrap();
+    async { s.mobile_sync()?.update_device_last_sync("dev-1").await }
         .await
         .unwrap();
-    s.update_device_last_sync("dev-1").await.unwrap();
 
-    let fetched = s.get_mobile_device("dev-1").await.unwrap().unwrap();
+    let fetched = async { s.mobile_sync()?.get_mobile_device("dev-1").await }
+        .await
+        .unwrap()
+        .unwrap();
     assert!(fetched.last_sync_at.is_some());
 }
 
@@ -130,28 +155,48 @@ async fn update_device_last_sync() {
 #[tokio::test]
 async fn list_devices_all() {
     let s = store().await;
-    s.register_mobile_device(&make_device("d1", "t1"))
-        .await
-        .unwrap();
-    s.register_mobile_device(&make_device("d2", "t2"))
-        .await
-        .unwrap();
+    async {
+        s.mobile_sync()?
+            .register_mobile_device(&make_device("d1", "t1"))
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        s.mobile_sync()?
+            .register_mobile_device(&make_device("d2", "t2"))
+            .await
+    }
+    .await
+    .unwrap();
 
-    let all = s.list_mobile_devices(None, 100).await.unwrap();
+    let all = async { s.mobile_sync()?.list_mobile_devices(None, 100).await }
+        .await
+        .unwrap();
     assert_eq!(all.len(), 2);
 }
 
 #[tokio::test]
 async fn list_devices_by_tenant() {
     let s = store().await;
-    s.register_mobile_device(&make_device("d1", "t1"))
-        .await
-        .unwrap();
-    s.register_mobile_device(&make_device("d2", "t2"))
-        .await
-        .unwrap();
+    async {
+        s.mobile_sync()?
+            .register_mobile_device(&make_device("d1", "t1"))
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        s.mobile_sync()?
+            .register_mobile_device(&make_device("d2", "t2"))
+            .await
+    }
+    .await
+    .unwrap();
 
-    let t1 = s.list_mobile_devices(Some("t1"), 100).await.unwrap();
+    let t1 = async { s.mobile_sync()?.list_mobile_devices(Some("t1"), 100).await }
+        .await
+        .unwrap();
     assert_eq!(t1.len(), 1);
     assert_eq!(t1[0].device_id, "d1");
 }
@@ -160,11 +205,17 @@ async fn list_devices_by_tenant() {
 async fn list_devices_respects_limit() {
     let s = store().await;
     for i in 0..5 {
-        s.register_mobile_device(&make_device(&format!("d{i}"), "t1"))
-            .await
-            .unwrap();
+        async {
+            s.mobile_sync()?
+                .register_mobile_device(&make_device(&format!("d{i}"), "t1"))
+                .await
+        }
+        .await
+        .unwrap();
     }
-    let limited = s.list_mobile_devices(None, 2).await.unwrap();
+    let limited = async { s.mobile_sync()?.list_mobile_devices(None, 2).await }
+        .await
+        .unwrap();
     assert_eq!(limited.len(), 2);
 }
 
@@ -175,34 +226,56 @@ async fn list_devices_respects_limit() {
 #[tokio::test]
 async fn mark_stale_devices_inactive() {
     let s = store().await;
-    s.register_mobile_device(&make_device("d1", "t1"))
+    async {
+        s.mobile_sync()?
+            .register_mobile_device(&make_device("d1", "t1"))
+            .await
+    }
+    .await
+    .unwrap();
+    async { s.mobile_sync()?.update_device_last_sync("d1").await }
         .await
         .unwrap();
-    s.update_device_last_sync("d1").await.unwrap();
 
     // Sleep so last_sync_at is strictly in the past relative to `datetime('now')`
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-    let count = s.mark_stale_devices_inactive(1).await.unwrap();
+    let count = async { s.mobile_sync()?.mark_stale_devices_inactive(1).await }
+        .await
+        .unwrap();
     assert_eq!(count, 1);
 
-    let device = s.get_mobile_device("d1").await.unwrap().unwrap();
+    let device = async { s.mobile_sync()?.get_mobile_device("d1").await }
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!device.active);
 }
 
 #[tokio::test]
 async fn mark_stale_skips_recently_synced() {
     let s = store().await;
-    s.register_mobile_device(&make_device("d1", "t1"))
+    async {
+        s.mobile_sync()?
+            .register_mobile_device(&make_device("d1", "t1"))
+            .await
+    }
+    .await
+    .unwrap();
+    async { s.mobile_sync()?.update_device_last_sync("d1").await }
         .await
         .unwrap();
-    s.update_device_last_sync("d1").await.unwrap();
 
     // Very large threshold — device should not be marked stale
-    let count = s.mark_stale_devices_inactive(999_999).await.unwrap();
+    let count = async { s.mobile_sync()?.mark_stale_devices_inactive(999_999).await }
+        .await
+        .unwrap();
     assert_eq!(count, 0);
 
-    let device = s.get_mobile_device("d1").await.unwrap().unwrap();
+    let device = async { s.mobile_sync()?.get_mobile_device("d1").await }
+        .await
+        .unwrap()
+        .unwrap();
     assert!(device.active);
 }
 
@@ -213,17 +286,30 @@ async fn mark_stale_skips_recently_synced() {
 #[tokio::test]
 async fn upsert_and_list_instance_status() {
     let s = store().await;
-    s.register_mobile_device(&make_device("d1", "t1"))
-        .await
-        .unwrap();
+    async {
+        s.mobile_sync()?
+            .register_mobile_device(&make_device("d1", "t1"))
+            .await
+    }
+    .await
+    .unwrap();
 
     let status = make_status("d1", "inst-1");
-    s.upsert_mobile_instance_status(&status).await.unwrap();
+    async {
+        s.mobile_sync()?
+            .upsert_mobile_instance_status(&status)
+            .await
+    }
+    .await
+    .unwrap();
 
-    let items = s
-        .list_mobile_instance_status(None, Some("d1"), 100)
-        .await
-        .unwrap();
+    let items = async {
+        s.mobile_sync()?
+            .list_mobile_instance_status(None, Some("d1"), 100)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].instance_id, "inst-1");
     assert_eq!(items[0].state, "running");
@@ -237,16 +323,31 @@ async fn upsert_and_list_instance_status() {
 async fn upsert_instance_status_updates_on_conflict() {
     let s = store().await;
     let mut status = make_status("d1", "inst-1");
-    s.upsert_mobile_instance_status(&status).await.unwrap();
+    async {
+        s.mobile_sync()?
+            .upsert_mobile_instance_status(&status)
+            .await
+    }
+    .await
+    .unwrap();
 
     status.state = "completed".into();
     status.current_step = None;
-    s.upsert_mobile_instance_status(&status).await.unwrap();
+    async {
+        s.mobile_sync()?
+            .upsert_mobile_instance_status(&status)
+            .await
+    }
+    .await
+    .unwrap();
 
-    let items = s
-        .list_mobile_instance_status(None, Some("d1"), 100)
-        .await
-        .unwrap();
+    let items = async {
+        s.mobile_sync()?
+            .list_mobile_instance_status(None, Some("d1"), 100)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].state, "completed");
     assert!(items[0].current_step.is_none());
@@ -255,24 +356,43 @@ async fn upsert_instance_status_updates_on_conflict() {
 #[tokio::test]
 async fn list_instance_status_by_tenant() {
     let s = store().await;
-    s.register_mobile_device(&make_device("d1", "t1"))
-        .await
-        .unwrap();
-    s.register_mobile_device(&make_device("d2", "t2"))
-        .await
-        .unwrap();
+    async {
+        s.mobile_sync()?
+            .register_mobile_device(&make_device("d1", "t1"))
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        s.mobile_sync()?
+            .register_mobile_device(&make_device("d2", "t2"))
+            .await
+    }
+    .await
+    .unwrap();
 
-    s.upsert_mobile_instance_status(&make_status("d1", "i1"))
-        .await
-        .unwrap();
-    s.upsert_mobile_instance_status(&make_status("d2", "i2"))
-        .await
-        .unwrap();
+    async {
+        s.mobile_sync()?
+            .upsert_mobile_instance_status(&make_status("d1", "i1"))
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        s.mobile_sync()?
+            .upsert_mobile_instance_status(&make_status("d2", "i2"))
+            .await
+    }
+    .await
+    .unwrap();
 
-    let t1 = s
-        .list_mobile_instance_status(Some("t1"), None, 100)
-        .await
-        .unwrap();
+    let t1 = async {
+        s.mobile_sync()?
+            .list_mobile_instance_status(Some("t1"), None, 100)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(t1.len(), 1);
     assert_eq!(t1[0].device_id, "d1");
 }
@@ -285,14 +405,21 @@ async fn upsert_instance_status_batch() {
         make_status("d1", "i2"),
         make_status("d1", "i3"),
     ];
-    s.upsert_mobile_instance_status_batch(&statuses)
-        .await
-        .unwrap();
+    async {
+        s.mobile_sync()?
+            .upsert_mobile_instance_status_batch(&statuses)
+            .await
+    }
+    .await
+    .unwrap();
 
-    let items = s
-        .list_mobile_instance_status(None, Some("d1"), 100)
-        .await
-        .unwrap();
+    let items = async {
+        s.mobile_sync()?
+            .list_mobile_instance_status(None, Some("d1"), 100)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(items.len(), 3);
 }
 
@@ -306,10 +433,15 @@ async fn insert_and_get_approval() {
     let approval = make_approval("d1", "inst-1", "block-1");
     let id = approval.id.clone();
 
-    let inserted = s.insert_mobile_approval(&approval).await.unwrap();
+    let inserted = async { s.mobile_sync()?.insert_mobile_approval(&approval).await }
+        .await
+        .unwrap();
     assert!(inserted);
 
-    let fetched = s.get_mobile_approval(&id).await.unwrap().unwrap();
+    let fetched = async { s.mobile_sync()?.get_mobile_approval(&id).await }
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(fetched.id, id);
     assert_eq!(fetched.state, "pending");
     assert_eq!(fetched.device_id, "d1");
@@ -321,11 +453,17 @@ async fn insert_and_get_approval() {
 async fn insert_approval_deduplicates() {
     let s = store().await;
     let a1 = make_approval("d1", "inst-1", "block-1");
-    assert!(s.insert_mobile_approval(&a1).await.unwrap());
+    assert!(
+        async { s.mobile_sync()?.insert_mobile_approval(&a1).await }
+            .await
+            .unwrap()
+    );
 
     let mut a2 = make_approval("d1", "inst-1", "block-1");
     a2.id = uuid::Uuid::new_v4().to_string();
-    let inserted = s.insert_mobile_approval(&a2).await.unwrap();
+    let inserted = async { s.mobile_sync()?.insert_mobile_approval(&a2).await }
+        .await
+        .unwrap();
     assert!(!inserted);
 }
 
@@ -334,13 +472,18 @@ async fn resolve_approval() {
     let s = store().await;
     let approval = make_approval("d1", "inst-1", "block-1");
     let id = approval.id.clone();
-    s.insert_mobile_approval(&approval).await.unwrap();
-
-    let resolved = s
-        .resolve_mobile_approval(&id, r#"{"choice":"yes"}"#)
+    async { s.mobile_sync()?.insert_mobile_approval(&approval).await }
         .await
-        .unwrap()
         .unwrap();
+
+    let resolved = async {
+        s.mobile_sync()?
+            .resolve_mobile_approval(&id, r#"{"choice":"yes"}"#)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(resolved.state, "resolved");
     assert_eq!(resolved.resolution.as_deref(), Some(r#"{"choice":"yes"}"#));
     assert!(resolved.resolved_at.is_some());
@@ -351,34 +494,65 @@ async fn resolve_already_resolved_returns_none() {
     let s = store().await;
     let approval = make_approval("d1", "inst-1", "block-1");
     let id = approval.id.clone();
-    s.insert_mobile_approval(&approval).await.unwrap();
+    async { s.mobile_sync()?.insert_mobile_approval(&approval).await }
+        .await
+        .unwrap();
 
-    s.resolve_mobile_approval(&id, r#""yes""#).await.unwrap();
-    let second = s.resolve_mobile_approval(&id, r#""no""#).await.unwrap();
+    async {
+        s.mobile_sync()?
+            .resolve_mobile_approval(&id, r#""yes""#)
+            .await
+    }
+    .await
+    .unwrap();
+    let second = async {
+        s.mobile_sync()?
+            .resolve_mobile_approval(&id, r#""no""#)
+            .await
+    }
+    .await
+    .unwrap();
     assert!(second.is_none());
 }
 
 #[tokio::test]
 async fn resolve_nonexistent_approval_returns_none() {
     let s = store().await;
-    let result = s
-        .resolve_mobile_approval("nonexistent", r#""yes""#)
-        .await
-        .unwrap();
+    let result = async {
+        s.mobile_sync()?
+            .resolve_mobile_approval("nonexistent", r#""yes""#)
+            .await
+    }
+    .await
+    .unwrap();
     assert!(result.is_none());
 }
 
 #[tokio::test]
 async fn list_approvals_all() {
     let s = store().await;
-    s.insert_mobile_approval(&make_approval("d1", "i1", "b1"))
-        .await
-        .unwrap();
-    s.insert_mobile_approval(&make_approval("d1", "i2", "b2"))
-        .await
-        .unwrap();
+    async {
+        s.mobile_sync()?
+            .insert_mobile_approval(&make_approval("d1", "i1", "b1"))
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        s.mobile_sync()?
+            .insert_mobile_approval(&make_approval("d1", "i2", "b2"))
+            .await
+    }
+    .await
+    .unwrap();
 
-    let all = s.list_mobile_approvals(None, None, 100).await.unwrap();
+    let all = async {
+        s.mobile_sync()?
+            .list_mobile_approvals(None, None, 100)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(all.len(), 2);
 }
 
@@ -390,13 +564,20 @@ async fn list_approvals_by_tenant() {
     let mut a2 = make_approval("d1", "i2", "b2");
     a2.tenant_id = "t2".into();
 
-    s.insert_mobile_approval(&a1).await.unwrap();
-    s.insert_mobile_approval(&a2).await.unwrap();
-
-    let t1 = s
-        .list_mobile_approvals(Some("t1"), None, 100)
+    async { s.mobile_sync()?.insert_mobile_approval(&a1).await }
         .await
         .unwrap();
+    async { s.mobile_sync()?.insert_mobile_approval(&a2).await }
+        .await
+        .unwrap();
+
+    let t1 = async {
+        s.mobile_sync()?
+            .list_mobile_approvals(Some("t1"), None, 100)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(t1.len(), 1);
 }
 
@@ -405,23 +586,41 @@ async fn list_approvals_by_state() {
     let s = store().await;
     let a1 = make_approval("d1", "i1", "b1");
     let id = a1.id.clone();
-    s.insert_mobile_approval(&a1).await.unwrap();
-    s.insert_mobile_approval(&make_approval("d1", "i2", "b2"))
+    async { s.mobile_sync()?.insert_mobile_approval(&a1).await }
         .await
         .unwrap();
+    async {
+        s.mobile_sync()?
+            .insert_mobile_approval(&make_approval("d1", "i2", "b2"))
+            .await
+    }
+    .await
+    .unwrap();
 
-    s.resolve_mobile_approval(&id, r#""yes""#).await.unwrap();
+    async {
+        s.mobile_sync()?
+            .resolve_mobile_approval(&id, r#""yes""#)
+            .await
+    }
+    .await
+    .unwrap();
 
-    let pending = s
-        .list_mobile_approvals(None, Some("pending"), 100)
-        .await
-        .unwrap();
+    let pending = async {
+        s.mobile_sync()?
+            .list_mobile_approvals(None, Some("pending"), 100)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(pending.len(), 1);
 
-    let resolved = s
-        .list_mobile_approvals(None, Some("resolved"), 100)
-        .await
-        .unwrap();
+    let resolved = async {
+        s.mobile_sync()?
+            .list_mobile_approvals(None, Some("resolved"), 100)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(resolved.len(), 1);
 }
 
@@ -434,15 +633,22 @@ async fn expire_approvals_with_zero_timeout() {
     let s = store().await;
     let mut approval = make_approval("d1", "i1", "b1");
     approval.timeout_secs = Some(0);
-    s.insert_mobile_approval(&approval).await.unwrap();
+    async { s.mobile_sync()?.insert_mobile_approval(&approval).await }
+        .await
+        .unwrap();
 
     // SQLite uses second-level precision; sleep so expiry time is strictly past
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-    let expired = s.expire_mobile_approvals().await.unwrap();
+    let expired = async { s.mobile_sync()?.expire_mobile_approvals().await }
+        .await
+        .unwrap();
     assert_eq!(expired, 1);
 
-    let fetched = s.get_mobile_approval(&approval.id).await.unwrap().unwrap();
+    let fetched = async { s.mobile_sync()?.get_mobile_approval(&approval.id).await }
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(fetched.state, "expired");
 }
 
@@ -451,9 +657,13 @@ async fn expire_skips_approvals_without_timeout() {
     let s = store().await;
     let mut approval = make_approval("d1", "i1", "b1");
     approval.timeout_secs = None;
-    s.insert_mobile_approval(&approval).await.unwrap();
+    async { s.mobile_sync()?.insert_mobile_approval(&approval).await }
+        .await
+        .unwrap();
 
-    let expired = s.expire_mobile_approvals().await.unwrap();
+    let expired = async { s.mobile_sync()?.expire_mobile_approvals().await }
+        .await
+        .unwrap();
     assert_eq!(expired, 0);
 }
 
@@ -464,20 +674,36 @@ async fn expire_skips_approvals_without_timeout() {
 #[tokio::test]
 async fn create_and_fetch_pending_commands() {
     let s = store().await;
-    s.create_mobile_command(&make_command("d1", "complete_step"))
-        .await
-        .unwrap();
-    s.create_mobile_command(&make_command("d1", "start_workflow"))
-        .await
-        .unwrap();
-    s.create_mobile_command(&make_command("d2", "other"))
-        .await
-        .unwrap();
+    async {
+        s.mobile_sync()?
+            .create_mobile_command(&make_command("d1", "complete_step"))
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        s.mobile_sync()?
+            .create_mobile_command(&make_command("d1", "start_workflow"))
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        s.mobile_sync()?
+            .create_mobile_command(&make_command("d2", "other"))
+            .await
+    }
+    .await
+    .unwrap();
 
-    let d1_cmds = s.fetch_pending_commands("d1", 100).await.unwrap();
+    let d1_cmds = async { s.mobile_sync()?.fetch_pending_commands("d1", 100).await }
+        .await
+        .unwrap();
     assert_eq!(d1_cmds.len(), 2);
 
-    let d2_cmds = s.fetch_pending_commands("d2", 100).await.unwrap();
+    let d2_cmds = async { s.mobile_sync()?.fetch_pending_commands("d2", 100).await }
+        .await
+        .unwrap();
     assert_eq!(d2_cmds.len(), 1);
 }
 
@@ -485,18 +711,30 @@ async fn create_and_fetch_pending_commands() {
 async fn fetch_pending_commands_respects_limit() {
     let s = store().await;
     for _ in 0..5 {
-        s.create_mobile_command(&make_command("d1", "test"))
-            .await
-            .unwrap();
+        async {
+            s.mobile_sync()?
+                .create_mobile_command(&make_command("d1", "test"))
+                .await
+        }
+        .await
+        .unwrap();
     }
-    let limited = s.fetch_pending_commands("d1", 2).await.unwrap();
+    let limited = async { s.mobile_sync()?.fetch_pending_commands("d1", 2).await }
+        .await
+        .unwrap();
     assert_eq!(limited.len(), 2);
 }
 
 #[tokio::test]
 async fn fetch_pending_returns_empty_for_unknown_device() {
     let s = store().await;
-    let cmds = s.fetch_pending_commands("no-device", 100).await.unwrap();
+    let cmds = async {
+        s.mobile_sync()?
+            .fetch_pending_commands("no-device", 100)
+            .await
+    }
+    .await
+    .unwrap();
     assert!(cmds.is_empty());
 }
 
@@ -507,16 +745,25 @@ async fn ack_commands() {
     let cmd2 = make_command("d1", "test");
     let id1 = cmd1.id.clone();
     let id2 = cmd2.id.clone();
-    s.create_mobile_command(&cmd1).await.unwrap();
-    s.create_mobile_command(&cmd2).await.unwrap();
-
-    let acked = s
-        .ack_mobile_commands("d1", std::slice::from_ref(&id1))
+    async { s.mobile_sync()?.create_mobile_command(&cmd1).await }
         .await
         .unwrap();
+    async { s.mobile_sync()?.create_mobile_command(&cmd2).await }
+        .await
+        .unwrap();
+
+    let acked = async {
+        s.mobile_sync()?
+            .ack_mobile_commands("d1", std::slice::from_ref(&id1))
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(acked, 1);
 
-    let pending = s.fetch_pending_commands("d1", 100).await.unwrap();
+    let pending = async { s.mobile_sync()?.fetch_pending_commands("d1", 100).await }
+        .await
+        .unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].id, id2);
 }
@@ -524,7 +771,9 @@ async fn ack_commands() {
 #[tokio::test]
 async fn ack_empty_list_returns_zero() {
     let s = store().await;
-    let count = s.ack_mobile_commands("d1", &[]).await.unwrap();
+    let count = async { s.mobile_sync()?.ack_mobile_commands("d1", &[]).await }
+        .await
+        .unwrap();
     assert_eq!(count, 0);
 }
 
@@ -533,12 +782,18 @@ async fn ack_wrong_device_ignores() {
     let s = store().await;
     let cmd = make_command("d1", "test");
     let id = cmd.id.clone();
-    s.create_mobile_command(&cmd).await.unwrap();
+    async { s.mobile_sync()?.create_mobile_command(&cmd).await }
+        .await
+        .unwrap();
 
-    let acked = s.ack_mobile_commands("d2", &[id]).await.unwrap();
+    let acked = async { s.mobile_sync()?.ack_mobile_commands("d2", &[id]).await }
+        .await
+        .unwrap();
     assert_eq!(acked, 0);
 
-    let still_pending = s.fetch_pending_commands("d1", 100).await.unwrap();
+    let still_pending = async { s.mobile_sync()?.fetch_pending_commands("d1", 100).await }
+        .await
+        .unwrap();
     assert_eq!(still_pending.len(), 1);
 }
 
@@ -551,56 +806,84 @@ async fn cleanup_acked_commands() {
     let s = store().await;
     let cmd = make_command("d1", "test");
     let id = cmd.id.clone();
-    s.create_mobile_command(&cmd).await.unwrap();
-    s.ack_mobile_commands("d1", &[id]).await.unwrap();
+    async { s.mobile_sync()?.create_mobile_command(&cmd).await }
+        .await
+        .unwrap();
+    async { s.mobile_sync()?.ack_mobile_commands("d1", &[id]).await }
+        .await
+        .unwrap();
 
     // acked_at was set to datetime('now'); sleep so it's strictly past
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-    let cleaned = s.cleanup_acked_commands(1).await.unwrap();
+    let cleaned = async { s.mobile_sync()?.cleanup_acked_commands(1).await }
+        .await
+        .unwrap();
     assert_eq!(cleaned, 1);
 
-    let pending = s.fetch_pending_commands("d1", 100).await.unwrap();
+    let pending = async { s.mobile_sync()?.fetch_pending_commands("d1", 100).await }
+        .await
+        .unwrap();
     assert!(pending.is_empty());
 }
 
 #[tokio::test]
 async fn cleanup_acked_skips_unacked() {
     let s = store().await;
-    s.create_mobile_command(&make_command("d1", "test"))
+    async {
+        s.mobile_sync()?
+            .create_mobile_command(&make_command("d1", "test"))
+            .await
+    }
+    .await
+    .unwrap();
+
+    let cleaned = async { s.mobile_sync()?.cleanup_acked_commands(0).await }
         .await
         .unwrap();
-
-    let cleaned = s.cleanup_acked_commands(0).await.unwrap();
     assert_eq!(cleaned, 0);
 
-    let pending = s.fetch_pending_commands("d1", 100).await.unwrap();
+    let pending = async { s.mobile_sync()?.fetch_pending_commands("d1", 100).await }
+        .await
+        .unwrap();
     assert_eq!(pending.len(), 1);
 }
 
 #[tokio::test]
 async fn cleanup_expired_commands() {
     let s = store().await;
-    s.create_mobile_command(&make_command("d1", "test"))
-        .await
-        .unwrap();
+    async {
+        s.mobile_sync()?
+            .create_mobile_command(&make_command("d1", "test"))
+            .await
+    }
+    .await
+    .unwrap();
 
     // created_at was set to datetime('now'); sleep so it's strictly past
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-    let cleaned = s.cleanup_expired_commands(1).await.unwrap();
+    let cleaned = async { s.mobile_sync()?.cleanup_expired_commands(1).await }
+        .await
+        .unwrap();
     assert_eq!(cleaned, 1);
 }
 
 #[tokio::test]
 async fn cleanup_expired_skips_recent() {
     let s = store().await;
-    s.create_mobile_command(&make_command("d1", "test"))
-        .await
-        .unwrap();
+    async {
+        s.mobile_sync()?
+            .create_mobile_command(&make_command("d1", "test"))
+            .await
+    }
+    .await
+    .unwrap();
 
     // Very long TTL — nothing should be cleaned
-    let cleaned = s.cleanup_expired_commands(999_999).await.unwrap();
+    let cleaned = async { s.mobile_sync()?.cleanup_expired_commands(999_999).await }
+        .await
+        .unwrap();
     assert_eq!(cleaned, 0);
 }
 
@@ -613,33 +896,49 @@ async fn full_sync_lifecycle() {
     let s = store().await;
 
     // 1. Register device
-    s.register_mobile_device(&make_device("d1", "t1"))
-        .await
-        .unwrap();
+    async {
+        s.mobile_sync()?
+            .register_mobile_device(&make_device("d1", "t1"))
+            .await
+    }
+    .await
+    .unwrap();
 
     // 2. Upsert instance status
-    s.upsert_mobile_instance_status(&make_status("d1", "inst-1"))
-        .await
-        .unwrap();
+    async {
+        s.mobile_sync()?
+            .upsert_mobile_instance_status(&make_status("d1", "inst-1"))
+            .await
+    }
+    .await
+    .unwrap();
 
     // 3. Insert approval
     let approval = make_approval("d1", "inst-1", "wait_for_input");
     let approval_id = approval.id.clone();
-    s.insert_mobile_approval(&approval).await.unwrap();
-
-    // 4. Verify pending approval
-    let pending = s
-        .list_mobile_approvals(Some("t1"), Some("pending"), 100)
+    async { s.mobile_sync()?.insert_mobile_approval(&approval).await }
         .await
         .unwrap();
+
+    // 4. Verify pending approval
+    let pending = async {
+        s.mobile_sync()?
+            .list_mobile_approvals(Some("t1"), Some("pending"), 100)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(pending.len(), 1);
 
     // 5. Resolve approval
-    let resolved = s
-        .resolve_mobile_approval(&approval_id, r#"{"approved":true}"#)
-        .await
-        .unwrap()
-        .unwrap();
+    let resolved = async {
+        s.mobile_sync()?
+            .resolve_mobile_approval(&approval_id, r#"{"approved":true}"#)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(resolved.state, "resolved");
 
     // 6. Create command for device
@@ -657,21 +956,34 @@ async fn full_sync_lifecycle() {
         acked_at: None,
     };
     let cmd_id = cmd.id.clone();
-    s.create_mobile_command(&cmd).await.unwrap();
+    async { s.mobile_sync()?.create_mobile_command(&cmd).await }
+        .await
+        .unwrap();
 
     // 7. Fetch and ack
-    let commands = s.fetch_pending_commands("d1", 50).await.unwrap();
+    let commands = async { s.mobile_sync()?.fetch_pending_commands("d1", 50).await }
+        .await
+        .unwrap();
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].command_type, "complete_step");
 
-    s.ack_mobile_commands("d1", &[cmd_id]).await.unwrap();
+    async { s.mobile_sync()?.ack_mobile_commands("d1", &[cmd_id]).await }
+        .await
+        .unwrap();
 
-    let after_ack = s.fetch_pending_commands("d1", 50).await.unwrap();
+    let after_ack = async { s.mobile_sync()?.fetch_pending_commands("d1", 50).await }
+        .await
+        .unwrap();
     assert!(after_ack.is_empty());
 
     // 8. Update last sync
-    s.update_device_last_sync("d1").await.unwrap();
-    let device = s.get_mobile_device("d1").await.unwrap().unwrap();
+    async { s.mobile_sync()?.update_device_last_sync("d1").await }
+        .await
+        .unwrap();
+    let device = async { s.mobile_sync()?.get_mobile_device("d1").await }
+        .await
+        .unwrap()
+        .unwrap();
     assert!(device.last_sync_at.is_some());
 }
 
@@ -682,20 +994,28 @@ async fn paged_approvals_keep_legacy_reads_and_stable_tied_ordering() {
         let mut approval = make_approval("device", &format!("run-{index}"), "gate");
         approval.id = format!("approval-{index}");
         approval.created_at = "2026-09-06T00:00:00Z".into();
-        s.insert_mobile_approval(&approval).await.unwrap();
+        async { s.mobile_sync()?.insert_mobile_approval(&approval).await }
+            .await
+            .unwrap();
     }
     sqlx::query("UPDATE mobile_approval_requests SET created_at = '2026-09-06T00:00:00Z'")
         .execute(s.pool())
         .await
         .unwrap();
-    let legacy = s
-        .list_mobile_approvals(Some("t1"), Some("pending"), 2)
-        .await
-        .unwrap();
-    let first = s
-        .list_mobile_approvals_page(Some("t1"), Some("pending"), 2, 0)
-        .await
-        .unwrap();
+    let legacy = async {
+        s.mobile_sync()?
+            .list_mobile_approvals(Some("t1"), Some("pending"), 2)
+            .await
+    }
+    .await
+    .unwrap();
+    let first = async {
+        s.mobile_sync()?
+            .list_mobile_approvals_page(Some("t1"), Some("pending"), 2, 0)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(
         legacy.iter().map(|item| &item.id).collect::<Vec<_>>(),
         first.iter().map(|item| &item.id).collect::<Vec<_>>()
@@ -703,11 +1023,15 @@ async fn paged_approvals_keep_legacy_reads_and_stable_tied_ordering() {
     let mut ids = Vec::new();
     for offset in [0, 2, 4] {
         ids.extend(
-            s.list_mobile_approvals_page(Some("t1"), Some("pending"), 2, offset)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|item| item.id),
+            async {
+                s.mobile_sync()?
+                    .list_mobile_approvals_page(Some("t1"), Some("pending"), 2, offset)
+                    .await
+            }
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id),
         );
     }
     assert_eq!(

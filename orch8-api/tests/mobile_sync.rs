@@ -4,6 +4,7 @@
 //! approval requests, command delivery, and adaptive sync intervals.
 
 use orch8_api::test_harness::spawn_test_server_with_mobile_sync;
+use orch8_storage::OptionalCapabilities as _;
 use reqwest::StatusCode;
 use serde_json::json;
 
@@ -816,29 +817,33 @@ async fn resolve_approval_twice_returns_not_found() {
 
 #[tokio::test]
 async fn mobile_approval_pages_cover_the_limit_boundary_and_preserve_tenant_scope() {
-    use orch8_storage::{MobileApprovalRequest, MobileSyncStore};
+    use orch8_storage::MobileApprovalRequest;
     let srv = spawn_test_server_with_mobile_sync().await;
     for index in 0..502 {
-        srv.storage
-            .insert_mobile_approval(&MobileApprovalRequest {
-                id: format!("approval-{index:04}"),
-                device_id: DEVICE_ID.into(),
-                tenant_id: if index == 501 { "other" } else { "tenant-1" }.into(),
-                instance_id: format!("run-{index}"),
-                block_id: "gate".into(),
-                sequence_name: None,
-                prompt: None,
-                choices: None,
-                store_as: None,
-                timeout_secs: None,
-                metadata: None,
-                state: "pending".into(),
-                resolution: None,
-                created_at: "2026-09-06T00:00:00Z".into(),
-                resolved_at: None,
-            })
-            .await
-            .unwrap();
+        async {
+            srv.storage
+                .mobile_sync()?
+                .insert_mobile_approval(&MobileApprovalRequest {
+                    id: format!("approval-{index:04}"),
+                    device_id: DEVICE_ID.into(),
+                    tenant_id: if index == 501 { "other" } else { "tenant-1" }.into(),
+                    instance_id: format!("run-{index}"),
+                    block_id: "gate".into(),
+                    sequence_name: None,
+                    prompt: None,
+                    choices: None,
+                    store_as: None,
+                    timeout_secs: None,
+                    metadata: None,
+                    state: "pending".into(),
+                    resolution: None,
+                    created_at: "2026-09-06T00:00:00Z".into(),
+                    resolved_at: None,
+                })
+                .await
+        }
+        .await
+        .unwrap();
     }
     let client = reqwest::Client::new();
     let mut ids = std::collections::HashSet::new();

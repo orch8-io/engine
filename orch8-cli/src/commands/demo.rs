@@ -1,5 +1,6 @@
 //! Self-contained product demonstrations that exercise real engine protocols.
 
+use orch8_storage::OptionalCapabilities as _;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
@@ -11,9 +12,7 @@ use orch8_engine::capsule::{
 };
 use orch8_storage::artifacts::ObjectArtifactStore;
 use orch8_storage::sqlite::SqliteStorage;
-use orch8_storage::{
-    ContinuityStore as _, InstanceStore as _, ResourceStore as _, SequenceStore as _,
-};
+use orch8_storage::{InstanceStore as _, SequenceStore as _};
 use orch8_types::checkpoint::Checkpoint;
 use orch8_types::context::ExecutionContext;
 use orch8_types::continuity::{
@@ -217,7 +216,13 @@ pub async fn run_portable_agent() -> Result<PortableAgentReport> {
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    cloud.create_continuity_execution(&source_execution).await?;
+    async {
+        cloud
+            .continuity()?
+            .create_continuity_execution(&source_execution)
+            .await
+    }
+    .await?;
 
     let first_transfer = transfer_capsule(
         &cloud,
@@ -299,10 +304,14 @@ async fn transfer_capsule(
         signing_key_id,
     )
     .await?;
-    let payload = source
-        .get_artifact(&capsule.manifest.payload_artifact.key)
-        .await?
-        .context("capsule payload is missing")?;
+    let payload = async {
+        source
+            .resources()?
+            .get_artifact(&capsule.manifest.payload_artifact.key)
+            .await
+    }
+    .await?
+    .context("capsule payload is missing")?;
     let untrusted_rejected = rejects_untrusted_capsule(
         destination,
         &capsule,
@@ -330,10 +339,14 @@ async fn transfer_capsule(
         destination_instance_id,
     )
     .await?;
-    let execution = destination
-        .get_continuity_execution(&source_execution.tenant_id, source_execution.continuity_id)
-        .await?
-        .context("destination ownership record is missing")?;
+    let execution = async {
+        destination
+            .continuity()?
+            .get_continuity_execution(&source_execution.tenant_id, source_execution.continuity_id)
+            .await
+    }
+    .await?
+    .context("destination ownership record is missing")?;
     Ok(TransferResult {
         instance,
         execution,
@@ -373,6 +386,7 @@ async fn perform_private_device_action(
     instance: &TaskInstance,
     private_input: &[u8],
 ) -> Result<String> {
+    use orch8_types::instance_tx::{InstanceChange, InstanceEventKind, InstanceTx, TxExpectation};
     let digest = sha256_hex(private_input);
     let mut context = instance.context.clone();
     context.data = json!({
@@ -381,19 +395,41 @@ async fn perform_private_device_action(
         "private_tool_result_sha256": digest,
     });
     storage
-        .update_instance_context(instance.id, &context)
-        .await?;
-    storage
-        .update_instance_state(instance.id, InstanceState::Paused, None)
-        .await?;
-    storage
-        .save_checkpoint(&Checkpoint {
-            id: uuid::Uuid::now_v7(),
+        .apply_instance_tx(&InstanceTx {
             instance_id: instance.id,
-            checkpoint_data: json!({"safe_boundary": "device_approved"}),
-            created_at: Utc::now(),
+            tenant_id: instance.tenant_id.clone(),
+            operation_id: uuid::Uuid::now_v7(),
+            expect: TxExpectation::Run {
+                state: instance.state,
+                run_id: instance.context.runtime.run_id.clone(),
+            },
+            expected_updated_at: Some(instance.updated_at),
+            claim_token: instance.claimed_at,
+            changes: vec![
+                InstanceChange::Context(context),
+                InstanceChange::State {
+                    state: InstanceState::Paused,
+                    next_fire_at: None,
+                },
+            ],
+            events: vec![(
+                InstanceEventKind::ContextChanged,
+                json!({"source":"private_device_demo"}),
+            )],
         })
         .await?;
+    async {
+        storage
+            .resources()?
+            .save_checkpoint(&Checkpoint {
+                id: uuid::Uuid::now_v7(),
+                instance_id: instance.id,
+                checkpoint_data: json!({"safe_boundary": "device_approved"}),
+                created_at: Utc::now(),
+            })
+            .await
+    }
+    .await?;
     Ok(digest)
 }
 
@@ -448,14 +484,18 @@ async fn create_paused_instance(
         updated_at: now,
     };
     storage.create_instance(&instance).await?;
-    storage
-        .save_checkpoint(&Checkpoint {
-            id: uuid::Uuid::now_v7(),
-            instance_id: instance.id,
-            checkpoint_data: json!({"safe_boundary": boundary}),
-            created_at: now,
-        })
-        .await?;
+    async {
+        storage
+            .resources()?
+            .save_checkpoint(&Checkpoint {
+                id: uuid::Uuid::now_v7(),
+                instance_id: instance.id,
+                checkpoint_data: json!({"safe_boundary": boundary}),
+                created_at: now,
+            })
+            .await
+    }
+    .await?;
     Ok(instance)
 }
 

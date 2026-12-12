@@ -58,7 +58,7 @@ class Orch8Config {
     this.telemetryEnabled = true,
     this.environment = 'production',
     this.rootPublicKey = '',
-    this.sdkVersion = '0.7.2',
+    this.sdkVersion = '0.8.0',
     this.telemetryUrl = '',
     this.memoryBudgetBytes = 0,
     this.sequencesUrl = '',

@@ -439,14 +439,22 @@ async fn wasm_collection_releases_orphans_and_a_suspended_run_keeps_its_old_pin(
     let mut revision = mk_sequence(vec![gate, mk_step("plugin", &handler)]);
     revision.deprecated = true;
     let tenant = &revision.tenant_id;
-    storage
-        .put_shared_wasm_module(tenant.as_str(), &old, module.into())
-        .await
-        .unwrap();
-    storage
-        .put_shared_wasm_module(tenant.as_str(), &unused, orphan.clone())
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .put_shared_wasm_module(tenant.as_str(), &old, module.into())
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        storage
+            .resources()?
+            .put_shared_wasm_module(tenant.as_str(), &unused, orphan.clone())
+            .await
+    }
+    .await
+    .unwrap();
     let engine = TestEngine::builder().storage(storage.clone()).build().await;
     let id = engine.start(&revision).await;
     for _ in 0..4 {
@@ -460,44 +468,68 @@ async fn wasm_collection_releases_orphans_and_a_suspended_run_keeps_its_old_pin(
     let early = chrono::Utc::now() - chrono::Duration::seconds(60);
     let expired = chrono::Utc::now() + chrono::Duration::seconds(60);
     assert!(
-        storage
-            .collect_unused_wasm_modules(tenant, early, 10, true)
-            .await
-            .unwrap()
-            .is_empty()
+        async {
+            storage
+                .resources()?
+                .collect_unused_wasm_modules(tenant, early, 10, true)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_empty()
     );
     assert!(
-        storage
-            .collect_unused_wasm_modules(tenant, early, 10, true)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let selected = storage
-        .collect_unused_wasm_modules(tenant, expired, 10, false)
+        async {
+            storage
+                .resources()?
+                .collect_unused_wasm_modules(tenant, early, 10, true)
+                .await
+        }
         .await
-        .unwrap();
+        .unwrap()
+        .is_empty()
+    );
+    let selected = async {
+        storage
+            .resources()?
+            .collect_unused_wasm_modules(tenant, expired, 10, false)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(selected, vec![unused.as_str()]);
     assert!(
-        storage
-            .get_shared_wasm_module(tenant.as_str(), &unused, 1024)
-            .await
-            .unwrap()
-            .is_some()
+        async {
+            storage
+                .resources()?
+                .get_shared_wasm_module(tenant.as_str(), &unused, 1024)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_some()
     );
     assert_eq!(
-        storage
-            .collect_unused_wasm_modules(tenant, expired, 10, true)
-            .await
-            .unwrap(),
+        async {
+            storage
+                .resources()?
+                .collect_unused_wasm_modules(tenant, expired, 10, true)
+                .await
+        }
+        .await
+        .unwrap(),
         selected
     );
     assert!(
-        storage
-            .get_shared_wasm_module(tenant.as_str(), &unused, 1024)
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            storage
+                .resources()?
+                .get_shared_wasm_module(tenant.as_str(), &unused, 1024)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
 
     let never = format!("wasm://{WASM_ARTIFACT_SOURCE_PREFIX}{}", unused.as_str());
@@ -505,20 +537,40 @@ async fn wasm_collection_releases_orphans_and_a_suspended_run_keeps_its_old_pin(
     proposed.tenant_id = tenant.clone();
     proposed.name = "reinstalled-module".into();
     assert!(storage.create_sequence(&proposed).await.is_err());
-    storage
-        .put_shared_wasm_module(tenant.as_str(), &unused, orphan)
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .put_shared_wasm_module(tenant.as_str(), &unused, orphan)
+            .await
+    }
+    .await
+    .unwrap();
     storage.create_sequence(&proposed).await.unwrap();
 
+    // Reply to the persisted activation. The harness clock remains frozen
+    // while the storage tree uses wall time, so a legacy reply stamped with
+    // engine.now() can predate the gate and is correctly rejected as stale.
+    let waiting = storage
+        .get_current_await(tenant, id, &BlockId::new("gate"))
+        .await
+        .unwrap()
+        .expect("suspended gate has a durable await");
+    assert_eq!(
+        waiting.status,
+        orch8_types::await_record::AwaitStatus::Pending
+    );
     storage
         .enqueue_signal(&Signal {
             id: uuid::Uuid::now_v7(),
             instance_id: id,
             signal_type: SignalType::Custom("human_input:gate".into()),
-            payload: json!({"value":"yes"}),
+            payload: json!({
+                "value":"yes",
+                "await_id":waiting.id,
+                "await_generation":waiting.generation,
+            }),
             delivered: false,
-            created_at: engine.now(),
+            created_at: chrono::Utc::now(),
             delivered_at: None,
         })
         .await
@@ -530,6 +582,15 @@ async fn wasm_collection_releases_orphans_and_a_suspended_run_keeps_its_old_pin(
     assert_eq!(
         storage.get_instance(id).await.unwrap().unwrap().state,
         InstanceState::Completed
+    );
+    assert_eq!(
+        storage
+            .get_current_await(tenant, id, &BlockId::new("gate"))
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        orch8_types::await_record::AwaitStatus::Resolved
     );
     assert_eq!(
         storage
@@ -577,10 +638,14 @@ async fn pinned_wasm_revision_waits_for_all_modules_before_any_step_runs() {
     );
     assert!(storage.get_all_outputs(id).await.unwrap().is_empty());
 
-    storage
-        .put_shared_wasm_module(sequence.tenant_id.as_str(), &digest, bytes.into())
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .put_shared_wasm_module(sequence.tenant_id.as_str(), &digest, bytes.into())
+            .await
+    }
+    .await
+    .unwrap();
     engine.advance(std::time::Duration::from_secs(3));
     for _ in 0..4 {
         engine.tick().await;
@@ -632,14 +697,22 @@ async fn published_wasm_revision_keeps_running_the_original_module_after_alias_u
     let replacement = module(2);
     let old_digest = WasmArtifactDigest::for_bytes(&original);
     let new_digest = WasmArtifactDigest::for_bytes(&replacement);
-    storage
-        .put_shared_wasm_module(tenant.as_str(), &old_digest, original.into())
-        .await
-        .unwrap();
-    storage
-        .put_shared_wasm_module(tenant.as_str(), &new_digest, replacement.into())
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .put_shared_wasm_module(tenant.as_str(), &old_digest, original.into())
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        storage
+            .resources()?
+            .put_shared_wasm_module(tenant.as_str(), &new_digest, replacement.into())
+            .await
+    }
+    .await
+    .unwrap();
     let mut plugin = PluginDef {
         name: "score".into(),
         plugin_type: PluginType::Wasm,

@@ -8,6 +8,7 @@
 //! dropped when the test ends, so the global sweeps (claims, reapers,
 //! outbox) never see another test's rows.
 
+use orch8_storage::OptionalCapabilities as _;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -16,8 +17,8 @@ use uuid::Uuid;
 use orch8_storage::postgres::PostgresStorage;
 use orch8_storage::testing::backends::TestPostgres;
 use orch8_storage::{
-    AdminStore, ExecutionTreeStore, InstanceStore, MobileSyncStore, OutputStore, ResourceStore,
-    SchedulingStore, SequenceStore, TelemetryStore, UsageEvent, WorkerStore,
+    AdminStore, ExecutionTreeStore, InstanceStore, OutputStore, ResourceStore, SchedulingStore,
+    SequenceStore, TelemetryStore, UsageEvent, WorkerStore,
 };
 use orch8_types::cluster::{ClusterNode, NodeStatus};
 use orch8_types::context::{ExecutionContext, RuntimeContext};
@@ -354,51 +355,90 @@ async fn postgres_memory_batch_deletes_handle_more_than_bind_limit() {
 
     let keys: Vec<String> = (0..65_536).map(|index| format!("memory-{index}")).collect();
     for key in [&keys[0], &keys[65_535]] {
-        storage
-            .set_instance_kv(target.id, key, &serde_json::json!(true))
-            .await
-            .unwrap();
-        storage
-            .set_instance_kv(other.id, key, &serde_json::json!(true))
-            .await
-            .unwrap();
-        storage
-            .set_shared_knowledge(&tenant, "ns", key, &serde_json::json!(true))
-            .await
-            .unwrap();
-        storage
-            .set_shared_knowledge(&other_tenant, "ns", key, &serde_json::json!(true))
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .set_instance_kv(target.id, key, &serde_json::json!(true))
+                .await
+        }
+        .await
+        .unwrap();
+        async {
+            storage
+                .resources()?
+                .set_instance_kv(other.id, key, &serde_json::json!(true))
+                .await
+        }
+        .await
+        .unwrap();
+        async {
+            storage
+                .resources()?
+                .set_shared_knowledge(&tenant, "ns", key, &serde_json::json!(true))
+                .await
+        }
+        .await
+        .unwrap();
+        async {
+            storage
+                .resources()?
+                .set_shared_knowledge(&other_tenant, "ns", key, &serde_json::json!(true))
+                .await
+        }
+        .await
+        .unwrap();
     }
 
-    storage
-        .delete_instance_kv_batch(target.id, &keys)
-        .await
-        .unwrap();
-    storage
-        .delete_shared_knowledge_batch(&tenant, "ns", &keys)
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .delete_instance_kv_batch(target.id, &keys)
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        storage
+            .resources()?
+            .delete_shared_knowledge_batch(&tenant, "ns", &keys)
+            .await
+    }
+    .await
+    .unwrap();
 
     for key in [&keys[0], &keys[65_535]] {
-        assert_eq!(storage.get_instance_kv(target.id, key).await.unwrap(), None);
         assert_eq!(
-            storage.get_instance_kv(other.id, key).await.unwrap(),
-            Some(serde_json::json!(true))
-        );
-        assert_eq!(
-            storage
-                .get_shared_knowledge(&tenant, "ns", key)
+            async { storage.resources()?.get_instance_kv(target.id, key).await }
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
-            storage
-                .get_shared_knowledge(&other_tenant, "ns", key)
+            async { storage.resources()?.get_instance_kv(other.id, key).await }
                 .await
                 .unwrap(),
+            Some(serde_json::json!(true))
+        );
+        assert_eq!(
+            async {
+                storage
+                    .resources()?
+                    .get_shared_knowledge(&tenant, "ns", key)
+                    .await
+            }
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            async {
+                storage
+                    .resources()?
+                    .get_shared_knowledge(&other_tenant, "ns", key)
+                    .await
+            }
+            .await
+            .unwrap(),
             Some(serde_json::json!(true))
         );
     }
@@ -916,21 +956,24 @@ async fn mobile_device_timestamps_are_rfc3339_with_fractional_seconds() {
 
     let s = require_postgres!();
     let device_id = format!("device-{}", Uuid::new_v4());
-    s.register_mobile_device(&MobileDevice {
-        device_id: device_id.clone(),
-        tenant_id: "t1".into(),
-        push_token: None,
-        platform: "ios".into(),
-        app_version: Some("1.0.0".into()),
-        active: true,
-        last_sync_at: None,
-        registered_at: String::new(),
-    })
+    async {
+        s.mobile_sync()?
+            .register_mobile_device(&MobileDevice {
+                device_id: device_id.clone(),
+                tenant_id: "t1".into(),
+                push_token: None,
+                platform: "ios".into(),
+                app_version: Some("1.0.0".into()),
+                active: true,
+                last_sync_at: None,
+                registered_at: String::new(),
+            })
+            .await
+    }
     .await
     .unwrap();
 
-    let device = s
-        .get_mobile_device(&device_id)
+    let device = async { s.mobile_sync()?.get_mobile_device(&device_id).await }
         .await
         .unwrap()
         .expect("device must exist after registration");
@@ -1116,10 +1159,16 @@ async fn batch_save_externalized_state_mixed_sizes_does_not_hit_sql_syntax_error
         .await
         .expect("batch_save_externalized_state must not hit a SQL syntax error");
 
-    let fetched = s
-        .batch_get_externalized_state(&[(inst.id, small_key.clone()), (inst.id, large_key.clone())])
-        .await
-        .unwrap();
+    let fetched = async {
+        s.resources()?
+            .batch_get_externalized_state(&[
+                (inst.id, small_key.clone()),
+                (inst.id, large_key.clone()),
+            ])
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(fetched.len(), 2);
     assert_eq!(fetched[&(inst.id, small_key.clone())], entries[0].1);
     assert_eq!(fetched[&(inst.id, large_key.clone())], entries[1].1);
@@ -1127,16 +1176,24 @@ async fn batch_save_externalized_state_mixed_sizes_does_not_hit_sql_syntax_error
     // STO-N1: another instance naming these refs gets nothing.
     let other = orch8_types::ids::InstanceId::new();
     assert!(
-        s.get_externalized_state(other, &small_key)
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            s.resources()?
+                .get_externalized_state(other, &small_key)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
     assert!(
-        s.batch_get_externalized_state(&[(other, large_key.clone())])
-            .await
-            .unwrap()
-            .is_empty()
+        async {
+            s.resources()?
+                .batch_get_externalized_state(&[(other, large_key.clone())])
+                .await
+        }
+        .await
+        .unwrap()
+        .is_empty()
     );
 }
 
@@ -1547,19 +1604,23 @@ async fn duplicate_collapsible_wake_preserves_pending_replacement_postgres() {
     let storage = require_postgres!();
     let scope = Uuid::new_v4().to_string();
     let now = Utc::now();
-    storage
-        .register_mobile_device(&orch8_storage::MobileDevice {
-            device_id: scope.clone(),
-            tenant_id: scope.clone(),
-            push_token: Some("test-token".into()),
-            platform: "ios".into(),
-            app_version: None,
-            active: true,
-            last_sync_at: None,
-            registered_at: String::new(),
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .mobile_sync()?
+            .register_mobile_device(&orch8_storage::MobileDevice {
+                device_id: scope.clone(),
+                tenant_id: scope.clone(),
+                push_token: Some("test-token".into()),
+                platform: "ios".into(),
+                app_version: None,
+                active: true,
+                last_sync_at: None,
+                registered_at: String::new(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let old = CollapsibleWake {
         tenant_id: scope.clone(),
         device_id: scope.clone(),
@@ -2399,6 +2460,8 @@ async fn delete_sequence_refuses_live_instances_on_postgres() {
     s.update_instance_state(live.id, InstanceState::Cancelled, None)
         .await
         .unwrap();
+    // Isolate live-instance sequence deletion from durable terminal delivery.
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(&*s).await;
     s.delete_sequence(seq_id).await.unwrap();
     assert!(s.get_instance(live.id).await.unwrap().is_none());
     assert!(s.get_instance(done.id).await.unwrap().is_none());

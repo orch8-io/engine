@@ -211,6 +211,33 @@ fn decode_key(b64: &str) -> Result<VerifyingKey, VerifyError> {
     VerifyingKey::from_bytes(&bytes).map_err(|e| VerifyError::Key(e.to_string()))
 }
 
+fn verify_signature(
+    header: &BundleHeader,
+    trailer: &Trailer,
+    pinned_public_key: Option<&str>,
+) -> Result<bool, VerifyError> {
+    let key = decode_key(&header.public_key)?;
+    let signature_bytes = BASE64
+        .decode(trailer.signature.trim())
+        .map_err(|_| VerifyError::Signature)?;
+    let signature = Signature::from_slice(&signature_bytes).map_err(|_| VerifyError::Signature)?;
+    key.verify(
+        format!("{SIGNING_DOMAIN}{}", trailer.sha256).as_bytes(),
+        &signature,
+    )
+    .map_err(|_| VerifyError::Signature)?;
+    if let Some(pinned) = pinned_public_key {
+        if decode_key(pinned)? != key {
+            return Err(VerifyError::UntrustedKey {
+                actual: header.signing_key_id.clone(),
+            });
+        }
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Verify integrity and signature. `pinned_public_key` (base64 raw 32 bytes)
 /// additionally checks authorship.
 pub fn verify_bundle(
@@ -236,17 +263,17 @@ pub fn verify_bundle(
         return Err(VerifyError::MissingTrailer);
     }
 
-    let key = verify_signature(signed, &trailer, &header.public_key)?;
-    let key_pinned = if let Some(pinned) = pinned_public_key {
-        if decode_key(pinned)? != key {
-            return Err(VerifyError::UntrustedKey {
-                actual: header.signing_key_id,
-            });
+    let mut signed_bytes = String::new();
+    for line in signed {
+        signed_bytes.push_str(line);
+        if !line.ends_with('\n') {
+            signed_bytes.push('\n');
         }
-        true
-    } else {
-        false
-    };
+    }
+    if hex(&Sha256::digest(signed_bytes.as_bytes())) != trailer.sha256 {
+        return Err(VerifyError::Digest);
+    }
+    let key_pinned = verify_signature(&header, &trailer, pinned_public_key)?;
 
     let mut by_state: BTreeMap<String, u64> = BTreeMap::new();
     let mut attempts: BTreeMap<(String, String, u32), u64> = BTreeMap::new();
@@ -312,34 +339,6 @@ pub fn verify_bundle(
         unresolved,
         duplicate_attempts: attempts.values().filter(|n| **n > 1).map(|n| n - 1).sum(),
     })
-}
-
-fn verify_signature(
-    signed: &[&str],
-    trailer: &Trailer,
-    public_key: &str,
-) -> Result<VerifyingKey, VerifyError> {
-    let mut signed_bytes = String::new();
-    for line in signed {
-        signed_bytes.push_str(line);
-        if !line.ends_with('\n') {
-            signed_bytes.push('\n');
-        }
-    }
-    if hex(&Sha256::digest(signed_bytes.as_bytes())) != trailer.sha256 {
-        return Err(VerifyError::Digest);
-    }
-    let key = decode_key(public_key)?;
-    let signature_bytes = BASE64
-        .decode(trailer.signature.trim())
-        .map_err(|_| VerifyError::Signature)?;
-    let signature = Signature::from_slice(&signature_bytes).map_err(|_| VerifyError::Signature)?;
-    key.verify(
-        format!("{SIGNING_DOMAIN}{}", trailer.sha256).as_bytes(),
-        &signature,
-    )
-    .map_err(|_| VerifyError::Signature)?;
-    Ok(key)
 }
 
 /// Parse the header only (e.g. to display a bundle before verifying).

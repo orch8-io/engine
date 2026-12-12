@@ -124,8 +124,7 @@ async fn normalize_image_block(
         )));
     }
 
-    let bytes = storage
-        .get_artifact(&key)
+    let bytes = async { storage.resources()?.get_artifact(&key).await }
         .await
         .map_err(|e| artifact_step_err("llm_call image artifact fetch error", &e))?
         .ok_or_else(|| permanent(format!("llm_call: image artifact not found: {key}")))?;
@@ -284,10 +283,14 @@ mod tests {
         let storage = storage_with_artifacts().await;
         let id = InstanceId::new();
         let raw = b"\x89PNG fake image bytes";
-        let aref = storage
-            .put_artifact(id, "image/png", Bytes::from_static(raw))
-            .await
-            .unwrap();
+        let aref = async {
+            storage
+                .resources()?
+                .put_artifact(id, "image/png", Bytes::from_static(raw))
+                .await
+        }
+        .await
+        .unwrap();
         let expected_b64 = STANDARD.encode(raw);
 
         // Same key-extraction tolerance as blob_get: bare string, {key},
@@ -317,10 +320,14 @@ mod tests {
     async fn artifact_exceeding_size_cap_is_permanent() {
         let storage = storage_with_artifacts().await;
         let id = InstanceId::new();
-        let aref = storage
-            .put_artifact(id, "image/png", Bytes::from(vec![0u8; 64]))
-            .await
-            .unwrap();
+        let aref = async {
+            storage
+                .resources()?
+                .put_artifact(id, "image/png", Bytes::from(vec![0u8; 64]))
+                .await
+        }
+        .await
+        .unwrap();
         let mut params = json!({
             "max_image_bytes": 16,
             "messages": [{"role": "user", "content": [
@@ -375,10 +382,14 @@ mod tests {
     async fn cross_instance_artifact_key_is_rejected() {
         let storage = storage_with_artifacts().await;
         let victim = InstanceId::new();
-        let aref = storage
-            .put_artifact(victim, "image/png", Bytes::from_static(b"secret"))
-            .await
-            .unwrap();
+        let aref = async {
+            storage
+                .resources()?
+                .put_artifact(victim, "image/png", Bytes::from_static(b"secret"))
+                .await
+        }
+        .await
+        .unwrap();
         let mut params = json!({
             "messages": [{"role": "user", "content": [
                 {"type": "image", "artifact": aref.key},

@@ -265,6 +265,13 @@ pub(super) async fn insert_receipt_on<'e>(
 
 #[async_trait]
 impl crate::ContinuityStore for SqliteStorage {
+    async fn park_instance_for_ownership(
+        &self,
+        command: &crate::ownership_parking::OwnershipPark,
+    ) -> Result<bool, StorageError> {
+        super::ownership_parking::park(self, command).await
+    }
+
     async fn is_delegation_proxy_quarantined(
         &self,
         instance_id: InstanceId,

@@ -95,7 +95,13 @@ async fn check_rollback(
             && backend(ROLLBACK, storage.get_all_outputs(id).await)?.is_empty()
             && backend(
                 ROLLBACK,
-                storage.list_externalized_entries(id, None, 10).await,
+                async {
+                    storage
+                        .resources()?
+                        .list_externalized_entries(id, None, 10)
+                        .await
+                }
+                .await,
             )?
             .is_empty(),
         "the failed restore left an instance or dependent rows behind",
@@ -112,7 +118,13 @@ async fn check_contents(
     let outputs = backend(CONTENTS, storage.get_all_outputs(id).await)?;
     let payloads = backend(
         CONTENTS,
-        storage.list_externalized_entries(id, None, 10).await,
+        async {
+            storage
+                .resources()?
+                .list_externalized_entries(id, None, 10)
+                .await
+        }
+        .await,
     )?;
     require(
         CONTENTS,

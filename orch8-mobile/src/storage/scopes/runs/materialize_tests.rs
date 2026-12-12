@@ -544,7 +544,14 @@ async fn materialization_receipt_survives_native_history_gc_and_cannot_be_forgot
     tick(&backend, &Arc::new(registry)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        backend.purge_terminal_instances(&[run.id]).await.unwrap(),
+        async {
+            backend
+                .resources()?
+                .purge_terminal_instances(&[run.id])
+                .await
+        }
+        .await
+        .unwrap(),
         1
     );
     assert!(!storage.cancel_catalog_run(&owner, run.id).await.unwrap());

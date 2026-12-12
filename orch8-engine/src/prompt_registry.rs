@@ -274,10 +274,14 @@ pub async fn resolve_for_step(
 ) -> Result<(PromptTemplate, PromptResolution), StepError> {
     let key = pin_key(block_id, &prompt.name);
     if pin
-        && let Some(pinned) = storage
-            .get_instance_kv(instance_id, &key)
-            .await
-            .map_err(|e| storage_err(&e))?
+        && let Some(pinned) = async {
+            storage
+                .resources()?
+                .get_instance_kv(instance_id, &key)
+                .await
+        }
+        .await
+        .map_err(|e| storage_err(&e))?
         && let Ok(resolution) = serde_json::from_value::<PromptResolution>(pinned)
     {
         let template = storage
@@ -337,10 +341,14 @@ pub async fn resolve_for_step(
     };
     if pin {
         let value = serde_json::to_value(&resolution).unwrap_or(Value::Null);
-        storage
-            .set_instance_kv(instance_id, &key, &value)
-            .await
-            .map_err(|e| storage_err(&e))?;
+        async {
+            storage
+                .resources()?
+                .set_instance_kv(instance_id, &key, &value)
+                .await
+        }
+        .await
+        .map_err(|e| storage_err(&e))?;
     }
     info!(
         target: "orch8::prompt",
@@ -405,7 +413,8 @@ pub fn apply_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch8_storage::ResourceStore;
+    use orch8_storage::OptionalCapabilities as _;
+
     use orch8_storage::sqlite::SqliteStorage;
 
     fn draft(tenant: &str, text: &str) -> PromptDraft {
@@ -512,10 +521,14 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            s.get_instance_kv(dry, &pin_key("llm", "triage"))
-                .await
-                .unwrap()
-                .is_none()
+            async {
+                s.resources()?
+                    .get_instance_kv(dry, &pin_key("llm", "triage"))
+                    .await
+            }
+            .await
+            .unwrap()
+            .is_none()
         );
 
         // Unknown label / version / tenant are permanent config errors.

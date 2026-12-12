@@ -55,10 +55,14 @@ pub async fn append_provenance_digest(
     const ATTEMPTS: u32 = 8;
     let mut attempt = 0;
     loop {
-        let previous = storage
-            .get_provenance_head(&execution.tenant_id, execution.continuity_id)
-            .await?
-            .map(|entry| entry.entry_sha256);
+        let previous = async {
+            storage
+                .continuity()?
+                .get_provenance_head(&execution.tenant_id, execution.continuity_id)
+                .await
+        }
+        .await?
+        .map(|entry| entry.entry_sha256);
         let mut entry = crate::continuity::build_provenance_entry_with_summary(
             execution,
             kind,
@@ -74,7 +78,7 @@ pub async fn append_provenance_digest(
                 signer.signing_key,
             );
         }
-        match storage.append_provenance(&entry).await {
+        match async { storage.continuity()?.append_provenance(&entry).await }.await {
             Ok(()) => return Ok(()),
             Err(error) if attempt + 1 >= ATTEMPTS => return Err(error),
             Err(_) => {
@@ -130,9 +134,13 @@ pub async fn record_worker_output_provenance(
     if let Err(error) = storage.append_audit_log(&entry).await {
         tracing::warn!(task_id = %task.id, %error, "failed to record worker output provenance");
     }
-    match storage
-        .get_continuity_execution_by_instance(tenant_id, task.instance_id)
-        .await
+    match async {
+        storage
+            .continuity()?
+            .get_continuity_execution_by_instance(tenant_id, task.instance_id)
+            .await
+    }
+    .await
     {
         Ok(Some(execution)) => {
             let digest = crate::dataflow::hex_sha256(details.to_string().as_bytes());

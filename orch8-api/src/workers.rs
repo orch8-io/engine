@@ -667,11 +667,15 @@ async fn validate_and_record_capabilities(
         ));
     }
     if let Some(tenant_id) = scoped {
-        state
-            .storage
-            .upsert_runtime_capabilities(tenant_id, capabilities)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
+        async {
+            state
+                .storage
+                .continuity()?
+                .upsert_runtime_capabilities(tenant_id, capabilities)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
     }
     Ok(())
 }
@@ -1280,11 +1284,15 @@ pub(crate) async fn upload_task_artifact(
     {
         return Err(ApiError::InvalidArgument("artifact sha256 mismatch".into()));
     }
-    let artifact = state
-        .storage
-        .put_artifact_with_id(task.instance_id, upload_id, &content_type, body)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "artifact"))?;
+    let artifact = async {
+        state
+            .storage
+            .resources()?
+            .put_artifact_with_id(task.instance_id, upload_id, &content_type, body)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "artifact"))?;
     if !state
         .storage
         .heartbeat_worker_task(task_id, &claim)
@@ -1312,23 +1320,44 @@ pub(crate) async fn upload_task_artifact(
     ))
 }
 
-/// Persist worker-reported step logs (best-effort — a write failure must never
-/// fail the completion/failure path).
-async fn persist_reported_logs(
+fn worker_completion_services(
     state: &AppState,
-    instance_id: orch8_types::ids::InstanceId,
-    block_id: &orch8_types::ids::BlockId,
-    logs: &[orch8_types::step_log::StepLogEntry],
-) {
-    if logs.is_empty() {
-        return;
+) -> orch8_engine::worker_completion::WorkerCompletionServices<'_> {
+    orch8_engine::worker_completion::WorkerCompletionServices {
+        storage: state.storage.as_ref(),
+        max_context_bytes: state.max_context_bytes,
+        browser_output_max_bytes: state.browser_output_max_bytes,
+        circuit_breakers: state.circuit_breakers.as_deref(),
+        provenance_signer: state.provenance_signer(),
     }
-    if let Err(e) = state
-        .storage
-        .append_step_logs(instance_id, block_id, logs)
-        .await
-    {
-        tracing::warn!(error = %e, "failed to persist worker-reported step logs");
+}
+
+fn worker_command_error(error: orch8_engine::worker_completion::WorkerCommandError) -> ApiError {
+    use orch8_engine::worker_completion::WorkerCommandError;
+    match error {
+        WorkerCommandError::Storage(error)
+        | WorkerCommandError::Engine(orch8_engine::error::EngineError::Storage(error)) => {
+            ApiError::from_storage(error, "worker_task")
+        }
+        WorkerCommandError::Engine(error) => ApiError::from(error),
+        WorkerCommandError::NotFound(message) => ApiError::NotFound(message),
+        WorkerCommandError::InvalidArgument(message) => ApiError::InvalidArgument(message),
+        WorkerCommandError::ContextTooLarge(error) => ApiError::from(error),
+        error @ WorkerCommandError::BrowserOutputTooLarge { .. } => {
+            ApiError::PayloadTooLarge(error.to_string())
+        }
+        other => ApiError::Conflict(other.to_string()),
+    }
+}
+
+fn worker_failure_error(error: orch8_engine::worker_completion::WorkerCommandError) -> ApiError {
+    use orch8_engine::worker_completion::WorkerCommandError;
+    match error {
+        WorkerCommandError::Engine(orch8_engine::error::EngineError::Storage(error)) => {
+            ApiError::from_storage(error, "worker_task")
+        }
+        WorkerCommandError::Engine(error) => ApiError::Conflict(error.to_string()),
+        other => worker_command_error(other),
     }
 }
 
@@ -1350,178 +1379,32 @@ pub(crate) async fn complete_task(
     headers: axum::http::HeaderMap,
     Json(req): Json<CompleteRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    use orch8_engine::worker_completion::{CompleteCommand, WorkerReport};
     crate::browser_sessions::enforce_bound_worker(&binding, &req.worker_id)?;
-    let replay_claim = WorkerClaim::new(req.worker_id.clone(), req.claim_epoch);
-    enforce_recorded_reporter(&state, &tenant_ctx, &caller, task_id, &replay_claim).await?;
-    let accepted = state
-        .storage
-        .get_worker_accepted_outcome(
-            tenant_ctx.as_ref().map(|ctx| &ctx.tenant_id),
-            task_id,
-            &replay_claim,
-        )
-        .await
-        .map_err(|e| ApiError::from_storage(e, "worker_task"))?;
-    if let Some(receipt) = &accepted {
-        orch8_engine::delegation::integrate_completed_worker_outcome(
-            state.storage.as_ref(),
-            &receipt.tenant_id,
-            task_id,
-            &replay_claim,
-            state.max_context_bytes,
-        )
-        .await
-        .map_err(ApiError::from)?;
-        return Ok(StatusCode::OK);
-    }
-    // Fetch task first to verify tenant access via its instance.
-    let pre_task = state
-        .storage
-        .get_worker_task(task_id)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "worker_task"))?
-        .ok_or_else(|| ApiError::NotFound(format!("worker_task {task_id}")))?;
-    // Verify tenant access via the task's owning instance. If the instance is
-    // missing we cannot confirm ownership — treat as NotFound so a tenant-scoped
-    // caller cannot operate on orphaned tasks from another tenant.
-    let inst = state
-        .storage
-        .get_instance(pre_task.instance_id)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "instance"))?
-        .ok_or_else(|| ApiError::NotFound(format!("instance {}", pre_task.instance_id)))?;
-    crate::auth::enforce_tenant_access(
-        &tenant_ctx,
-        &inst.tenant_id,
-        &format!("worker_task {task_id}"),
-    )?;
-    // W3C trace context echoed by the worker continues the dispatch trace.
+    let claim = WorkerClaim::new(req.worker_id.clone(), req.claim_epoch);
+    enforce_recorded_reporter(&state, &tenant_ctx, &caller, task_id, &claim).await?;
     let traceparent = req.traceparent.clone().or_else(|| {
         headers
             .get("traceparent")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned)
     });
-    orch8_engine::trace_context::completion_span(
-        task_id,
-        pre_task.instance_id.into_uuid(),
-        traceparent.as_deref(),
-    )
-    .in_scope(|| tracing::info!(block_id = %pre_task.block_id, "worker completion received"));
-    let claim = WorkerClaim::new(req.worker_id.clone(), req.claim_epoch);
-    let same_lease = pre_task.worker_id.as_deref() == Some(claim.worker_id.as_str())
-        && pre_task.claim_epoch == claim.claim_epoch;
-    // Idempotent retry: the task row is marked completed BEFORE the output
-    // save + instance transition below (separate writes). If the process
-    // died in between, the instance sat in Waiting forever and the worker's
-    // retry got a 409. A retry by the SAME lease holder of an already
-    // completed task now re-runs only the (guarded) transition half.
-    let completion_retry = pre_task.state == WorkerTaskState::Completed && same_lease;
-    if !completion_retry && (pre_task.state != WorkerTaskState::Claimed || !same_lease) {
-        record_stale_rejection(&state, task_id, &claim, "complete rejected: lease changed").await;
-        return Err(ApiError::Conflict("worker task lease changed".into()));
-    }
-    if !completion_retry {
-        enforce_ownership_fence(&state, &inst.tenant_id, &pre_task, &claim, "complete").await?;
-    }
-    // Browser output is untrusted page data (DOM, forms, user input): bound
-    // its size before anything is committed.
-    let from_browser = binding
-        .as_ref()
-        .is_some_and(|axum::Extension(binding)| !binding.is_device())
-        || pre_task.claimed_runtime_kind == Some(orch8_types::continuity::RuntimeKind::Browser);
-    if from_browser && !completion_retry {
-        let bytes = serde_json::to_vec(&req.output)
-            .map_err(|error| ApiError::InvalidArgument(error.to_string()))?
-            .len();
-        if bytes > state.browser_output_max_bytes {
-            return Err(ApiError::PayloadTooLarge(format!(
-                "browser step output is {bytes} bytes; the maximum is {}",
-                state.browser_output_max_bytes
-            )));
-        }
-    }
-    // The committed output wins on a retry (the worker may resend a
-    // regenerated payload); a first completion uses the request's.
-    let mut req = req;
-    if completion_retry
-        && let Some(stored) = accepted
-            .map(|receipt| receipt.output)
-            .or_else(|| pre_task.output.clone())
-    {
-        req.output = stored;
-    }
-
-    // Admission and durable recovery must measure the same context, including
-    // wrapped mailbox output and replacement of an existing delegation entry.
-    let projected = orch8_storage::worker_outcome::project_worker_completion_context(
-        state.storage.as_ref(),
-        &inst,
-        &pre_task,
-        &claim,
-        &req.output,
-    )
-    .await
-    .map_err(|error| ApiError::from_storage(error, "worker_task"))?;
-    projected.check_size(state.max_context_bytes)?;
-
-    let tenant_id = inst.tenant_id.clone();
-    let tenant_for_cb = Some(inst.tenant_id);
-
-    if !completion_retry {
-        let updated = state
-            .storage
-            .complete_worker_task(task_id, &claim, &req.output)
-            .await
-            .map_err(|e| ApiError::from_storage(e, "worker_task"))?;
-
-        if !updated {
-            record_stale_rejection(
-                &state,
-                task_id,
-                &claim,
-                "complete rejected: lease changed during commit",
-            )
-            .await;
-            return Err(ApiError::Conflict("worker task lease changed".into()));
-        }
-    }
-
-    // Persist any worker-reported logs for this step (once — a completion
-    // retry already persisted them on the first attempt).
-    if !completion_retry {
-        persist_reported_logs(&state, pre_task.instance_id, &pre_task.block_id, &req.logs).await;
-        orch8_engine::provenance::record_worker_output_provenance(
-            state.storage.as_ref(),
-            state.provenance_signer(),
-            &tenant_id,
-            &pre_task,
-            &req.output,
-        )
-        .await;
-    }
-
-    let task = pre_task;
-
-    orch8_engine::delegation::integrate_completed_worker_outcome(
-        state.storage.as_ref(),
-        &tenant_id,
-        task_id,
-        &claim,
-        state.max_context_bytes,
-    )
-    .await
-    .map_err(ApiError::from)?;
-
-    // Roll external-worker success into the same breaker registry the
-    // in-process step-exec path uses. Skip-listed handlers (pure control-flow
-    // built-ins) bypass bookkeeping — they have no external dep to break.
-    if let (Some(cb), Some(tenant)) = (state.circuit_breakers.as_ref(), tenant_for_cb.as_ref())
-        && orch8_engine::circuit_breaker::is_breaker_tracked(&task.handler_name)
-    {
-        cb.record_success(tenant, &task.handler_name);
-    }
-
+    let command = CompleteCommand {
+        report: WorkerReport {
+            tenant: tenant_ctx.as_ref().map(|ctx| &ctx.tenant_id),
+            task_id,
+            claim: &claim,
+        },
+        output: Ok(req.output),
+        logs: &req.logs,
+        bound_browser: binding
+            .as_ref()
+            .is_some_and(|axum::Extension(binding)| !binding.is_device()),
+        traceparent: traceparent.as_deref(),
+    };
+    orch8_engine::worker_completion::complete(&worker_completion_services(&state), command)
+        .await
+        .map_err(worker_command_error)?;
     Ok(StatusCode::OK)
 }
 
@@ -1556,114 +1439,24 @@ pub(crate) async fn fail_task(
     Path(task_id): Path<Uuid>,
     Json(req): Json<FailRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    use orch8_engine::worker_completion::{FailCommand, WorkerReport};
     crate::browser_sessions::enforce_bound_worker(&binding, &req.worker_id)?;
-    if req.error_code.as_ref().is_some_and(|code| {
-        code.is_empty() || code.len() > 256 || code.chars().any(char::is_control)
-    }) {
-        return Err(ApiError::InvalidArgument(
-            "invalid worker error code".into(),
-        ));
-    }
-    let report_claim = WorkerClaim::new(req.worker_id.clone(), req.claim_epoch);
-    enforce_recorded_reporter(&state, &tenant_ctx, &caller, task_id, &report_claim).await?;
-    if let Some(report) = state
-        .storage
-        .get_worker_resolution_outcome(
-            tenant_ctx.as_ref().map(|ctx| &ctx.tenant_id),
-            task_id,
-            Some(&report_claim),
-        )
-        .await
-        .map_err(|e| ApiError::from_storage(e, "worker_task"))?
-        && report.event == orch8_types::worker::WorkerAttemptEventKind::Failed
-    {
-        return Ok(StatusCode::OK);
-    }
-    // Fetch task first to verify tenant access via its instance.
-    let pre_task = state
-        .storage
-        .get_worker_task(task_id)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "worker_task"))?
-        .ok_or_else(|| ApiError::NotFound(format!("worker_task {task_id}")))?;
-    // Verify tenant access via the task's owning instance. If the instance is
-    // missing we cannot confirm ownership — treat as NotFound so a tenant-scoped
-    // caller cannot operate on orphaned tasks from another tenant.
-    let inst = state
-        .storage
-        .get_instance(pre_task.instance_id)
-        .await
-        .map_err(|e| ApiError::from_storage(e, "instance"))?
-        .ok_or_else(|| ApiError::NotFound(format!("instance {}", pre_task.instance_id)))?;
-    crate::auth::enforce_tenant_access(
-        &tenant_ctx,
-        &inst.tenant_id,
-        &format!("worker_task {task_id}"),
-    )?;
     let claim = WorkerClaim::new(req.worker_id.clone(), req.claim_epoch);
-    let same_lease = pre_task.worker_id.as_deref() == Some(claim.worker_id.as_str())
-        && pre_task.claim_epoch == claim.claim_epoch;
-    // Idempotent re-report (e.g. a device resending recorded outcomes after
-    // a restart): the same lease holder failing an already-failed task is a
-    // no-op success, mirroring the completion retry path.
-    if pre_task.state == WorkerTaskState::Failed && same_lease {
-        return Ok(StatusCode::OK);
-    }
-    if pre_task.state != WorkerTaskState::Claimed || !same_lease {
-        record_stale_rejection(&state, task_id, &claim, "fail rejected: lease changed").await;
-        return Err(ApiError::Conflict("worker task lease changed".into()));
-    }
-    enforce_ownership_fence(&state, &inst.tenant_id, &pre_task, &claim, "fail").await?;
-
-    // Fenced task/native resolution (shared with the reaper, timeouts and release).
-    // The original uncertainty receipt and retained report commit with the
-    // task/native action, including when a retry removes the hot task row.
-    // The task fails and the instance advances per
-    // the step's retry policy — or only the task fails for a delegation or a
-    // terminal/paused instance. A racing lease change applies nothing.
-    let failed = orch8_engine::worker_lease::fail_worker_task_with_error(
-        state.storage.as_ref(),
-        &inst,
-        &pre_task,
-        &claim,
-        &req.message,
-        req.retryable,
-        req.error_code.as_deref(),
-    )
-    .await
-    .map_err(|error| match error {
-        orch8_engine::error::EngineError::Storage(error) => {
-            ApiError::from_storage(error, "worker_task")
-        }
-        other => ApiError::Conflict(other.to_string()),
-    })?;
-
-    // Persist any worker-reported logs for this step (best-effort).
-    persist_reported_logs(&state, pre_task.instance_id, &pre_task.block_id, &req.logs).await;
-
-    if !failed {
-        record_stale_rejection(
-            &state,
+    enforce_recorded_reporter(&state, &tenant_ctx, &caller, task_id, &claim).await?;
+    let command = FailCommand {
+        report: WorkerReport {
+            tenant: tenant_ctx.as_ref().map(|ctx| &ctx.tenant_id),
             task_id,
-            &claim,
-            "fail rejected: lease changed during commit",
-        )
-        .await;
-        return Err(ApiError::Conflict("worker task lease changed".into()));
-    }
-
-    // Roll a retryable external-worker failure into the breaker, mirroring
-    // in-process step-exec: a non-retryable failure means the dependency
-    // answered and the request was wrong, so it does not trip the breaker.
-    // Control-flow built-ins stay skip-listed.
-    if req.retryable
-        && let Some(cb) = state.circuit_breakers.as_ref()
-        && !orch8_engine::delegation::is_delegation_task(&pre_task)
-        && orch8_engine::circuit_breaker::is_breaker_tracked(&pre_task.handler_name)
-    {
-        cb.record_failure(&inst.tenant_id, &pre_task.handler_name);
-    }
-
+            claim: &claim,
+        },
+        message: &req.message,
+        retryable: req.retryable,
+        error_code: req.error_code.as_deref(),
+        logs: &req.logs,
+    };
+    orch8_engine::worker_completion::fail(&worker_completion_services(&state), command)
+        .await
+        .map_err(worker_failure_error)?;
     Ok(StatusCode::OK)
 }
 

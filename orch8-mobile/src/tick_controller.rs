@@ -271,6 +271,7 @@ impl TickController {
 
                         let mut scheduler_has_work = !scheduler_is_quiescent;
                         let mut lifecycle_may_have_changed = false;
+                        let mut next_recovery_wake = None;
 
                         // Acquire mutex only for tick_once — release before
                         // notifier queries and listener callbacks to prevent
@@ -296,6 +297,9 @@ impl TickController {
                                         r.instances_advanced != 0 || r.steps_executed != 0;
                                     scheduler_has_work = r.has_pending_work
                                         || lifecycle_may_have_changed;
+                                    if !lifecycle_may_have_changed {
+                                        next_recovery_wake = r.next_wake_at;
+                                    }
                                     tracing::debug!("[orch8] tick #{tick_count}: advanced={} steps={} pending={}", r.instances_advanced, r.steps_executed, r.has_pending_work);
                                 }
                                 Ok(Err(ref e)) => tracing::warn!("[orch8] tick #{tick_count} error: {e}"),
@@ -394,7 +398,11 @@ impl TickController {
                                 .gc_expired_instances(max_instance_lifetime_secs)
                                 .await
                             {
-                                Ok(expired) if expired != 0 => sync_scan.mark_dirty(),
+                                Ok(expired) if expired != 0 => {
+                                    sync_scan.mark_dirty();
+                                    scheduler_has_work = true;
+                                    next_recovery_wake = None;
+                                },
                                 Ok(_) => {}
                                 Err(e) => warn!(error = %e, "periodic instance GC failed"),
                             }
@@ -421,6 +429,14 @@ impl TickController {
                         } else {
                             scheduled_tick_interval(tick_interval, ps, idle_streak)
                         };
+                        if let Some(at) = next_recovery_wake
+                            && let Ok(wait) = (at - chrono::Utc::now()).to_std()
+                            && storage_is_scheduler_quiescent(&storage).await.unwrap_or(false)
+                        {
+                            // Only future durable leases remain. Work notifications
+                            // still interrupt this sleep; maintenance keeps its deadline.
+                            next_tick = next_tick.max(now + wait);
+                        }
                         next_tick = next_tick.min(next_capsule_gc);
             }
             info!("mobile tick loop stopped");

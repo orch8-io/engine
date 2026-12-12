@@ -31,11 +31,19 @@ struct PublishedManifest {
     other_keys: Vec<ManifestSigningKey>,
 }
 
+fn valid_url_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.contains(['/', '\\', '%', '?', '#'])
+        && !segment.chars().any(char::is_control)
+}
+
 fn validate_tenant_id(tenant_id: &str) -> Result<(), PublishError> {
     if tenant_id.is_empty() {
         return Err(PublishError::Config("tenant_id cannot be empty".into()));
     }
-    if tenant_id.contains('/') || tenant_id.contains('\\') || tenant_id.contains("..") {
+    if !valid_url_segment(tenant_id) || tenant_id.contains("..") {
         return Err(PublishError::Config(format!(
             "tenant_id contains path metacharacters: {tenant_id}"
         )));
@@ -168,7 +176,11 @@ impl SequencePublisher {
         // generator's own key_id.
         let prefix = format!("/{}/sequences/", self.tenant_id);
         for seq in &sequences {
-            if !seq.url.starts_with(&prefix) {
+            if !seq
+                .url
+                .strip_prefix(&prefix)
+                .is_some_and(|path| path.split('/').all(valid_url_segment))
+            {
                 return Err(PublishError::Config(format!(
                     "sequence url {} is outside tenant {}",
                     seq.url, self.tenant_id
@@ -777,6 +789,27 @@ mod tests {
             panic!("expected outside-tenant URL to be rejected");
         };
         assert!(err.to_string().contains("outside tenant"));
+    }
+
+    #[tokio::test]
+    async fn publish_manifest_requires_unambiguous_tenant_local_paths() {
+        let (publisher, _key) = setup();
+        for tenant in [".", "a?b", "a#b", "a%b", "a\nb"] {
+            assert!(validate_tenant_id(tenant).is_err());
+        }
+        for path in [
+            "",
+            "./workflow.json",
+            "nested/../workflow.json",
+            "workflow.json?query",
+        ] {
+            let mut seq = entry("workflow");
+            seq.url = format!("/{}/sequences/{path}", publisher.tenant_id);
+            assert!(matches!(
+                publisher.publish_manifest(vec![seq], vec![], vec![]).await,
+                Err(PublishError::Config(_))
+            ));
+        }
     }
 
     #[tokio::test]

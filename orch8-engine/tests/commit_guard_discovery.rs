@@ -56,8 +56,8 @@ backend_test!(async fn unrelated_invariants_cannot_hide_a_later_commit_guard(b) 
     let mut invariant=WorkflowInvariant {id:InvariantId::new(),tenant_id:sequence.tenant_id.clone(),sequence_id:sequence.id,sequence_version:Some(sequence.version),name:"observe".into(),rule:InvariantRule::NoUnknownEffects,commit_guard:false,enabled:true,created_at:Utc::now()-chrono::Duration::days(1)};
     unrelated_history(&b,&invariant).await;
     invariant.id=InvariantId::new();invariant.name="do not repeat".into();invariant.rule=InvariantRule::EffectAtMostOnce{kind:EffectKind::Http};invariant.commit_guard=true;invariant.created_at=Utc::now();
-    b.storage.create_workflow_invariant(&invariant).await.unwrap();
-    assert_eq!(b.storage.list_workflow_invariants(&sequence.tenant_id,sequence.id,sequence.version,10000).await.unwrap().len(),10000);
+    async { b.storage.invariants()?.create_workflow_invariant(&invariant).await }.await.unwrap();
+    assert_eq!(async { b.storage.invariants()?.list_workflow_invariants(&sequence.tenant_id,sequence.id,sequence.version,10000).await }.await.unwrap().len(),10000);
     let calls=Arc::new(AtomicUsize::new(0));let count=calls.clone();let mut registry=HandlerRegistry::new();
     registry.register("http_request",move |_| {let count=count.clone();async move {count.fetch_add(1,Ordering::SeqCst);Err(StepError::Retryable{message:"ambiguous provider result".into(),details:None})}});
     let exec=|attempt|StepExecParams{claim_token:token,instance_id:instance.id,tenant_id:instance.tenant_id.clone(),block_id:BlockId::new("work"),handler_name:"http_request".into(),params:json!({"url":"https://provider.example/action","body":{"operation":"same"}}),context:ExecutionContext::default(),attempt,timeout:None,externalize_threshold:0,wait_for_input:None,cache_key:None,output_schema:None};
@@ -82,17 +82,17 @@ backend_test!(async fn guard_lookup_filters_scope_policy_and_kind_before_its_lim
             4=>ignored.sequence_version=Some(sequence.version+1),
             _=>{ignored.sequence_id=other.id;ignored.tenant_id=other.tenant_id.clone();}
         }
-        b.storage.create_workflow_invariant(&ignored).await.unwrap();
+        async { b.storage.invariants()?.create_workflow_invariant(&ignored).await }.await.unwrap();
     }
     let mut global=base.clone();global.sequence_version=None;global.created_at=Utc::now();
-    b.storage.create_workflow_invariant(&global).await.unwrap();
+    async { b.storage.invariants()?.create_workflow_invariant(&global).await }.await.unwrap();
     let mut exact=base.clone();exact.id=InvariantId::new();exact.created_at=global.created_at+chrono::Duration::seconds(1);
-    b.storage.create_workflow_invariant(&exact).await.unwrap();
-    let selected=b.storage.list_effect_commit_guards(&sequence.tenant_id,sequence.id,sequence.version,EffectKind::Http,1).await.unwrap();
+    async { b.storage.invariants()?.create_workflow_invariant(&exact).await }.await.unwrap();
+    let selected=async { b.storage.invariants()?.list_effect_commit_guards(&sequence.tenant_id,sequence.id,sequence.version,EffectKind::Http,1).await }.await.unwrap();
     assert_eq!(selected.len(),1);assert_eq!(selected[0].id,global.id);
-    let selected=b.storage.list_effect_commit_guards(&sequence.tenant_id,sequence.id,sequence.version,EffectKind::Http,10).await.unwrap();
+    let selected=async { b.storage.invariants()?.list_effect_commit_guards(&sequence.tenant_id,sequence.id,sequence.version,EffectKind::Http,10).await }.await.unwrap();
     assert_eq!(selected.iter().map(|item|item.id).collect::<Vec<_>>(),vec![global.id,exact.id]);
-    assert!(b.storage.list_effect_commit_guards(&sequence.tenant_id,other.id,sequence.version,EffectKind::Http,10).await.unwrap().is_empty());
+    assert!(async { b.storage.invariants()?.list_effect_commit_guards(&sequence.tenant_id,other.id,sequence.version,EffectKind::Http,10).await }.await.unwrap().is_empty());
 });
 
 backend_test!(async fn ordinary_retry_policy_remains_per_attempt_without_a_commit_guard(b) {
@@ -126,8 +126,8 @@ backend_test!(async fn unavailable_commit_policy_cannot_be_treated_as_no_guard(b
     assert!(execute_step_dry(&storage,&registry,exec()).await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst),0);
     assert_eq!(faults.calls("load_effect_guards"),1);
-    let scope=b.storage.get_continuity_execution_by_instance(&instance.tenant_id,instance.id).await.unwrap().unwrap();
-    assert_eq!(b.storage.list_effect_receipts(&instance.tenant_id,scope.continuity_id,10).await.unwrap()[0].state,EffectState::Prepared);
+    let scope=async { b.storage.continuity()?.get_continuity_execution_by_instance(&instance.tenant_id,instance.id).await }.await.unwrap().unwrap();
+    assert_eq!(async { b.storage.continuity()?.list_effect_receipts(&instance.tenant_id,scope.continuity_id,10).await }.await.unwrap()[0].state,EffectState::Prepared);
     execute_step_dry(&storage,&registry,exec()).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst),1);
 });

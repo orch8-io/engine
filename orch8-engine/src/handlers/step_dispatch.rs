@@ -609,7 +609,13 @@ async fn placement_rejection(
             &candidates,
             now,
         );
-        storage.save_placement_decision(&placement.decision).await?;
+        async {
+            storage
+                .continuity()?
+                .save_placement_decision(&placement.decision)
+                .await
+        }
+        .await?;
         if !placement.denial_codes.is_empty() {
             return Ok(Some(format!(
                 "placement denied by locality policy ({}); decision {}",
@@ -698,10 +704,14 @@ async fn placed_on_browser(
     let Some(target) = requirements.runtime_id else {
         return Ok(false);
     };
-    Ok(storage
-        .get_runtime_capability(&instance.tenant_id, target, chrono::Utc::now())
-        .await?
-        .is_some_and(|runtime| runtime.kind == orch8_types::continuity::RuntimeKind::Browser))
+    Ok(async {
+        storage
+            .continuity()?
+            .get_runtime_capability(&instance.tenant_id, target, chrono::Utc::now())
+            .await
+    }
+    .await?
+    .is_some_and(|runtime| runtime.kind == orch8_types::continuity::RuntimeKind::Browser))
 }
 
 /// Dispatch a step within the execution tree to the external worker queue.

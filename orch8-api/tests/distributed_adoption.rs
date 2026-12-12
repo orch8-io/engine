@@ -1,7 +1,8 @@
 #![allow(clippy::too_many_lines)] // Each scenario verifies a complete HTTP flow with durable fixtures.
 
 use chrono::Utc;
-use orch8_storage::{ContinuityStore, InstanceStore, SequenceStore, WorkerStore};
+use orch8_storage::OptionalCapabilities as _;
+use orch8_storage::{InstanceStore, SequenceStore, WorkerStore};
 use orch8_types::continuity::{ContinuityExecution, EffectReceipt, RuntimeCapabilities};
 use orch8_types::ids::BlockId;
 use orch8_types::instance::TaskInstance;
@@ -54,11 +55,15 @@ async fn timeline_and_effect_review_are_tenant_scoped_and_redacted() {
         "updated_at": now,
     }))
     .unwrap();
-    server
-        .storage
-        .create_continuity_execution(&execution)
-        .await
-        .unwrap();
+    async {
+        server
+            .storage
+            .continuity()?
+            .create_continuity_execution(&execution)
+            .await
+    }
+    .await
+    .unwrap();
     let task: WorkerTask = serde_json::from_value(json!({
         "id": Uuid::now_v7(),
         "instance_id": instance.id,
@@ -111,7 +116,15 @@ async fn timeline_and_effect_review_are_tenant_scoped_and_redacted() {
         "updated_at": now,
     }))
     .unwrap();
-    server.storage.create_effect_receipt(&effect).await.unwrap();
+    async {
+        server
+            .storage
+            .continuity()?
+            .create_effect_receipt(&effect)
+            .await
+    }
+    .await
+    .unwrap();
 
     let timeline = format!(
         "{}/instances/{}/runtime-timeline",
@@ -163,11 +176,15 @@ async fn timeline_and_effect_review_are_tenant_scoped_and_redacted() {
             effect.id.as_uuid().as_u128() + index,
         ));
         subsequent.idempotency_key = Some(format!("fixture-effect-{index}"));
-        server
-            .storage
-            .create_effect_receipt(&subsequent)
-            .await
-            .unwrap();
+        async {
+            server
+                .storage
+                .continuity()?
+                .create_effect_receipt(&subsequent)
+                .await
+        }
+        .await
+        .unwrap();
     }
     let queue = format!("{}/continuity/effects/review", server.v1_url());
     let own: Value = client
@@ -308,11 +325,15 @@ async fn reports_live_workers_and_canaries_without_relaxing_residency() {
             "expires_at": expires_at,
         }))
         .unwrap();
-        server
-            .storage
-            .upsert_runtime_capabilities(&sequence.tenant_id, &caps)
-            .await
-            .unwrap();
+        async {
+            server
+                .storage
+                .continuity()?
+                .upsert_runtime_capabilities(&sequence.tenant_id, &caps)
+                .await
+        }
+        .await
+        .unwrap();
         server
             .storage
             .upsert_worker_registration(&WorkerRegistration {

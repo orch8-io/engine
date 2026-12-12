@@ -25,7 +25,9 @@ use crate::evaluator::{EvalOutcome, TerminalReason};
 use crate::handlers::HandlerRegistry;
 use crate::sequence_cache::SequenceCache;
 
+pub(crate) mod deadlines;
 mod deferred_wakes;
+mod flat_step;
 mod step_exec;
 #[cfg(test)]
 use deferred_wakes::RETRY as DEFERRED_WAKE_RETRY;
@@ -47,8 +49,13 @@ pub struct TickOnceResult {
     pub instances_advanced: u32,
     /// Number of individual steps executed during this tick.
     pub steps_executed: u32,
-    /// True if there are still scheduled instances that could run on the next tick.
+    /// Scheduled instances or durable policies/reports still owe work. Future
+    /// leases/retries remain pending; acknowledged/ambiguous policies do not.
     pub has_pending_work: bool,
+    /// When only durable recovery work remains, its next retry/lease boundary.
+    /// A future value allows callers to wait rather than immediately re-tick.
+    /// `None` means idle or Scheduled work retains the normal polling cadence.
+    pub next_wake_at: Option<chrono::DateTime<Utc>>,
 }
 
 /// Thread-safe counters shared between the caller and spawned per-instance
@@ -98,6 +105,7 @@ pub async fn tick_once(
     sequence_cache: &Arc<SequenceCache>,
     cancel: &CancellationToken,
 ) -> Result<TickOnceResult, EngineError> {
+    storage.require_release_activation().await?;
     let webhook_config = Arc::new(config.webhooks.clone());
 
     let counters = Arc::new(TickCounters {
@@ -165,10 +173,6 @@ pub async fn tick_once(
         u32::MAX,
     )
     .await?;
-    // Single-shot callers expect the cleanup/escalation hooks of this pass
-    // to have run when the call returns.
-    hooks.join_all().await;
-
     // `tick_once` is the single-shot mobile entry point — no cursor is
     // carried between calls, so each call scans the full active set
     // (u32::MAX pages). Bounding pages here would leave instances sorted
@@ -186,17 +190,38 @@ pub async fn tick_once(
     )
     .await?;
 
+    // Claim only a bounded number of terminal batches, after every sweep
+    // that could coincide with new terminal work. Await submitted callbacks;
+    // remaining durable work stays visible in the result below.
+    for _ in 0..3 {
+        crate::lifecycle::on_terminal(
+            storage,
+            handlers,
+            &webhook_config,
+            &hooks,
+            config.batch_size,
+        )
+        .await?;
+        hooks.join_all().await;
+    }
+
     // A failed query does not prove the queue is idle. Embedded callers use
     // this flag to stop draining, so propagate storage failures for retry.
     // EXISTS probe, not a COUNT over every parked timer (L4-16).
-    let has_pending = storage
+    let scheduled = storage
         .any_instance_in_state(InstanceState::Scheduled)
         .await?;
+    let next_recovery = match storage.next_recoverable_work_at(Utc::now()).await {
+        Ok(next) => next,
+        Err(orch8_types::error::StorageError::Unsupported(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
 
     Ok(TickOnceResult {
         instances_advanced: counters.instances_advanced.load(Ordering::Relaxed),
         steps_executed: counters.steps_executed.load(Ordering::Relaxed),
-        has_pending_work: has_pending,
+        has_pending_work: scheduled || next_recovery.is_some(),
+        next_wake_at: if scheduled { None } else { next_recovery },
     })
 }
 
@@ -233,7 +258,17 @@ pub async fn run_tick_loop_with_liveness(
     cancel: CancellationToken,
     liveness: Option<Arc<crate::liveness::EngineLiveness>>,
 ) -> Result<(), EngineError> {
-    let tick_duration = Duration::from_millis(config.tick_interval_ms);
+    storage.require_release_activation().await?;
+    let tick_duration = crate::scheduler_wake::poll_interval(config.tick_interval_ms);
+    let wake = crate::scheduler_wake::for_backend(&storage);
+    let listener_cancel = cancel.child_token();
+    let listener = tokio::spawn(crate::scheduler_wake::listen(
+        storage.clone(),
+        wake.clone(),
+        listener_cancel.clone(),
+    ));
+    // Also stop the dedicated connection if this future is dropped.
+    let _listener_guard = listener_cancel.clone().drop_guard();
     let batch_size = config.batch_size;
     let max_concurrent = config.max_concurrent_steps as usize;
     let semaphore = Arc::new(Semaphore::new(max_concurrent));
@@ -278,9 +313,13 @@ pub async fn run_tick_loop_with_liveness(
         }
     };
 
+    let mut immediate_passes = 0u8;
     loop {
         tokio::select! {
+            biased;
             () = cancel.cancelled() => {
+                listener_cancel.cancel();
+                let _ = listener.await;
                 info!("tick loop cancelled, draining in-flight tasks");
                 let grace = Duration::from_secs(config.shutdown_grace_period_secs);
                 if tokio::time::timeout(grace, wait_for_drain(&semaphore, max_concurrent)).await.is_err() {
@@ -294,7 +333,12 @@ pub async fn run_tick_loop_with_liveness(
                 info!("tick loop stopped");
                 return Ok(());
             }
-            _ = ticker.tick() => {
+            () = async {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    () = wake.notified() => {}
+                }
+            } => {
                 let ctx = TickContext {
                     storage: &storage,
                     handlers: &handlers,
@@ -313,7 +357,21 @@ pub async fn run_tick_loop_with_liveness(
                     stale_instance_threshold_secs: config.stale_instance_threshold_secs,
                 };
                 match process_tick(&ctx).await {
-                    Ok(_join_handles) => {
+                    Ok(join_handles) => {
+                        let full_batch = batch_size > 0
+                            && join_handles.len() >= batch_size as usize;
+                        if full_batch && semaphore.available_permits() > 0 {
+                            immediate_passes = immediate_passes.saturating_add(1);
+                            if immediate_passes >= 8 {
+                                // Bound consecutive claims while keeping sweeps
+                                // and cancellation between every batch.
+                                tokio::task::yield_now().await;
+                                immediate_passes = 0;
+                            }
+                            wake.notify_one();
+                        } else {
+                            immediate_passes = 0;
+                        }
                         // Fire-and-forget: spawned tasks release semaphore
                         // permits on completion. We intentionally drop the
                         // handles here — `wait_for_drain` at shutdown is the
@@ -341,6 +399,9 @@ pub async fn run_tick_loop_with_liveness(
                 }
                 stamp();
                 retry_deferred_parent_wakes(&storage).await;
+                if let Err(error) = crate::lifecycle::on_terminal(&storage, &handlers, &webhook_config, &hooks, batch_size).await {
+                    warn!(%error, "terminal policy delivery failed; durable intents retained");
+                }
                 // Hooks spawned by the sweeps run off the tick on the
                 // loop-wide bounded pool.
                 // Process signals for paused/waiting instances that won't be
@@ -400,6 +461,14 @@ pub async fn run_tick_loop_with_liveness(
                     error!(error = %e, "sla breach sweep failed");
                 }
                 stamp();
+                let next_deadline = match storage.next_scheduler_deadline(config.clock.now()).await {
+                    Ok(next) => next,
+                    Err(error) => {
+                        tracing::warn!(%error, "scheduler deadline hint read failed; retaining polling fallback");
+                        None
+                    }
+                };
+                ticker.reset_after(crate::scheduler_wake::idle_delay(config.clock.now(), next_deadline, tick_duration));
                 crate::metrics::loop_pass("tick");
             }
         }
@@ -445,6 +514,20 @@ async fn wait_for_drain(semaphore: &Semaphore, max_permits: usize) {
 #[tracing::instrument(skip_all, fields(batch_size = ctx.batch_size, claimed = tracing::field::Empty))]
 async fn process_tick(ctx: &TickContext<'_>) -> Result<Vec<JoinHandle<()>>, EngineError> {
     let _tick_timer = crate::metrics::Timer::start(crate::metrics::TICK_DURATION);
+
+    let report_services = crate::worker_completion::WorkerCompletionServices {
+        storage: ctx.storage.as_ref(),
+        max_context_bytes: ctx.max_context_bytes,
+        browser_output_max_bytes: crate::worker_completion::DEFAULT_BROWSER_OUTPUT_MAX_BYTES,
+        circuit_breakers: ctx.handlers.circuit_breakers().map(Arc::as_ref),
+        provenance_signer: ctx.handlers.provenance_signer(),
+    };
+    if let Err(error) =
+        crate::worker_completion::recover_reports(&report_services, None, ctx.batch_size.min(64))
+            .await
+    {
+        tracing::warn!(%error,"durable worker report recovery deferred");
+    }
 
     // Cold accepted results recover even without a worker retry, including on
     // mobile tick_once. Rotate candidates before application so a poisoned or
@@ -636,7 +719,7 @@ async fn process_tick(ctx: &TickContext<'_>) -> Result<Vec<JoinHandle<()>>, Engi
 
         let handle = tokio::spawn(async move {
             // Permit was acquired before spawn — hold it for the duration.
-            let _permit = permit;
+            let execution_permit = permit;
 
             let _instance_timer = crate::metrics::Timer::start(crate::metrics::INSTANCE_DURATION);
             let instance_id = instance.id;
@@ -893,6 +976,10 @@ async fn process_tick(ctx: &TickContext<'_>) -> Result<Vec<JoinHandle<()>>, Engi
                     ctr.steps_executed.fetch_add(delta, Ordering::Relaxed);
                 }
             }
+            // Capacity becoming available can unblock the rest of a full
+            // queue. Release it before waking so the next pass can claim.
+            drop(execution_permit);
+            crate::scheduler_wake::notify(&storage);
         });
 
         join_handles.push(handle);
@@ -1382,10 +1469,10 @@ async fn process_signalled_instances(
 #[allow(clippy::too_many_arguments)]
 async fn process_one_signalled_instance(
     storage: &Arc<dyn StorageBackend>,
-    handlers: &Arc<HandlerRegistry>,
-    sequence_cache: &SequenceCache,
+    _handlers: &Arc<HandlerRegistry>,
+    _sequence_cache: &SequenceCache,
     clock: &SharedClock,
-    hooks: &HookTasks,
+    _hooks: &HookTasks,
     instance_id: InstanceId,
     current_state: InstanceState,
     signals: Vec<Signal>,
@@ -1472,43 +1559,7 @@ async fn process_one_signalled_instance(
             from_state = %current_state,
             "signal processed for non-scheduled instance"
         );
-        // A cancel signal may have just driven this instance terminal.
-        // Run the sequence's best-effort `on_cancel` cleanup if so — this
-        // covers the immediate (unscoped) cancel path that bypasses tree
-        // evaluation. (Scoped cancellations complete through the evaluator,
-        // whose terminal path runs the same hook.) The hooks run off the
-        // tick (L2-06): a bulk cancel against a slow hook target used to
-        // block scheduling for `instances × hooks × 30 s`.
-        if current_state != InstanceState::Cancelled
-            && let Ok(Some(inst)) = storage.get_instance(instance_id).await
-            && inst.state == InstanceState::Cancelled
-            && !orch8_storage::delegation_publication::is_proxy_record(storage.as_ref(), &inst)
-                .await?
-            && let Ok(seq) = sequence_cache
-                .get_by_id_owned(storage, inst.sequence_id)
-                .await
-        {
-            // A sub-sequence parent parked on this child must observe the
-            // cancel (the API no longer flips the state itself).
-            wake_parent_if_child(storage, &inst).await;
-            let storage = Arc::clone(storage);
-            let handlers = Arc::clone(handlers);
-            let tenant = inst.tenant_id.clone();
-            hooks.spawn(tenant.as_str(), async move {
-                // Sagas the cancel cut short owe their compensations (L3-11).
-                crate::handlers::saga::compensate_aborted_sagas(
-                    &storage,
-                    &handlers,
-                    &inst,
-                    &seq,
-                    "cancelled",
-                )
-                .await;
-                if let Some(ref blocks) = seq.on_cancel {
-                    run_cleanup_hooks(&storage, &handlers, &inst, blocks, "on_cancel").await;
-                }
-            });
-        }
+        // Terminal policies are committed by storage and delivered by on_terminal.
     }
     Ok(())
 }
@@ -1589,7 +1640,7 @@ impl Default for HookTasks {
 
 impl HookTasks {
     /// Spawn `hook` for `tenant`, or drop it when the queue is full.
-    fn spawn<F>(&self, tenant: &str, hook: F)
+    pub(crate) fn spawn<F>(&self, tenant: &str, hook: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -1663,7 +1714,7 @@ impl HookTasks {
     }
 
     /// Wait for every spawned hook (single-shot callers).
-    async fn join_all(self) {
+    async fn join_all(&self) {
         let mut set = std::mem::take(
             &mut *self
                 .0
@@ -1686,15 +1737,13 @@ const WAITING_SWEEP_MEMO_MAX: usize = 4096;
 /// Rotating-scan state for the Waiting deadline/timeout sweep, carried across
 /// ticks by the tick loop (`tick_once` uses a fresh one and scans everything).
 ///
-/// - `offset`: where the next tick resumes paging the Waiting set. The sweep
-///   used to restart at offset 0 every tick and stop after
-///   [`MAX_SWEEP_PAGES`], so instances sorted past `64 × batch_size` never
-///   had their deadlines or `wait_for_input` timeouts checked (L6-04).
+/// - `before`: keyset cursor for bounded mixed-writer reconciliation and
+///   sub-sequence recovery. Due timers use the persisted deadline index first.
 /// - `features`: bounded memo of immutable sequence features. Only workflows
 ///   with nested timers or sub-sequences need execution-tree reads.
 #[derive(Default)]
 pub(crate) struct WaitingSweepCursor {
-    offset: u64,
+    before: Option<InstanceId>,
     features: HashMap<orch8_types::ids::SequenceId, WaitingSequenceFeatures>,
 }
 
@@ -1801,115 +1850,7 @@ async fn process_waiting_deadlines(
     cursor: &mut WaitingSweepCursor,
     max_pages: u32,
 ) -> Result<(), EngineError> {
-    use orch8_types::filter::{InstanceFilter, Pagination};
-
-    let SweepContext {
-        storage,
-        sequence_cache,
-        batch_size,
-        ..
-    } = *ctx;
-
-    let filter = InstanceFilter {
-        states: Some(vec![InstanceState::Waiting]),
-        ..Default::default()
-    };
-    // Bounded pagination: sweep up to `MAX_SWEEP_PAGES` pages of Waiting
-    // instances so per-step deadlines and `wait_for_input` timeouts still fire
-    // when the waiting backlog exceeds a single batch. Capping at the first
-    // `batch_size` rows (the old behaviour) permanently starved any due
-    // instance sorted past position `batch_size` — its timeout never fired.
-    // Woken instances leave the Waiting set mid-sweep, so an offset window can
-    // skip a few after wakes; those are picked up on the next rotation
-    // (self-correcting, and this sweep runs every tick). The window resumes
-    // from `cursor.offset` and wraps to 0 at the end of the set.
-    let mut offset: u64 = cursor.offset;
-    let mut wrapped = false;
-    for _page in 0..max_pages {
-        let pagination = Pagination {
-            offset,
-            limit: batch_size,
-            sort_ascending: true,
-        };
-        let waiting = storage.list_instances(&filter, &pagination).await?;
-        let page_len = waiting.len();
-        if waiting.is_empty() {
-            // Idle / drained — skip the per-instance sequence-cache walk.
-            wrapped = true;
-            break;
-        }
-
-        // Build a map from instance -> sequence so we can collect all deadline
-        // block IDs before issuing a single batch query.
-        let mut instance_sequences = Vec::with_capacity(waiting.len());
-        for instance in &waiting {
-            let Ok(seq) = sequence_cache
-                .get_by_id_owned(storage, instance.sequence_id)
-                .await
-            else {
-                continue;
-            };
-            instance_sequences.push((instance, seq));
-        }
-
-        // Collect all (instance_id, block_id) pairs that have a deadline.
-        let mut deadline_keys = Vec::new();
-        for (instance, seq) in &instance_sequences {
-            for block in &seq.blocks {
-                if let orch8_types::sequence::BlockDefinition::Step(step_def) = block
-                    && step_def.deadline.is_some()
-                {
-                    deadline_keys.push((instance.id, &step_def.id));
-                }
-            }
-        }
-        let deadline_outputs = prefetch_deadline_outputs(storage, &deadline_keys).await?;
-        let deadline_outputs_ref = DeadlineOutputs::new(&deadline_outputs);
-        // Steps that already completed can no longer breach their deadline
-        // (mirrors `check_fast_path_deadlines`): without this, an instance
-        // Waiting on step 3 was failed for step 1's long-finished deadline.
-        let mut completed = if deadline_keys.is_empty() {
-            HashMap::new()
-        } else {
-            let mut ids: Vec<InstanceId> = deadline_keys.iter().map(|(id, _)| *id).collect();
-            ids.dedup();
-            storage.get_completed_block_ids_batch(&ids).await?
-        };
-
-        for (instance, seq) in instance_sequences {
-            let completed_ids = completed.remove(&instance.id).unwrap_or_default();
-            let features = cursor.features(&seq);
-            // Per-instance failures (a lost CAS, a transient write error) must
-            // not abort the sweep for every other Waiting instance.
-            if let Err(e) = check_waiting_instance(
-                ctx,
-                instance,
-                &seq,
-                &deadline_outputs_ref,
-                &completed_ids,
-                features,
-            )
-            .await
-            {
-                warn!(
-                    instance_id = %instance.id,
-                    error = %e,
-                    "waiting-deadline sweep: instance check failed; continuing sweep"
-                );
-            }
-        }
-
-        // A short page means we reached the end of the Waiting set; otherwise
-        // advance the window to the next page. `max_pages` bounds the
-        // per-tick work so a pathological backlog can't stall the tick loop.
-        if u32::try_from(page_len).unwrap_or(u32::MAX) < batch_size {
-            wrapped = true;
-            break;
-        }
-        offset += u64::from(batch_size);
-    }
-    cursor.offset = if wrapped { 0 } else { offset };
-    Ok(())
+    deadlines::process(ctx, cursor, max_pages).await
 }
 
 /// Check one Waiting instance's steps: fail it on a breached SLA deadline, or
@@ -2003,15 +1944,33 @@ async fn check_waiting_instance(
         && crate::evaluator::awaited_sub_sequence_child_terminal(ctx.storage.as_ref(), instance)
             .await?
     {
-        let woke = ctx
-            .storage
-            .conditional_update_instance_state(
-                instance.id,
-                InstanceState::Waiting,
-                InstanceState::Scheduled,
-                Some(ctx.clock.now()),
-            )
-            .await?;
+        let command = orch8_types::instance_tx::InstanceTx {
+            instance_id: instance.id,
+            tenant_id: instance.tenant_id.clone(),
+            operation_id: uuid::Uuid::now_v7(),
+            expect: orch8_types::instance_tx::TxExpectation::Run {
+                state: InstanceState::Waiting,
+                run_id: instance.context.runtime.run_id.clone(),
+            },
+            expected_updated_at: Some(instance.updated_at),
+            claim_token: None,
+            changes: vec![orch8_types::instance_tx::InstanceChange::State {
+                state: InstanceState::Scheduled,
+                next_fire_at: Some(ctx.clock.now()),
+            }],
+            events: vec![(
+                orch8_types::instance_tx::InstanceEventKind::StateChanged,
+                serde_json::json!({"source":"waiting_parent_reconciliation"}),
+            )],
+        };
+        let woke = match ctx.storage.apply_instance_tx(&command).await {
+            Ok(_) => {
+                crate::scheduler_wake::notify(ctx.storage);
+                true
+            }
+            Err(orch8_types::error::StorageError::Conflict(_)) => false,
+            Err(error) => return Err(error.into()),
+        };
         debug!(instance_id = %instance.id, woke, "reconciled waiting parent with terminal child");
     }
     Ok(())
@@ -2123,8 +2082,7 @@ async fn reactivate_waiting_gate_node(
 
 /// Max wall-clock time a terminal-cleanup or deadline-escalation hook may run
 /// before it is abandoned. These hooks are dispatched **inline on the scheduler
-/// tick** (the `on_cancel` signal path in [`run_cleanup_hooks`] and the
-/// `on_deadline_breach` sweep in [`check_step_deadline_waiting`]), so a hook
+/// tick** (the `on_deadline_breach` sweep in [`check_step_deadline_waiting`]), so a hook
 /// that blocks — e.g. a hung HTTP notify — would otherwise stall ALL scheduling
 /// engine-wide. Bounding each hook caps that blast radius; the hook result is
 /// best-effort and already swallowed on error.
@@ -2148,64 +2106,26 @@ where
         + Send
         + 'static,
 {
-    let mut task = tokio::spawn(fut);
-    match tokio::time::timeout(HOOK_DISPATCH_TIMEOUT, &mut task).await {
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut task = AbortOnDrop(tokio::spawn(fut));
+    match tokio::time::timeout(HOOK_DISPATCH_TIMEOUT, &mut task.0).await {
         Ok(Ok(r)) => r,
         Ok(Err(join_err)) => Err(orch8_types::error::StepError::Permanent {
             message: format!("cleanup/escalation hook panicked: {join_err}"),
             details: None,
         }),
         Err(_) => {
-            task.abort();
+            task.0.abort();
             Err(orch8_types::error::StepError::Permanent {
                 message: "cleanup/escalation hook exceeded dispatch timeout".to_string(),
                 details: None,
             })
         }
-    }
-}
-
-/// Run a sequence's best-effort cleanup hook (`on_failure` / `on_cancel`) as
-/// the instance reaches its terminal state. Each top-level `Step` block is
-/// dispatched once with the instance's final context; its output is recorded
-/// under the step's block id. Errors are **swallowed** — the instance is
-/// already terminal and cleanup must never resurrect, wedge, or re-fail it.
-/// Non-step blocks are skipped with a warning (v1 supports step hooks only).
-async fn run_cleanup_hooks(
-    storage: &Arc<dyn StorageBackend>,
-    handlers: &HandlerRegistry,
-    instance: &orch8_types::instance::TaskInstance,
-    blocks: &[orch8_types::sequence::BlockDefinition],
-    hook: &'static str,
-) {
-    use orch8_types::sequence::BlockDefinition;
-    for block in blocks {
-        let BlockDefinition::Step(step) = block else {
-            warn!(
-                instance_id = %instance.id,
-                hook,
-                "cleanup hook skipped a non-step block (v1 runs step blocks only)"
-            );
-            continue;
-        };
-        let step_ctx = crate::handlers::StepContext {
-            effect_admission: None,
-            claim_token: None,
-            instance_id: instance.id,
-            tenant_id: instance.tenant_id.clone(),
-            block_id: step.id.clone(),
-            params: step.params.clone(),
-            context: Arc::new(instance.context.clone()),
-            attempt: 0,
-            storage: Arc::clone(storage),
-            wait_for_input: None,
-        };
-        let Some(result) =
-            dispatch_cleanup_step(storage, handlers, instance, step, hook, step_ctx).await
-        else {
-            continue;
-        };
-        record_cleanup_output(storage, instance, step, hook, result).await;
     }
 }
 
@@ -2308,51 +2228,6 @@ pub(crate) async fn dispatch_cleanup_step(
         return None;
     };
     Some(result)
-}
-
-/// Record the outcome of a cleanup-hook step: persist a successful output
-/// under the step's block id, or log the failure. Both error paths are
-/// swallowed — the instance is already terminal.
-pub(crate) async fn record_cleanup_output(
-    storage: &Arc<dyn StorageBackend>,
-    instance: &orch8_types::instance::TaskInstance,
-    step: &orch8_types::sequence::StepDef,
-    hook: &'static str,
-    result: Result<serde_json::Value, orch8_types::error::StepError>,
-) {
-    match result {
-        Ok(output) => {
-            let output_size = u32::try_from(serde_json::to_vec(&output).map_or(0, |v| v.len()))
-                .unwrap_or(u32::MAX);
-            let bo = orch8_types::output::BlockOutput {
-                id: uuid::Uuid::now_v7(),
-                instance_id: instance.id,
-                block_id: step.id.clone(),
-                output,
-                output_ref: None,
-                output_size,
-                attempt: 0,
-                created_at: Utc::now(),
-            };
-            if let Err(e) = storage.save_block_output(&bo).await {
-                warn!(
-                    instance_id = %instance.id,
-                    hook,
-                    error = %e,
-                    "failed to persist cleanup hook output (swallowed)"
-                );
-            }
-        }
-        Err(e) => {
-            warn!(
-                instance_id = %instance.id,
-                hook,
-                block_id = %step.id,
-                error = %e,
-                "cleanup hook step failed (swallowed)"
-            );
-        }
-    }
 }
 
 /// Max pages of active instances the SLA sweep scans per tick. Bounds
@@ -3041,7 +2916,7 @@ async fn process_instance(
     }
 
     if use_tree_evaluator(&blocks, &sequence, optimization.as_deref()) {
-        return process_instance_tree(ctx, &instance, &sequence).await;
+        return process_instance_tree(ctx, &instance, &sequence, &blocks).await;
     }
 
     if !execute_step_loop(
@@ -3137,76 +3012,57 @@ async fn park_instance_for_ownership(
     ctx: &InstanceRunCtx<'_>,
     instance: &orch8_types::instance::TaskInstance,
 ) -> Result<bool, EngineError> {
-    let storage = ctx.storage;
-    let instance_id = instance.id;
-    // Continuity fencing: never advance an instance whose portable execution
-    // is being exported, or has been handed to another runtime. A superseded
-    // source parks for good; a transferring one re-checks shortly (the
-    // export may still be revoked or fail).
-    match crate::ownership::local_ownership(storage.as_ref(), &instance.tenant_id, instance_id)
-        .await?
-    {
-        crate::ownership::LocalOwnership::Owned => {}
-        crate::ownership::LocalOwnership::Transferring => {
-            info!(%instance_id, "continuity execution is transferring; deferring instance");
-            crate::lifecycle::transition_claimed_instance(
-                storage.as_ref(),
-                instance_id,
-                Some(&instance.tenant_id),
-                ctx.claim_token,
-                InstanceState::Running,
-                InstanceState::Scheduled,
-                Some(chrono::Utc::now() + chrono::Duration::seconds(30)),
-            )
-            .await?;
-            return Ok(true);
-        }
-        crate::ownership::LocalOwnership::Compensating => {
-            crate::lifecycle::transition_claimed_instance(
-                storage.as_ref(),
-                instance_id,
-                Some(&instance.tenant_id),
-                ctx.claim_token,
-                InstanceState::Running,
-                InstanceState::Paused,
-                None,
-            )
-            .await?;
-            return Ok(true);
-        }
-        crate::ownership::LocalOwnership::Superseded => {
-            warn!(%instance_id, "continuity execution is owned elsewhere; parking local instance");
-            if storage.is_physical_instance_retired(instance_id).await? {
-                // Permanent retirement authorizes halting this physical ID
-                // regardless of an inconsistent legacy claim. Forward claim
-                // predicates deliberately refuse retired rows. The state CAS
-                // still lets a concurrent terminal outcome win without overwrite.
-                crate::lifecycle::transition_instance(
-                    storage.as_ref(),
-                    instance_id,
-                    Some(&instance.tenant_id),
-                    InstanceState::Running,
-                    InstanceState::Paused,
-                    None,
-                )
-                .await?;
-            } else {
-                crate::lifecycle::transition_claimed_instance(
-                    storage.as_ref(),
-                    instance_id,
-                    Some(&instance.tenant_id),
-                    ctx.claim_token,
-                    InstanceState::Running,
-                    InstanceState::Waiting,
-                    None,
-                )
-                .await?;
-            }
-            return Ok(true);
-        }
+    let continuity = ctx.storage.continuity()?;
+    if continuity.is_physical_instance_retired(instance.id).await? {
+        // Permanent retirement authorizes only a physical halt, even for an
+        // inconsistent legacy claim. Keep that compatibility path separate.
+        crate::lifecycle::transition_instance(
+            ctx.storage.as_ref(),
+            instance.id,
+            Some(&instance.tenant_id),
+            InstanceState::Running,
+            InstanceState::Paused,
+            None,
+        )
+        .await?;
+        return Ok(true);
     }
-
-    Ok(false)
+    let Some(observed_owner) = continuity
+        .get_continuity_execution_touching_instance(&instance.tenant_id, instance.id)
+        .await?
+    else {
+        return Ok(false);
+    };
+    if observed_owner.current_instance_id == instance.id
+        && matches!(
+            observed_owner.state,
+            orch8_types::continuity::OwnershipState::Owned
+                | orch8_types::continuity::OwnershipState::Completed
+        )
+    {
+        return Ok(false);
+    }
+    // Parking is deactivation, never workflow progress. Native storage derives
+    // the state from this owner and compares owner/run/original claim together;
+    // restored authority or a replacement claim must win without any writes.
+    let command = orch8_storage::ownership_parking::OwnershipPark {
+        tenant_id: instance.tenant_id.clone(),
+        instance_id: instance.id,
+        claim_token: ctx.claim_token,
+        run_id: instance.context.runtime.run_id.clone(),
+        observed_owner,
+        recheck_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+    };
+    if !continuity.park_instance_for_ownership(&command).await? {
+        return Err(EngineError::ClaimLost {
+            instance_id: instance.id,
+        });
+    }
+    info!(instance_id=%instance.id, owner_state=?command.observed_owner.state,
+        current_instance_id=%command.observed_owner.current_instance_id,
+        "parked instance behind its observed continuity owner");
+    crate::scheduler_wake::notify(ctx.storage);
+    Ok(true)
 }
 
 /// `claim_due_instances` already set state to Running.
@@ -3257,7 +3113,7 @@ async fn ensure_run_started(
 /// Process a queued embedded cancellation during the active scheduler pass.
 pub async fn interrupt_running_instance(
     storage: &Arc<dyn StorageBackend>,
-    handlers: &Arc<HandlerRegistry>,
+    _handlers: &Arc<HandlerRegistry>,
     instance: orch8_types::instance::TaskInstance,
 ) -> Result<bool, EngineError> {
     if instance.state != InstanceState::Running {
@@ -3271,7 +3127,7 @@ pub async fn interrupt_running_instance(
         .into_iter()
         .filter(|signal| matches!(signal.signal_type, orch8_types::signal::SignalType::Cancel))
         .collect();
-    let aborted = crate::signals::process_signals_prefetched_owned(
+    let _aborted = crate::signals::process_signals_prefetched_owned(
         storage,
         instance.id,
         instance.state,
@@ -3283,23 +3139,7 @@ pub async fn interrupt_running_instance(
         .get_instance(instance.id)
         .await?
         .is_some_and(|fresh| fresh.state == InstanceState::Cancelled);
-    if aborted && cancelled {
-        let storage = Arc::clone(storage);
-        let handlers = Arc::clone(handlers);
-        tokio::spawn(async move {
-            crate::handlers::saga::compensate_aborted_sagas(
-                &storage,
-                &handlers,
-                &instance,
-                &sequence,
-                "cancelled",
-            )
-            .await;
-            if let Some(ref blocks) = sequence.on_cancel {
-                run_cleanup_hooks(&storage, &handlers, &instance, blocks, "on_cancel").await;
-            }
-        });
-    }
+
     Ok(cancelled)
 }
 
@@ -3477,12 +3317,24 @@ async fn execute_step_loop(
     blocks: &[orch8_types::sequence::BlockDefinition],
     completed_block_ids: Vec<BlockId>,
 ) -> Result<bool, EngineError> {
+    // A previous owner can commit an output/counter and lose its lease before
+    // failing the instance. Enforce the durable ceiling before recovery skips
+    // any committed block or declares the sequence complete.
+    if fail_if_over_step_budget(ctx, instance, sequence).await? {
+        return Ok(false);
+    }
     let instance_id = instance.id;
     let mut completed_blocks = completed_block_ids;
     completed_blocks.sort_unstable();
     // ⚡ Bolt: Deduplicating the list of indices eliminates redundant comparisons
     // during the `binary_search` filtering phase, improving hot path performance.
     completed_blocks.dedup();
+
+    if let Some(finished) =
+        flat_step::execute(ctx, instance, sequence, blocks, &mut completed_blocks).await?
+    {
+        return Ok(finished);
+    }
 
     for block in blocks {
         let orch8_types::sequence::BlockDefinition::Step(step_def) = block else {
@@ -3560,7 +3412,15 @@ async fn execute_step_loop(
                 // path, so context mutations made during step execution (e.g.
                 // check_human_input's merge_context_data) are preserved without
                 // a read + full-context rewrite per step.
-                let total = ctx.storage.increment_total_steps(instance_id).await?;
+                let total = ctx
+                    .storage
+                    .increment_total_steps_claimed(
+                        &instance.tenant_id,
+                        instance_id,
+                        ctx.claim_token,
+                    )
+                    .await?
+                    .ok_or(EngineError::ClaimLost { instance_id })?;
 
                 if ctx.max_steps_per_instance > 0 && total > ctx.max_steps_per_instance {
                     warn!(
@@ -3587,10 +3447,7 @@ async fn execute_step_loop(
             }
             StepOutcome::Failed => {
                 // Best-effort cleanup: on_failure (fast-path step failure).
-                if let Some(ref blocks) = sequence.on_failure {
-                    run_cleanup_hooks(ctx.storage, ctx.handlers, instance, blocks, "on_failure")
-                        .await;
-                }
+
                 // Interceptor: on_failure
                 if let Some(ref interceptors) = sequence.interceptors {
                     crate::interceptors::emit_on_failure(
@@ -3662,40 +3519,12 @@ async fn cooperatively_preempt(
 /// cleanup hook.
 async fn cancel_orphans(
     storage: &Arc<dyn StorageBackend>,
-    handlers: &Arc<HandlerRegistry>,
-    sequence_cache: &SequenceCache,
-    hooks: &HookTasks,
+    _handlers: &Arc<HandlerRegistry>,
+    _sequence_cache: &SequenceCache,
+    _hooks: &HookTasks,
 ) {
-    let cancelled = match crate::lifecycle::cancel_orphaned_children(storage.as_ref()).await {
-        Ok(c) => c,
-        Err(e) => {
-            warn!(error = %e, "orphaned sub-workflow sweep failed");
-            return;
-        }
-    };
-    for inst in cancelled {
-        let Ok(seq) = sequence_cache
-            .get_by_id_owned(storage, inst.sequence_id)
-            .await
-        else {
-            continue;
-        };
-        let storage = Arc::clone(storage);
-        let handlers = Arc::clone(handlers);
-        let tenant = inst.tenant_id.clone();
-        hooks.spawn(tenant.as_str(), async move {
-            crate::handlers::saga::compensate_aborted_sagas(
-                &storage,
-                &handlers,
-                &inst,
-                &seq,
-                "cancelled",
-            )
-            .await;
-            if let Some(ref blocks) = seq.on_cancel {
-                run_cleanup_hooks(&storage, &handlers, &inst, blocks, "on_cancel").await;
-            }
-        });
+    if let Err(error) = crate::lifecycle::cancel_orphaned_children(storage.as_ref()).await {
+        warn!(%error, "orphaned sub-workflow sweep failed");
     }
 }
 
@@ -3733,48 +3562,51 @@ async fn try_wake_parent_if_child(
     storage: &dyn StorageBackend,
     instance: &orch8_types::instance::TaskInstance,
 ) -> Option<InstanceId> {
-    if let Some(parent_id) = instance.parent_instance_id {
-        let now = Utc::now();
-        match storage
-            .conditional_update_instance_state(
-                parent_id,
-                InstanceState::Waiting,
-                InstanceState::Scheduled,
-                Some(now),
-            )
-            .await
-        {
-            Ok(true) => {
-                info!(
-                    parent_id = %parent_id,
-                    child_id = %instance.id,
-                    "woke parent instance after child reached terminal state"
-                );
-            }
-            Ok(false) => {
-                // Usually the parent already moved on, but it may still be
-                // `Running` (evaluating another branch) and about to park
-                // without having seen this child finish (L3-01): queue a
-                // retry the tick loop delivers once it parks.
-                debug!(
-                    parent_id = %parent_id,
-                    child_id = %instance.id,
-                    "parent not in Waiting state; deferred wake or post-park recheck required"
-                );
-                return Some(parent_id);
-            }
-            Err(e) => {
-                warn!(
-                    parent_id = %parent_id,
-                    child_id = %instance.id,
-                    error = %e,
-                    "failed to wake parent instance after child completion"
-                );
-                return Some(parent_id);
-            }
+    let parent_id = instance.parent_instance_id?;
+    let child = match storage.get_instance(instance.id).await {
+        Ok(Some(child)) => child,
+        Ok(None) => return None,
+        Err(_) => return Some(parent_id),
+    };
+    if !child.state.is_terminal() || child.context.runtime.run_id != instance.context.runtime.run_id
+    {
+        return None;
+    }
+    let parent = match storage.get_instance(parent_id).await {
+        Ok(Some(parent)) => parent,
+        Ok(None) => return None,
+        Err(_) => return Some(parent_id),
+    };
+    if parent.tenant_id != child.tenant_id {
+        return None;
+    }
+    if parent.state != InstanceState::Waiting {
+        return matches!(
+            parent.state,
+            InstanceState::Running | InstanceState::Scheduled
+        )
+        .then_some(parent_id);
+    }
+    // Legacy rows have no run/activation identity; their state-only contract
+    // remains bounded to that legacy run. Modern rows must still await a
+    // terminal child of their current loop activation.
+    let legacy = parent.context.runtime.run_id.is_none()
+        && child.metadata.get("_parent_activation").is_none();
+    if !legacy {
+        match crate::evaluator::awaited_sub_sequence_child_terminal(storage, &parent).await {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(_) => return Some(parent_id),
         }
     }
-    None
+    match crate::lifecycle::wake_parent_run(storage, &parent).await {
+        Ok(true) => None,
+        Ok(false) => Some(parent_id),
+        Err(error) => {
+            warn!(%parent_id,%error,"terminal parent wake hint failed; durable intent retained");
+            Some(parent_id)
+        }
+    }
 }
 
 /// Handle `EvalOutcome::MoreWork`: if nodes are waiting for external workers,
@@ -3916,14 +3748,14 @@ async fn retry_deferred_parent_wakes(storage: &Arc<dyn StorageBackend>) {
     deferred_wakes::retry(storage).await;
 }
 
-/// Pre-flight step-budget check for the tree path: a fresh read guards
+/// Pre-flight step-budget check for flat and tree paths: a fresh read guards
 /// against the counter having outgrown the claim-time snapshot. Returns
 /// `true` when the instance was failed for exceeding
 /// `max_steps_per_instance` and the caller must stop processing it.
 async fn fail_if_over_step_budget(
     ctx: &InstanceRunCtx<'_>,
     instance: &orch8_types::instance::TaskInstance,
-    sequence: &SequenceDefinition,
+    _sequence: &SequenceDefinition,
 ) -> Result<bool, EngineError> {
     let instance_id = instance.id;
     if ctx.max_steps_per_instance > 0 {
@@ -3935,7 +3767,7 @@ async fn fail_if_over_step_budget(
                 instance_id = %instance_id,
                 total = inst.context.runtime.total_steps_executed,
                 max = ctx.max_steps_per_instance,
-                "instance exceeded max_steps_per_instance (tree path), failing"
+                "instance exceeded max_steps_per_instance, failing"
             );
             crate::lifecycle::transition_claimed_instance(
                 ctx.storage.as_ref(),
@@ -3950,14 +3782,7 @@ async fn fail_if_over_step_budget(
             // L3-11: undo the completed steps of any saga the budget kill
             // cut short, and (like every other terminal path) wake a
             // sub-sequence parent that is waiting on this instance.
-            crate::handlers::saga::compensate_aborted_sagas(
-                ctx.storage,
-                ctx.handlers,
-                instance,
-                sequence,
-                "step_budget",
-            )
-            .await;
+
             wake_parent_if_child(ctx.storage, instance).await;
             return Ok(true);
         }
@@ -4001,6 +3826,7 @@ async fn process_instance_tree(
     ctx: &InstanceRunCtx<'_>,
     instance: &orch8_types::instance::TaskInstance,
     sequence: &SequenceDefinition,
+    blocks: &[orch8_types::sequence::BlockDefinition],
 ) -> Result<(), EngineError> {
     let InstanceRunCtx {
         storage, handlers, ..
@@ -4018,7 +3844,7 @@ async fn process_instance_tree(
         return Ok(());
     }
 
-    match crate::evaluator::evaluate_with_claim_token(
+    match crate::evaluator::evaluate_preloaded_with_claim_token(
         storage,
         handlers,
         instance,
@@ -4026,6 +3852,7 @@ async fn process_instance_tree(
         ctx.clock,
         ctx.claim_token,
         ctx.lease_lost,
+        Some(blocks),
     )
     .await
     {
@@ -4176,35 +4003,17 @@ async fn run_tree_terminal_effects(
     match target {
         InstanceState::Cancelled => {
             // Undo the completed steps of sagas the cancel cut short (L3-11).
-            crate::handlers::saga::compensate_aborted_sagas(
-                ctx.storage,
-                ctx.handlers,
-                instance,
-                sequence,
-                "cancelled",
-            )
-            .await;
+
             // Best-effort cleanup: on_cancel.
-            if let Some(ref blocks) = sequence.on_cancel {
-                run_cleanup_hooks(ctx.storage, ctx.handlers, instance, blocks, "on_cancel").await;
-            }
+
             info!(instance_id = %instance_id, "instance cancelled (tree evaluation)");
         }
         InstanceState::Failed => {
             // Sagas that did not roll themselves back (a failure elsewhere
             // in the tree) still owe their compensations (L3-11).
-            crate::handlers::saga::compensate_aborted_sagas(
-                ctx.storage,
-                ctx.handlers,
-                instance,
-                sequence,
-                "failed",
-            )
-            .await;
+
             // Best-effort cleanup: on_failure.
-            if let Some(ref blocks) = sequence.on_failure {
-                run_cleanup_hooks(ctx.storage, ctx.handlers, instance, blocks, "on_failure").await;
-            }
+
             // Interceptor: on_failure
             if let Some(ref interceptors) = sequence.interceptors {
                 crate::interceptors::emit_on_failure(
@@ -4261,18 +4070,9 @@ async fn handle_tree_eval_error(
     .await?;
     // Sagas the evaluation error cut short still owe their compensations
     // (L3-11).
-    crate::handlers::saga::compensate_aborted_sagas(
-        ctx.storage,
-        ctx.handlers,
-        instance,
-        sequence,
-        "evaluation_error",
-    )
-    .await;
+
     // Best-effort cleanup: on_failure (tree evaluation blew up).
-    if let Some(ref blocks) = sequence.on_failure {
-        run_cleanup_hooks(ctx.storage, ctx.handlers, instance, blocks, "on_failure").await;
-    }
+
     // Interceptor: on_failure
     if let Some(ref interceptors) = sequence.interceptors {
         crate::interceptors::emit_on_failure(ctx.storage.as_ref(), interceptors, instance_id).await;

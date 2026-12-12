@@ -295,6 +295,15 @@ fn every_storage_trait_method_is_intercepted() {
     expected.extend(trait_method_names(include_str!(
         "../../../orch8-push/src/outbox.rs"
     )));
+    for source in [
+        include_str!("../capabilities/continuity.rs"),
+        include_str!("../capabilities/mobile_sync.rs"),
+        include_str!("../capabilities/resource.rs"),
+        include_str!("../capabilities/invariant.rs"),
+        include_str!("../capabilities/evaluation.rs"),
+    ] {
+        expected.extend(trait_method_names(source));
+    }
     let listed: BTreeSet<String> = super::ALL_METHODS
         .iter()
         .flat_map(|m| m.iter().map(|s| (*s).to_owned()))

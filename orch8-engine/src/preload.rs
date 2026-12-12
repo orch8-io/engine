@@ -70,7 +70,14 @@ pub async fn preload_externalized_markers(
     // it so error-path durations don't pollute the success histogram's
     // p50/p99 — error count lives on its own counter.
     let timer = metrics::Timer::start(metrics::PRELOAD_BATCH_DURATION);
-    let resolved = match storage.batch_get_externalized_state(&ref_keys).await {
+    let resolved = match async {
+        storage
+            .resources()?
+            .batch_get_externalized_state(&ref_keys)
+            .await
+    }
+    .await
+    {
         Ok(map) => map,
         Err(e) => {
             std::mem::forget(timer);
@@ -101,7 +108,8 @@ pub async fn preload_externalized_markers(
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
-    use orch8_storage::{ResourceStore, StorageBackend};
+    use orch8_storage::OptionalCapabilities as _;
+    use orch8_storage::StorageBackend;
     use orch8_types::context::ExecutionContext;
     use orch8_types::ids::{InstanceId, Namespace, SequenceId, TenantId};
     use orch8_types::instance::{InstanceState, Priority, TaskInstance};
@@ -161,10 +169,14 @@ mod tests {
         seed_instance(&storage, inst_id).await;
         let ref_k = format!("{}:ctx:data:big", inst_id.into_uuid());
         let payload = json!({ "huge": "x".repeat(100) });
-        storage
-            .save_externalized_state(inst_id, &ref_k, &payload)
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .save_externalized_state(inst_id, &ref_k, &payload)
+                .await
+        }
+        .await
+        .unwrap();
 
         let mut inst = mk_instance(json!({
             "small": "keep",
@@ -227,10 +239,14 @@ mod tests {
         seed_instance(&storage, owner).await;
         let ref_k = format!("{}:ctx:data:secret", owner.into_uuid());
         let payload = json!({ "secret": true });
-        storage
-            .save_externalized_state(owner, &ref_k, &payload)
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .save_externalized_state(owner, &ref_k, &payload)
+                .await
+        }
+        .await
+        .unwrap();
 
         let mut owner_inst = mk_instance(json!({ "x": marker(&ref_k) }));
         owner_inst.id = owner;
@@ -271,10 +287,14 @@ mod tests {
         seed_instance(&storage, inst_id).await;
         let ref_k = format!("{}:ctx:data:nested", inst_id.into_uuid());
         let payload = json!({ "secret": "should_not_appear" });
-        storage
-            .save_externalized_state(inst_id, &ref_k, &payload)
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .save_externalized_state(inst_id, &ref_k, &payload)
+                .await
+        }
+        .await
+        .unwrap();
 
         let nested_marker = marker(&ref_k);
         let mut inst = mk_instance(json!({
@@ -309,10 +329,14 @@ mod tests {
         seed_instance(&storage, inst_id).await;
         let ref_ok = format!("{}:ctx:data:ok", inst_id.into_uuid());
         let payload = json!({"data": "resolved"});
-        storage
-            .save_externalized_state(inst_id, &ref_ok, &payload)
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .save_externalized_state(inst_id, &ref_ok, &payload)
+                .await
+        }
+        .await
+        .unwrap();
 
         let missing_marker = marker("nonexistent:missing");
         let mut inst = mk_instance(json!({
@@ -351,14 +375,22 @@ mod tests {
         let ref_b = format!("{}:ctx:data:b", inst_id.into_uuid());
         let payload_a = json!({"id": "A"});
         let payload_b = json!({"id": "B"});
-        storage
-            .save_externalized_state(inst_id, &ref_a, &payload_a)
-            .await
-            .unwrap();
-        storage
-            .save_externalized_state(inst_id, &ref_b, &payload_b)
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .save_externalized_state(inst_id, &ref_a, &payload_a)
+                .await
+        }
+        .await
+        .unwrap();
+        async {
+            storage
+                .resources()?
+                .save_externalized_state(inst_id, &ref_b, &payload_b)
+                .await
+        }
+        .await
+        .unwrap();
 
         let mut inst = mk_instance(json!({
             "a": marker(&ref_a),
@@ -387,10 +419,14 @@ mod tests {
         seed_instance(&storage, inst_id).await;
         let ref_k = format!("{}:ctx:data:field", inst_id.into_uuid());
         let payload = json!({ "huge": "x".repeat(1024) });
-        storage
-            .save_externalized_state(inst_id, &ref_k, &payload)
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .save_externalized_state(inst_id, &ref_k, &payload)
+                .await
+        }
+        .await
+        .unwrap();
 
         let mut inst = mk_instance(json!({ "field": marker(&ref_k) }));
         inst.id = inst_id;

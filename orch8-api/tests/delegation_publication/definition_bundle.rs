@@ -237,12 +237,15 @@ async fn dependency_closure_survives_catalog_changes(b: TestBackend) {
     )];
     b.storage.replace_sequence(child.id, &child).await.unwrap();
     b.storage.delete_sequence(grandchild.id).await.unwrap();
-    let frozen = b
-        .storage
-        .get_published_delegation_definition(&f.owner.tenant_id, task)
-        .await
-        .unwrap()
-        .unwrap();
+    let frozen = async {
+        b.storage
+            .continuity()?
+            .get_published_delegation_definition(&f.owner.tenant_id, task)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let body = serde_json::to_value(frozen).unwrap();
     let dependencies = body["dependencies"]
         .as_array()
@@ -271,12 +274,15 @@ async fn assert_http_bundle_read(
 ) {
     let runtime: RuntimeId =
         serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone()).unwrap();
-    let capabilities = b
-        .storage
-        .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
-        .await
-        .unwrap()
-        .unwrap();
+    let capabilities = async {
+        b.storage
+            .continuity()?
+            .get_runtime_capability(&f.owner.tenant_id, runtime, Utc::now())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let client = reqwest::Client::new();
     let response = client.post(format!("{}/workers/tasks/poll", server.v1_url())).header("x-api-key",ROOT)
         .json(&json!({"handler_name":"orch8.delegation","worker_id":runtime,"capabilities":capabilities}))
@@ -356,14 +362,18 @@ async fn unpinned_child_identity(b: TestBackend) {
     let mut bundles = Vec::new();
     for published in [first, second] {
         bundles.push(
-            b.storage
-                .get_published_delegation_definition(
-                    &f.owner.tenant_id,
-                    serde_json::from_value(published["mailbox_task_id"].clone()).unwrap(),
-                )
-                .await
-                .unwrap()
-                .unwrap(),
+            async {
+                b.storage
+                    .continuity()?
+                    .get_published_delegation_definition(
+                        &f.owner.tenant_id,
+                        serde_json::from_value(published["mailbox_task_id"].clone()).unwrap(),
+                    )
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap(),
         );
     }
     assert_eq!(bundles[0].sequence_sha256, bundles[1].sequence_sha256);
@@ -538,15 +548,18 @@ async fn postgres_dependency_selection_uses_one_cut_across_concurrent_catalog_ch
                 response.text().await.unwrap()
             );
             let published: Value = response.json().await.unwrap();
-            let frozen = b
-                .storage
-                .get_published_delegation_definition(
-                    &f.owner.tenant_id,
-                    serde_json::from_value(published["mailbox_task_id"].clone()).unwrap(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+            let frozen = async {
+                b.storage
+                    .continuity()?
+                    .get_published_delegation_definition(
+                        &f.owner.tenant_id,
+                        serde_json::from_value(published["mailbox_task_id"].clone()).unwrap(),
+                    )
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap();
             assert_eq!(
                 serde_json::to_value(&frozen.dependencies[0].definition).unwrap(),
                 serde_json::to_value(&child).unwrap(),
@@ -619,12 +632,15 @@ async fn request_input_is_not_a_frozen_definition(b: TestBackend) {
     f.request["input"]["dense"] = json!(vec![0; 200_000]);
     let published = accepted(&server, &f.request).await;
     let task: Uuid = serde_json::from_value(published["mailbox_task_id"].clone()).unwrap();
-    let bundle = b
-        .storage
-        .get_published_delegation_definition(&f.owner.tenant_id, task)
-        .await
-        .unwrap()
-        .unwrap();
+    let bundle = async {
+        b.storage
+            .continuity()?
+            .get_published_delegation_definition(&f.owner.tenant_id, task)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let payload = std::str::from_utf8(bundle.wire().payload()).unwrap();
     assert!(!payload.contains("DELEGATION_INPUT_CANARY"));
     assert!(!payload.contains("dense"));

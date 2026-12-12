@@ -103,6 +103,11 @@ allow = ["LGPL-2.1-or-later"]
 crate = "r-efi"
 
 [bans]
+deny = [
+    { name = "serde_yaml" },
+    { name = "serde_yaml_ng" },
+    { name = "serde_yml" },
+]
 multiple-versions = "warn"
 wildcards = "allow"
 

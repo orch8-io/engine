@@ -907,11 +907,15 @@ pub async fn accept_capsule_import(
     runtime: orch8_types::continuity::RuntimeId,
 ) {
     use orch8_types::continuity::{ContinuityExecution, OwnershipState};
-    let mut owner = storage
-        .get_continuity_execution(&manifest.tenant_id, manifest.continuity_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut owner = async {
+        storage
+            .continuity()?
+            .get_continuity_execution(&manifest.tenant_id, manifest.continuity_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     if owner.state == OwnershipState::Owned {
         assert_eq!(owner.current_instance_id, manifest.source_instance_id);
         let fenced = ContinuityExecution {
@@ -920,16 +924,20 @@ pub async fn accept_capsule_import(
             ..owner.clone()
         };
         assert!(
-            storage
-                .cas_continuity_owner(
-                    &owner.tenant_id,
-                    owner.continuity_id,
-                    owner.epoch,
-                    owner.owner_runtime_id,
-                    &fenced
-                )
-                .await
-                .unwrap()
+            async {
+                storage
+                    .continuity()?
+                    .cas_continuity_owner(
+                        &owner.tenant_id,
+                        owner.continuity_id,
+                        owner.epoch,
+                        owner.owner_runtime_id,
+                        &fenced,
+                    )
+                    .await
+            }
+            .await
+            .unwrap()
         );
         owner = fenced;
     }
@@ -944,15 +952,19 @@ pub async fn accept_capsule_import(
         ..owner.clone()
     };
     assert!(
-        storage
-            .cas_continuity_owner(
-                &owner.tenant_id,
-                owner.continuity_id,
-                owner.epoch,
-                owner.owner_runtime_id,
-                &accepted
-            )
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .cas_continuity_owner(
+                    &owner.tenant_id,
+                    owner.continuity_id,
+                    owner.epoch,
+                    owner.owner_runtime_id,
+                    &accepted,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
 }

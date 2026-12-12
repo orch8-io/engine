@@ -630,20 +630,22 @@ async fn embed_approvals_list_resolve_and_conflict() {
         let run = start_ok(&case, &t, seq, Some("acme")).await;
         let other = start_ok(&case, &t, seq, Some("globex")).await;
         let storage = &case.server.storage;
-        storage
-            .save_block_output(&orch8_types::output::BlockOutput {
-                id: Uuid::now_v7(),
-                instance_id: InstanceId::from_uuid(run),
-                block_id: BlockId::new("fetch".to_string()),
-                output: json!({}),
-                output_ref: None,
-                output_size: 2,
-                attempt: 0,
-                created_at: Utc::now(),
-            })
-            .await
-            .unwrap();
         for id in [run, other] {
+            // Both approvals represent runs that have finished the preceding
+            // fetch step and reached the review gate.
+            storage
+                .save_block_output(&orch8_types::output::BlockOutput {
+                    id: Uuid::now_v7(),
+                    instance_id: InstanceId::from_uuid(id),
+                    block_id: BlockId::new("fetch".to_string()),
+                    output: json!({}),
+                    output_ref: None,
+                    output_size: 2,
+                    attempt: 0,
+                    created_at: Utc::now(),
+                })
+                .await
+                .unwrap();
             storage
                 .update_instance_state(InstanceId::from_uuid(id), InstanceState::Waiting, None)
                 .await

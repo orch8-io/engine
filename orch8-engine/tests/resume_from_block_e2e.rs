@@ -125,14 +125,18 @@ async fn resume_from_failed_block_with_context_patch_runs_to_completion() {
     // stale (`unknown`) effect receipt from the permanently-failed first
     // attempt must be cleared too — otherwise `EffectGuard::begin`'s
     // per-attempt lookup blocks the fresh re-run before it can start.
-    storage
-        .delete_effect_receipts_for_blocks(
-            &inst.tenant_id,
-            inst.id,
-            &[BlockId::new("s2"), BlockId::new("s3")],
-        )
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .delete_effect_receipts_for_blocks(
+                &inst.tenant_id,
+                inst.id,
+                &[BlockId::new("s2"), BlockId::new("s3")],
+            )
+            .await
+    }
+    .await
+    .unwrap();
     storage
         .cancel_worker_tasks_for_blocks(inst.id.into_uuid(), &["s2".into(), "s3".into()])
         .await

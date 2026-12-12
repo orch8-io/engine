@@ -448,12 +448,17 @@ async fn legacy_sync_verified_status_survives_native_gc_without_adopting_scoped_
             .await
             .unwrap()
     );
+    crate::storage::scopes::test_support::drain_noop_terminal_policies(storage.clone()).await;
     let legacy_id = InstanceId::from_uuid(uuid::Uuid::parse_str(&legacy).unwrap());
     assert_eq!(
-        storage
-            .purge_terminal_instances(&[legacy_id, foreign])
-            .await
-            .unwrap(),
+        async {
+            storage
+                .resources()?
+                .purge_terminal_instances(&[legacy_id, foreign])
+                .await
+        }
+        .await
+        .unwrap(),
         2
     );
     let valid = reporter

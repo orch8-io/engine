@@ -433,6 +433,21 @@ POST /workers/tasks/{id}/complete   # { worker_id, claim_epoch, output, logs: [{
 POST /workers/tasks/{id}/fail       # { worker_id, claim_epoch, message, retryable, logs: [...] }
 ```
 
+### Committed Instance Events
+
+```
+GET /instances/{id}/events?after_seq=0&limit=100
+```
+
+Events are returned in ascending sequence order. The cursor is exclusive and
+the page size is 1 to 1,000. Send `Accept: text/event-stream` for SSE. Each
+`instance_event` carries its committed sequence as the SSE `id`. On
+reconnect, the server uses the greater of `after_seq` and `Last-Event-ID`.
+
+A cursor ahead of committed history returns HTTP 400. If its required history
+has expired, HTTP 410 returns `error.code: event_cursor_expired` and
+`error.details.resume_after` gives the earliest usable cursor.
+
 ---
 
 ### Batch Action

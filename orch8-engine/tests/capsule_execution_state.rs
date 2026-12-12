@@ -63,24 +63,36 @@ async fn assert_foreach_transfer(destination: Option<Arc<dyn StorageBackend>>) {
     let large_key = format!("{}:ctx:data:large", instance.id);
     instance.context.data["large"] = json!({"_externalized":true,"_ref":"custom-portable"});
     source.create_instance(&instance).await.unwrap();
-    source
-        .save_externalized_state(
-            instance.id,
-            "custom-portable",
-            &json!({"_externalized":true,"_ref":large_key}),
-        )
-        .await
-        .unwrap();
-    source
-        .save_externalized_state(instance.id, &large_key, &json!({"value":"preserved"}))
-        .await
-        .unwrap();
+    async {
+        source
+            .resources()?
+            .save_externalized_state(
+                instance.id,
+                "custom-portable",
+                &json!({"_externalized":true,"_ref":large_key}),
+            )
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        source
+            .resources()?
+            .save_externalized_state(instance.id, &large_key, &json!({"value":"preserved"}))
+            .await
+    }
+    .await
+    .unwrap();
     // Exercise the catalog cursor beyond one backend page.
     for n in 0..1001 {
-        source
-            .save_externalized_state(instance.id, &format!("extra-{n:04}"), &json!(n))
-            .await
-            .unwrap();
+        async {
+            source
+                .resources()?
+                .save_externalized_state(instance.id, &format!("extra-{n:04}"), &json!(n))
+                .await
+        }
+        .await
+        .unwrap();
     }
 
     let tree = ensure_execution_tree(source.as_ref(), &instance, &sequence.blocks)
@@ -101,18 +113,26 @@ async fn assert_foreach_transfer(destination: Option<Arc<dyn StorageBackend>>) {
     }
     let snapshot_key = format!("inst:{}:foreach:each:items", instance.id);
     let shadow_key = format!("inst:{}:foreach:each:shadowed_item_var", instance.id);
-    source
-        .save_externalized_state(instance.id, &snapshot_key, &json!([10, 20, 30]))
-        .await
-        .unwrap();
-    source
-        .save_externalized_state(
-            instance.id,
-            &shadow_key,
-            &json!({"present":true,"value":"original-item"}),
-        )
-        .await
-        .unwrap();
+    async {
+        source
+            .resources()?
+            .save_externalized_state(instance.id, &snapshot_key, &json!([10, 20, 30]))
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        source
+            .resources()?
+            .save_externalized_state(
+                instance.id,
+                &shadow_key,
+                &json!({"present":true,"value":"original-item"}),
+            )
+            .await
+    }
+    .await
+    .unwrap();
     source
         .save_block_output(&BlockOutput {
             id: uuid::Uuid::now_v7(),
@@ -126,15 +146,19 @@ async fn assert_foreach_transfer(destination: Option<Arc<dyn StorageBackend>>) {
         })
         .await
         .unwrap();
-    source
-        .save_checkpoint(&Checkpoint {
-            id: uuid::Uuid::now_v7(),
-            instance_id: instance.id,
-            checkpoint_data: json!({}),
-            created_at: Utc::now(),
-        })
-        .await
-        .unwrap();
+    async {
+        source
+            .resources()?
+            .save_checkpoint(&Checkpoint {
+                id: uuid::Uuid::now_v7(),
+                instance_id: instance.id,
+                checkpoint_data: json!({}),
+                created_at: Utc::now(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     let continuity = ContinuityExecution {
         continuity_id: ContinuityId::new(),
         tenant_id: instance.tenant_id.clone(),
@@ -144,10 +168,14 @@ async fn assert_foreach_transfer(destination: Option<Arc<dyn StorageBackend>>) {
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    source
-        .create_continuity_execution(&continuity)
-        .await
-        .unwrap();
+    async {
+        source
+            .continuity()?
+            .create_continuity_execution(&continuity)
+            .await
+    }
+    .await
+    .unwrap();
     let runtime = RuntimeId::new();
     let encryptor = FieldEncryptor::from_bytes(&[23; 32]);
     let signed = export_paused_capsule(
@@ -165,11 +193,15 @@ async fn assert_foreach_transfer(destination: Option<Arc<dyn StorageBackend>>) {
     )
     .await
     .unwrap();
-    let sealed = source
-        .get_artifact(&signed.manifest.payload_artifact.key)
-        .await
-        .unwrap()
-        .unwrap();
+    let sealed = async {
+        source
+            .resources()?
+            .get_artifact(&signed.manifest.payload_artifact.key)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     // Relabeling a 1.1 payload as legacy must not bypass required recovery.
     let mut downgraded = signed.manifest.clone();
     downgraded.schema = orch8_types::continuity::CapsuleSchemaVersion::V1;
@@ -222,13 +254,17 @@ async fn assert_foreach_transfer(destination: Option<Arc<dyn StorageBackend>>) {
         "import discarded the composite execution tree"
     );
     assert_eq!(
-        destination
-            .get_externalized_state(
-                imported.id,
-                &format!("inst:{}:foreach:each:items", imported.id)
-            )
-            .await
-            .unwrap(),
+        async {
+            destination
+                .resources()?
+                .get_externalized_state(
+                    imported.id,
+                    &format!("inst:{}:foreach:each:items", imported.id),
+                )
+                .await
+        }
+        .await
+        .unwrap(),
         Some(json!([10, 20, 30]))
     );
     let custom = format!("capsule:{}:custom-portable", imported.id);
@@ -238,24 +274,36 @@ async fn assert_foreach_transfer(destination: Option<Arc<dyn StorageBackend>>) {
         json!({"_externalized":true,"_ref":custom})
     );
     assert_eq!(
-        destination
-            .get_externalized_state(imported.id, &custom)
-            .await
-            .unwrap(),
+        async {
+            destination
+                .resources()?
+                .get_externalized_state(imported.id, &custom)
+                .await
+        }
+        .await
+        .unwrap(),
         Some(json!({"_externalized":true,"_ref":large}))
     );
     assert_eq!(
-        destination
-            .get_externalized_state(imported.id, &large)
-            .await
-            .unwrap(),
+        async {
+            destination
+                .resources()?
+                .get_externalized_state(imported.id, &large)
+                .await
+        }
+        .await
+        .unwrap(),
         Some(json!({"value":"preserved"}))
     );
     assert_eq!(
-        destination
-            .get_externalized_state(imported.id, &format!("capsule:{}:extra-1000", imported.id))
-            .await
-            .unwrap(),
+        async {
+            destination
+                .resources()?
+                .get_externalized_state(imported.id, &format!("capsule:{}:extra-1000", imported.id))
+                .await
+        }
+        .await
+        .unwrap(),
         Some(json!(1000))
     );
     assert_eq!(

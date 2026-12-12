@@ -130,10 +130,14 @@ async fn frozen(b: TestBackend, retired: bool) {
     );
     if let Some(cut) = cut {
         assert!(
-            b.storage
-                .abort_preparing_capsule_cut(&request.owner.tenant_id, cut.id)
-                .await
-                .unwrap()
+            async {
+                b.storage
+                    .continuity()?
+                    .abort_preparing_capsule_cut(&request.owner.tenant_id, cut.id)
+                    .await
+            }
+            .await
+            .unwrap()
         );
         let restored = b
             .storage

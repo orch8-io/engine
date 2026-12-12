@@ -74,6 +74,10 @@ impl Budget {
         self.slots.clone().try_acquire_owned().ok()
     }
     #[cfg(test)]
+    #[allow(
+        dead_code,
+        reason = "Shared test helper; only the callback-capacity integration harness uses it"
+    )]
     pub(crate) fn available(&self) -> usize {
         self.slots.available_permits()
     }

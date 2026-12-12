@@ -667,9 +667,13 @@ pub async fn kill_executor(args: &KillExecutorArgs) -> Result<DrillReport> {
     let mut receipts: Vec<EffectReceipt> = Vec::new();
     for instance in &instances {
         receipts.extend(
-            storage
-                .list_instance_effect_receipts(&tenant, instance.id, 10_000)
-                .await?,
+            async {
+                storage
+                    .continuity()?
+                    .list_instance_effect_receipts(&tenant, instance.id, 10_000)
+                    .await
+            }
+            .await?,
         );
     }
     let deliveries = provider

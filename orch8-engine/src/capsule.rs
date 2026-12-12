@@ -228,7 +228,7 @@ async fn export_capsule_manifest(
     if request.expires_at <= now {
         return Err(CapsuleServiceError::InvalidExpiry);
     }
-    if !storage.artifacts_enabled() {
+    if !storage.resources()?.artifacts_enabled() {
         return Err(StorageError::Unsupported("artifact storage is not configured".into()).into());
     }
     let options = canonical_json(&serde_json::json!({
@@ -245,7 +245,14 @@ async fn export_capsule_manifest(
         now,
         expires_at: request.expires_at,
     };
-    let cut = match storage.capture_capsule_cut(&cut_request).await? {
+    let cut = match async {
+        storage
+            .continuity()?
+            .capture_capsule_cut(&cut_request)
+            .await
+    }
+    .await?
+    {
         CapsuleCutCapture::Ready(cut) => *cut,
         CapsuleCutCapture::Refused(reason) => {
             return Err(match reason {
@@ -271,15 +278,23 @@ async fn export_capsule_manifest(
         let (manifest, sealed) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                storage
-                    .abort_preparing_capsule_cut(&request.continuity.tenant_id, id)
-                    .await?;
+                async {
+                    storage
+                        .continuity()?
+                        .abort_preparing_capsule_cut(&request.continuity.tenant_id, id)
+                        .await
+                }
+                .await?;
                 return Err(error);
             }
         };
-        storage
-            .seal_capsule_cut(&request.continuity.tenant_id, id, &manifest, &sealed)
-            .await?
+        async {
+            storage
+                .continuity()?
+                .seal_capsule_cut(&request.continuity.tenant_id, id, &manifest, &sealed)
+                .await
+        }
+        .await?
     };
     let manifest = cut
         .manifest
@@ -287,29 +302,45 @@ async fn export_capsule_manifest(
     let sealed = cut
         .sealed_payload
         .ok_or(CapsuleServiceError::MissingArtifact)?;
-    if !storage
-        .capsule_cut_publishable(&manifest.tenant_id, id)
-        .await?
+    if !async {
+        storage
+            .continuity()?
+            .capsule_cut_publishable(&manifest.tenant_id, id)
+            .await
+    }
+    .await?
     {
         return Err(CapsuleServiceError::OwnershipMismatch);
     }
-    let artifact_result = storage
-        .put_artifact_with_id(
-            manifest.source_instance_id,
-            id.into_uuid(),
-            CAPSULE_CONTENT_TYPE,
-            Bytes::from(sealed),
-        )
-        .await;
-    if !storage
-        .capsule_cut_publishable(&manifest.tenant_id, id)
-        .await?
+    let artifact_result = async {
+        storage
+            .resources()?
+            .put_artifact_with_id(
+                manifest.source_instance_id,
+                id.into_uuid(),
+                CAPSULE_CONTENT_TYPE,
+                Bytes::from(sealed),
+            )
+            .await
+    }
+    .await;
+    if !async {
+        storage
+            .continuity()?
+            .capsule_cut_publishable(&manifest.tenant_id, id)
+            .await
+    }
+    .await?
     {
         // The upload may have landed even if its acknowledgement was lost.
         // A durable tombstone retries this deletion if we crash or it fails.
-        storage
-            .delete_artifact(&manifest.payload_artifact.key)
-            .await?;
+        async {
+            storage
+                .resources()?
+                .delete_artifact(&manifest.payload_artifact.key)
+                .await
+        }
+        .await?;
         return Err(CapsuleServiceError::OwnershipMismatch);
     }
     let artifact = artifact_result?;
@@ -327,10 +358,14 @@ pub async fn verify_and_import_paused_capsule(
     request: CapsuleImportRequest<'_>,
     payload_encryptor: &FieldEncryptor,
 ) -> Result<(TaskInstance, CapsulePayload), CapsuleServiceError> {
-    let sealed = storage
-        .get_artifact(&signed.manifest.payload_artifact.key)
-        .await?
-        .ok_or(CapsuleServiceError::MissingArtifact)?;
+    let sealed = async {
+        storage
+            .resources()?
+            .get_artifact(&signed.manifest.payload_artifact.key)
+            .await
+    }
+    .await?
+    .ok_or(CapsuleServiceError::MissingArtifact)?;
     verify_and_import_paused_capsule_bytes(storage, signed, &sealed, request, payload_encryptor)
         .await
 }
@@ -527,15 +562,19 @@ pub async fn verify_and_import_paused_capsule_bytes(
         outputs,
     )?;
     let effects = state::effect_import(&payload, signed)?;
-    let imported_id = storage
-        .import_capsule_recovery(
-            signed.manifest.capsule_id,
-            request.destination_runtime_id,
-            &snapshot,
-            &checkpoint,
-            Some(&effects),
-        )
-        .await?;
+    let imported_id = async {
+        storage
+            .continuity()?
+            .import_capsule_recovery(
+                signed.manifest.capsule_id,
+                request.destination_runtime_id,
+                &snapshot,
+                &checkpoint,
+                Some(&effects),
+            )
+            .await
+    }
+    .await?;
     // An explicit destination ID can also be an idempotent redelivery. Always
     // return persisted state, which may have advanced since the first import.
     let imported = storage
@@ -556,9 +595,13 @@ pub async fn activate_imported_capsule(
     instance: InstanceId,
     now: DateTime<Utc>,
 ) -> Result<TaskInstance, CapsuleServiceError> {
-    storage
-        .activate_capsule_import(tenant, capsule, runtime, instance, now)
-        .await?;
+    async {
+        storage
+            .continuity()?
+            .activate_capsule_import(tenant, capsule, runtime, instance, now)
+            .await
+    }
+    .await?;
     let imported = storage
         .get_instance(instance)
         .await?
@@ -610,12 +653,20 @@ pub async fn acknowledge_exported_capsule(
     id: orch8_types::continuity::CapsuleId,
     accepted: &ContinuityExecution,
 ) -> Result<orch8_storage::capsule_export::CapsuleCutReceipt, CapsuleServiceError> {
-    let receipt = storage
-        .acknowledge_capsule_cut(tenant, id, accepted)
-        .await?;
-    storage
-        .delete_artifact(&receipt.manifest.payload_artifact.key)
-        .await?;
+    let receipt = async {
+        storage
+            .continuity()?
+            .acknowledge_capsule_cut(tenant, id, accepted)
+            .await
+    }
+    .await?;
+    async {
+        storage
+            .resources()?
+            .delete_artifact(&receipt.manifest.payload_artifact.key)
+            .await
+    }
+    .await?;
     Ok(receipt)
 }
 

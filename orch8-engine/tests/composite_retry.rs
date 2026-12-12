@@ -108,14 +108,18 @@ async fn run(composite: Value, ambiguous: bool) -> (InstanceState, Vec<EffectSta
         .unwrap()
         .unwrap()
         .state;
-    let receipts = backend
-        .list_instance_effect_receipts(&instance.tenant_id, instance.id, 100)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|receipt| receipt.block_id == BlockId::new("effect"))
-        .map(|receipt| receipt.state)
-        .collect();
+    let receipts = async {
+        backend
+            .continuity()?
+            .list_instance_effect_receipts(&instance.tenant_id, instance.id, 100)
+            .await
+    }
+    .await
+    .unwrap()
+    .into_iter()
+    .filter(|receipt| receipt.block_id == BlockId::new("effect"))
+    .map(|receipt| receipt.state)
+    .collect();
     (
         final_state,
         receipts,
@@ -286,10 +290,14 @@ async fn completed_child_retry(backend: Arc<dyn StorageBackend>, inline_map: boo
     let mut effects = std::collections::HashSet::new();
     for child in children {
         assert_eq!(child.state, InstanceState::Completed);
-        let receipts = backend
-            .list_instance_effect_receipts(&child.tenant_id, child.id, 10)
-            .await
-            .unwrap();
+        let receipts = async {
+            backend
+                .continuity()?
+                .list_instance_effect_receipts(&child.tenant_id, child.id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].state, EffectState::Committed);
         assert!(effects.insert(receipts[0].id));
@@ -312,7 +320,7 @@ orch8_storage::backend_test!(kinds = [sqlite, postgres], async fn child_unknown_
     assert_eq!(tick_to_terminal(&engine, id).await, InstanceState::Failed);
     let children = b.storage.get_child_instances(id).await.unwrap();
     assert_eq!(children.len(), 1);
-    let effects = b.storage.list_instance_effect_receipts(&children[0].tenant_id, children[0].id, 10).await.unwrap();
+    let effects = async { b.storage.continuity()?.list_instance_effect_receipts(&children[0].tenant_id, children[0].id, 10).await }.await.unwrap();
     assert_eq!(effects.len(), 1);
     assert_eq!(effects[0].state, EffectState::Unknown);
 });

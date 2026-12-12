@@ -94,10 +94,14 @@ pub async fn export_capsule(
             "legacy capsule export cannot access an account-scoped run",
         ));
     }
-    let continuity = storage
-        .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
-        .await?
-        .ok_or_else(|| invalid("source instance has no continuity identity"))?;
+    let continuity = async {
+        storage
+            .continuity()?
+            .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
+            .await
+    }
+    .await?
+    .ok_or_else(|| invalid("source instance has no continuity identity"))?;
     if !matches!(
         continuity.state,
         OwnershipState::Owned | OwnershipState::Transferring
@@ -145,10 +149,14 @@ pub async fn export_capsule(
     };
     orch8_publisher::capsule::verify_signed_capsule(&signed_capsule)
         .map_err(|error| invalid(format!("host capsule signature is invalid: {error}")))?;
-    let payload = storage
-        .get_artifact(&signed_capsule.manifest.payload_artifact.key)
-        .await?
-        .ok_or_else(|| invalid("exported capsule payload is unavailable"))?;
+    let payload = async {
+        storage
+            .resources()?
+            .get_artifact(&signed_capsule.manifest.payload_artifact.key)
+            .await
+    }
+    .await?
+    .ok_or_else(|| invalid("exported capsule payload is unavailable"))?;
     if u64::try_from(payload.len()).ok() != Some(signed_capsule.manifest.payload_artifact.bytes) {
         return Err(invalid(
             "exported capsule payload size does not match its manifest",
@@ -209,9 +217,13 @@ pub async fn import_capsule(
     // Epoch: a capsule older than the locally recorded ownership epoch for
     // this continuity is a stale replay. (Equal epochs are the idempotent
     // redelivery path, verified in full below.)
-    let expected_epoch = match storage
-        .get_continuity_execution(&tenant_id, signed.manifest.continuity_id)
-        .await?
+    let expected_epoch = match async {
+        storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, signed.manifest.continuity_id)
+            .await
+    }
+    .await?
     {
         Some(existing) if signed.manifest.epoch.get() < existing.epoch.get() => {
             let accepted = signed.manifest.epoch.checked_next().ok() == Some(existing.epoch)
@@ -221,14 +233,18 @@ pub async fn import_capsule(
                     existing.state,
                     OwnershipState::Owned | OwnershipState::Completed
                 )
-                && storage
-                    .is_capsule_import_instance(
-                        &tenant_id,
-                        signed.manifest.capsule_id,
-                        runtime_id,
-                        instance_id,
-                    )
-                    .await?;
+                && async {
+                    storage
+                        .continuity()?
+                        .is_capsule_import_instance(
+                            &tenant_id,
+                            signed.manifest.capsule_id,
+                            runtime_id,
+                            instance_id,
+                        )
+                        .await
+                }
+                .await?;
             if !accepted {
                 return Err(invalid(
                     "capsule epoch is older than the local ownership epoch",
@@ -289,24 +305,29 @@ pub async fn activate_capsule(
         destination_instance_id,
         "destination instance id",
     )?);
-    storage
-        .activate_capsule_import(
-            &crate::mobile_tenant_id(),
-            capsule_id,
-            runtime_id,
-            instance_id,
-            Utc::now(),
-        )
-        .await
-        .map_err(|error| match error {
-            orch8_types::error::StorageError::Constraint(detail) => invalid(detail),
-            error => error.into(),
-        })?;
+    async {
+        storage
+            .continuity()?
+            .activate_capsule_import(
+                &crate::mobile_tenant_id(),
+                capsule_id,
+                runtime_id,
+                instance_id,
+                Utc::now(),
+            )
+            .await
+    }
+    .await
+    .map_err(|error| match error {
+        orch8_types::error::StorageError::Constraint(detail) => invalid(detail),
+        error => error.into(),
+    })?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use orch8_storage::OptionalCapabilities as _;
     use std::sync::Arc;
 
     use base64::engine::general_purpose::STANDARD as BASE64;
@@ -315,9 +336,7 @@ mod tests {
     use orch8_engine::capsule::{CapsuleExportRequest, export_paused_capsule};
     use orch8_storage::artifacts::ObjectArtifactStore;
     use orch8_storage::sqlite::SqliteStorage;
-    use orch8_storage::{
-        ContinuityStore as _, InstanceStore as _, ResourceStore as _, SequenceStore as _,
-    };
+    use orch8_storage::{InstanceStore as _, SequenceStore as _};
     use orch8_types::checkpoint::Checkpoint;
     use orch8_types::context::ExecutionContext;
     use orch8_types::continuity::{
@@ -427,15 +446,19 @@ mod tests {
             updated_at: now,
         };
         source.create_instance(&source_instance).await.unwrap();
-        source
-            .save_checkpoint(&Checkpoint {
-                id: Uuid::now_v7(),
-                instance_id: source_instance.id,
-                checkpoint_data: json!({"safe_boundary":"offline"}),
-                created_at: now,
-            })
-            .await
-            .unwrap();
+        async {
+            source
+                .resources()?
+                .save_checkpoint(&Checkpoint {
+                    id: Uuid::now_v7(),
+                    instance_id: source_instance.id,
+                    checkpoint_data: json!({"safe_boundary":"offline"}),
+                    created_at: now,
+                })
+                .await
+        }
+        .await
+        .unwrap();
         let source_runtime = RuntimeId::new();
         let destination_runtime = RuntimeId::new();
         let continuity = ContinuityExecution {
@@ -447,10 +470,14 @@ mod tests {
             state: OwnershipState::Owned,
             updated_at: now,
         };
-        source
-            .create_continuity_execution(&continuity)
-            .await
-            .unwrap();
+        async {
+            source
+                .continuity()?
+                .create_continuity_execution(&continuity)
+                .await
+        }
+        .await
+        .unwrap();
         let signing_key = SigningKey::from_bytes(&[17; 32]);
         let payload_key = [19; 32];
         let signed = export_paused_capsule(
@@ -468,11 +495,15 @@ mod tests {
         )
         .await
         .unwrap();
-        let sealed = source
-            .get_artifact(&signed.manifest.payload_artifact.key)
-            .await
-            .unwrap()
-            .unwrap();
+        let sealed = async {
+            source
+                .resources()?
+                .get_artifact(&signed.manifest.payload_artifact.key)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         let capsule_json = serde_json::to_string(&signed).unwrap();
         let payload_base64 = BASE64.encode(sealed);
         let key_base64 = BASE64.encode(payload_key);
@@ -537,11 +568,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(active.state, InstanceState::Scheduled);
-        let owned = destination
-            .get_continuity_execution(&sequence.tenant_id, signed.manifest.continuity_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let owned = async {
+            destination
+                .continuity()?
+                .get_continuity_execution(&sequence.tenant_id, signed.manifest.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(owned.owner_runtime_id, destination_runtime);
         assert_eq!(owned.epoch.get(), 1);
         assert_eq!(owned.state, OwnershipState::Owned);
@@ -625,29 +660,37 @@ mod tests {
         engine.runtime.block_on(async {
             engine.storage.create_sequence(&sequence).await.unwrap();
             engine.storage.create_instance(&instance).await.unwrap();
-            engine
-                .storage
-                .save_checkpoint(&Checkpoint {
-                    id: Uuid::now_v7(),
-                    instance_id: instance.id,
-                    checkpoint_data: json!({"completed_blocks":[]}),
-                    created_at: Utc::now(),
-                })
-                .await
-                .unwrap();
-            engine
-                .storage
-                .create_continuity_execution(&ContinuityExecution {
-                    continuity_id: ContinuityId::new(),
-                    tenant_id: instance.tenant_id.clone(),
-                    current_instance_id: instance.id,
-                    owner_runtime_id: RuntimeId::new(),
-                    epoch: ExecutionEpoch::initial(),
-                    state: OwnershipState::Owned,
-                    updated_at: Utc::now(),
-                })
-                .await
-                .unwrap();
+            async {
+                engine
+                    .storage
+                    .resources()?
+                    .save_checkpoint(&Checkpoint {
+                        id: Uuid::now_v7(),
+                        instance_id: instance.id,
+                        checkpoint_data: json!({"completed_blocks":[]}),
+                        created_at: Utc::now(),
+                    })
+                    .await
+            }
+            .await
+            .unwrap();
+            async {
+                engine
+                    .storage
+                    .continuity()?
+                    .create_continuity_execution(&ContinuityExecution {
+                        continuity_id: ContinuityId::new(),
+                        tenant_id: instance.tenant_id.clone(),
+                        current_instance_id: instance.id,
+                        owner_runtime_id: RuntimeId::new(),
+                        epoch: ExecutionEpoch::initial(),
+                        state: OwnershipState::Owned,
+                        updated_at: Utc::now(),
+                    })
+                    .await
+            }
+            .await
+            .unwrap();
         });
         let destination = RuntimeId::new().to_string();
         let key = BASE64.encode([13; 32]);
@@ -662,11 +705,17 @@ mod tests {
             .unwrap();
         let sibling = engine
             .runtime
-            .block_on(engine.storage.put_artifact(
-                instance.id,
-                "text/plain",
-                b"persistent output".as_slice().to_vec().into(),
-            ))
+            .block_on(async {
+                engine
+                    .storage
+                    .resources()?
+                    .put_artifact(
+                        instance.id,
+                        "text/plain",
+                        b"persistent output".as_slice().to_vec().into(),
+                    )
+                    .await
+            })
             .unwrap();
         engine.shutdown();
         engine.runtime.block_on(engine.sqlite.close());
@@ -689,7 +738,13 @@ mod tests {
         assert_eq!(
             reopened
                 .runtime
-                .block_on(reopened.storage.get_artifact(&sibling.key))
+                .block_on(async {
+                    reopened
+                        .storage
+                        .resources()?
+                        .get_artifact(&sibling.key)
+                        .await
+                })
                 .unwrap()
                 .unwrap(),
             b"persistent output"
@@ -718,21 +773,33 @@ mod tests {
         );
         let signed: SignedCapsuleManifest = serde_json::from_str(&exported.capsule_json).unwrap();
         let accepted = reopened.runtime.block_on(async {
-            let mut owner = reopened
-                .storage
-                .get_continuity_execution(&instance.tenant_id, signed.manifest.continuity_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let mut owner = async {
+                reopened
+                    .storage
+                    .continuity()?
+                    .get_continuity_execution(&instance.tenant_id, signed.manifest.continuity_id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap();
             owner.epoch = owner.epoch.checked_next().unwrap();
             owner.owner_runtime_id = RuntimeId::from_uuid(destination.parse().unwrap());
             owner.current_instance_id = InstanceId::new();
             owner.state = OwnershipState::Owned;
-            reopened
-                .storage
-                .acknowledge_capsule_cut(&instance.tenant_id, signed.manifest.capsule_id, &owner)
-                .await
-                .unwrap();
+            async {
+                reopened
+                    .storage
+                    .continuity()?
+                    .acknowledge_capsule_cut(
+                        &instance.tenant_id,
+                        signed.manifest.capsule_id,
+                        &owner,
+                    )
+                    .await
+            }
+            .await
+            .unwrap();
             owner
         });
         // The real OS-background API reaches retirement maintenance even though
@@ -741,25 +808,31 @@ mod tests {
         assert!(
             reopened
                 .runtime
-                .block_on(
+                .block_on(async {
                     reopened
                         .storage
+                        .resources()?
                         .get_artifact(&signed.manifest.payload_artifact.key)
-                )
+                        .await
+                })
                 .unwrap()
                 .is_none()
         );
         reopened.runtime.block_on(async {
-            reopened
-                .storage
-                .put_artifact_with_id(
-                    instance.id,
-                    signed.manifest.capsule_id.into_uuid(),
-                    "application/octet-stream",
-                    BASE64.decode(&exported.payload_base64).unwrap().into(),
-                )
-                .await
-                .unwrap();
+            async {
+                reopened
+                    .storage
+                    .resources()?
+                    .put_artifact_with_id(
+                        instance.id,
+                        signed.manifest.capsule_id.into_uuid(),
+                        "application/octet-stream",
+                        BASE64.decode(&exported.payload_base64).unwrap().into(),
+                    )
+                    .await
+            }
+            .await
+            .unwrap();
             sqlx::query(
                 "UPDATE capsule_artifact_retirements SET next_sweep_at=?1 WHERE artifact_key=?2",
             )
@@ -778,11 +851,13 @@ mod tests {
         let started = std::time::Instant::now();
         while foreground
             .runtime
-            .block_on(
+            .block_on(async {
                 foreground
                     .storage
-                    .get_artifact(&signed.manifest.payload_artifact.key),
-            )
+                    .resources()?
+                    .get_artifact(&signed.manifest.payload_artifact.key)
+                    .await
+            })
             .unwrap()
             .is_some()
         {
@@ -795,11 +870,13 @@ mod tests {
         assert_eq!(
             foreground
                 .runtime
-                .block_on(
+                .block_on(async {
                     foreground
                         .storage
+                        .continuity()?
                         .get_continuity_execution(&instance.tenant_id, accepted.continuity_id)
-                )
+                        .await
+                })
                 .unwrap()
                 .unwrap(),
             accepted
@@ -823,15 +900,19 @@ mod tests {
             .build();
         storage.create_sequence(&sequence).await.unwrap();
         storage.create_instance(&instance).await.unwrap();
-        storage
-            .save_checkpoint(&Checkpoint {
-                id: Uuid::now_v7(),
-                instance_id: instance.id,
-                checkpoint_data: json!({"completed_blocks":[]}),
-                created_at: Utc::now(),
-            })
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .save_checkpoint(&Checkpoint {
+                    id: Uuid::now_v7(),
+                    instance_id: instance.id,
+                    checkpoint_data: json!({"completed_blocks":[]}),
+                    created_at: Utc::now(),
+                })
+                .await
+        }
+        .await
+        .unwrap();
         let owner = ContinuityExecution {
             continuity_id: ContinuityId::new(),
             tenant_id: instance.tenant_id.clone(),
@@ -841,7 +922,14 @@ mod tests {
             state: OwnershipState::Owned,
             updated_at: Utc::now(),
         };
-        storage.create_continuity_execution(&owner).await.unwrap();
+        async {
+            storage
+                .continuity()?
+                .create_continuity_execution(&owner)
+                .await
+        }
+        .await
+        .unwrap();
         let error = export_capsule(
             &storage,
             &TestSigner(SigningKey::from_bytes(&[17; 32])),
@@ -856,11 +944,15 @@ mod tests {
             matches!(error, MobileError::InvalidInput { detail } if detail.contains("account-scoped"))
         );
         assert_eq!(
-            storage
-                .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
-                .await
-                .unwrap()
-                .unwrap(),
+            async {
+                storage
+                    .continuity()?
+                    .get_continuity_execution(&owner.tenant_id, owner.continuity_id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap(),
             owner
         );
         let cuts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM capsule_source_cuts")

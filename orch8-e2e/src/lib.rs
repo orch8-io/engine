@@ -420,22 +420,27 @@ impl Cloud {
         let tenant = TenantId::unchecked(&self.tenant);
         let instance = InstanceId::from_uuid(instance);
         self.rt.block_on(async {
-            let Some(execution) = self
-                .storage
-                .get_continuity_execution_touching_instance(&tenant, instance)
-                .await
-                .expect("continuity lookup")
-            else {
+            let Some(execution) = async {
+                self.storage
+                    .continuity()?
+                    .get_continuity_execution_touching_instance(&tenant, instance)
+                    .await
+            }
+            .await
+            .expect("continuity lookup") else {
                 return Vec::new();
             };
-            let mut receipts: Vec<_> = self
-                .storage
-                .list_effect_receipts(&tenant, execution.continuity_id, 10_000)
-                .await
-                .expect("receipts")
-                .into_iter()
-                .filter(|receipt| receipt.instance_id == instance)
-                .collect();
+            let mut receipts: Vec<_> = async {
+                self.storage
+                    .continuity()?
+                    .list_effect_receipts(&tenant, execution.continuity_id, 10_000)
+                    .await
+            }
+            .await
+            .expect("receipts")
+            .into_iter()
+            .filter(|receipt| receipt.instance_id == instance)
+            .collect();
             receipts.sort_by_key(|receipt| (receipt.block_id.as_str().to_owned(), receipt.attempt));
             receipts
         })
@@ -623,11 +628,16 @@ impl Cloud {
     pub fn runtimes(&self) -> Vec<orch8_types::continuity::RuntimeCapabilities> {
         let tenant = TenantId::unchecked(&self.tenant);
         self.rt
-            .block_on(self.storage.list_runtime_capabilities(
-                &tenant,
-                chrono::Utc::now() - chrono::Duration::hours(1),
-                1_000,
-            ))
+            .block_on(async {
+                self.storage
+                    .continuity()?
+                    .list_runtime_capabilities(
+                        &tenant,
+                        chrono::Utc::now() - chrono::Duration::hours(1),
+                        1_000,
+                    )
+                    .await
+            })
             .expect("runtimes")
     }
 }
@@ -937,28 +947,37 @@ impl Drop for RoutedFront {
 pub fn server_binary() -> std::path::PathBuf {
     static BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
-        if let Ok(path) = std::env::var("ORCH8_SERVER_BIN") {
-            return path.into();
-        }
         let exe = std::env::current_exe().expect("test binary path");
         let profile_dir = exe
             .parent()
             .and_then(std::path::Path::parent)
             .expect("target profile dir");
-        let bin = profile_dir.join(format!("orch8-server{}", std::env::consts::EXE_SUFFIX));
-        // Always invoke cargo: it is a no-op when the binary is up to date,
-        // and rebuilds a stale one (an existence check silently tested old
-        // code after source edits).
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let status = std::process::Command::new(cargo)
-            .args(server_build_args(profile_dir))
-            .status()
-            .expect("run cargo build");
-        assert!(status.success(), "building orch8-server failed");
-        assert!(bin.exists(), "{} not found", bin.display());
-        bin
+        resolve_server_binary(
+            profile_dir,
+            std::env::var_os("ORCH8_SERVER_BIN").map(Into::into),
+            &std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
+        )
     })
     .clone()
+}
+
+fn resolve_server_binary(
+    profile_dir: &std::path::Path,
+    explicit: Option<std::path::PathBuf>,
+    cargo: &std::ffi::OsStr,
+) -> std::path::PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+    let bin = profile_dir.join(format!("orch8-server{}", std::env::consts::EXE_SUFFIX));
+    // Cargo owns dependency freshness: always run it, even for an existing binary.
+    let status = std::process::Command::new(cargo)
+        .args(server_build_args(profile_dir))
+        .status()
+        .expect("run cargo build");
+    assert!(status.success(), "building orch8-server failed");
+    assert!(bin.exists(), "{} not found", bin.display());
+    bin
 }
 
 /// `cargo build` arguments that put `orch8-server` into `profile_dir`
@@ -2031,6 +2050,53 @@ mod server_binary_tests {
             }
         }
         (root, dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_binary_still_invokes_cargo_after_dependency_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_root, profile) = layout(&["target", "debug"], 0);
+        let bin = profile.join("orch8-server");
+        std::fs::write(&bin, "old executable").unwrap();
+        let cargo = profile.join("fake-cargo");
+        // The fake builder records calls without rebuilding the entire workspace.
+        std::fs::write(&cargo, "#!/bin/sh\nprintf 'build\\n' >> \"$0.calls\"\n").unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            super::resolve_server_binary(&profile, None, cargo.as_os_str()),
+            bin
+        );
+        std::fs::write(profile.join("dependency.rs"), "// changed dependency").unwrap();
+        assert_eq!(
+            super::resolve_server_binary(&profile, None, cargo.as_os_str()),
+            bin
+        );
+        assert_eq!(
+            std::fs::read_to_string(cargo.with_extension("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        let explicit = profile.join("explicit-server");
+        assert_eq!(
+            super::resolve_server_binary(
+                &profile,
+                Some(explicit.clone()),
+                std::ffi::OsStr::new("missing-cargo")
+            ),
+            explicit
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "building orch8-server failed")]
+    fn build_failure_cannot_fall_back_to_existing_binary() {
+        let (_root, profile) = layout(&["target", "debug"], 0);
+        std::fs::write(profile.join("orch8-server"), "old executable").unwrap();
+        super::resolve_server_binary(&profile, None, std::ffi::OsStr::new("/usr/bin/false"));
     }
 
     fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

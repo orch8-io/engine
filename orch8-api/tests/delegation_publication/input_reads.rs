@@ -26,12 +26,15 @@ async fn exact_input(b: TestBackend) {
     let server = spawn_test_server_on(b.storage.clone(), Some(ROOT)).await;
     for mode in [Mode::Hosted, Mode::Remote, Mode::Inline] {
         let (f, task, claim) = super::outcome::held_mailbox(&b, &server, mode).await;
-        let retained = b
-            .storage
-            .get_published_delegation_input(&f.owner.tenant_id, task)
-            .await
-            .unwrap()
-            .unwrap();
+        let retained = async {
+            b.storage
+                .continuity()?
+                .get_published_delegation_input(&f.owner.tenant_id, task)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         assert!(!format!("{retained:?}").contains("DELEGATION_INPUT_CANARY"));
         let scope = DefinitionReadScope {
             tenant_id: f.owner.tenant_id.clone(),
@@ -57,12 +60,15 @@ async fn exact_input(b: TestBackend) {
             )
             .unwrap();
         assert_eq!(verified.value(), &f.request["input"]);
-        let frozen = b
-            .storage
-            .get_published_delegation_definition(&f.owner.tenant_id, task)
-            .await
-            .unwrap()
-            .unwrap();
+        let frozen = async {
+            b.storage
+                .continuity()?
+                .get_published_delegation_definition(&f.owner.tenant_id, task)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             retained.usage().definition_expanded_bytes,
             frozen.wire().expanded_bytes()
@@ -163,23 +169,29 @@ async fn corrupt_retained(b: TestBackend) {
         read(&server, task, &claim, ROOT).await.status(),
         reqwest::StatusCode::CONFLICT
     );
-    let publication = b
-        .storage
-        .get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
-        .await
-        .unwrap()
-        .unwrap();
+    let publication = async {
+        b.storage
+            .continuity()?
+            .get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(publication.task_id, task);
 }
 orch8_storage::backend_test!(async fn corrupted_retained_input_fails_without_disclosure_or_live_fallback(b){corrupt_retained(b).await;});
 
 async fn move_owner(b: &TestBackend, f: &Fixture) {
-    let owner = b
-        .storage
-        .get_continuity_execution_by_instance(&f.owner.tenant_id, f.anchor())
-        .await
-        .unwrap()
-        .unwrap();
+    let owner = async {
+        b.storage
+            .continuity()?
+            .get_continuity_execution_by_instance(&f.owner.tenant_id, f.anchor())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let moved = ContinuityExecution {
         epoch: owner.epoch.checked_next().unwrap(),
         owner_runtime_id: RuntimeId::new(),
@@ -187,15 +199,19 @@ async fn move_owner(b: &TestBackend, f: &Fixture) {
         ..owner.clone()
     };
     assert!(
-        b.storage
-            .cas_continuity_owner(
-                &owner.tenant_id,
-                owner.continuity_id,
-                owner.epoch,
-                owner.owner_runtime_id,
-                &moved
-            )
-            .await
-            .unwrap()
+        async {
+            b.storage
+                .continuity()?
+                .cas_continuity_owner(
+                    &owner.tenant_id,
+                    owner.continuity_id,
+                    owner.epoch,
+                    owner.owner_runtime_id,
+                    &moved,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
 }

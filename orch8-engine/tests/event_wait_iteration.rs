@@ -42,6 +42,50 @@ fn event_reply(
     }
 }
 
+async fn assert_stale_event_reply_is_ignored(
+    engine: &TestEngine,
+    previous_wait: uuid::Uuid,
+    current: orch8_types::event_correlation::EventWait,
+    current_await: orch8_types::await_record::AwaitRecord,
+) {
+    let id = current_await.instance_id;
+    engine
+        .storage
+        .enqueue_signal(&event_reply(id, previous_wait))
+        .await
+        .unwrap();
+    dispatch_after_signal(engine).await;
+    assert_eq!(
+        engine
+            .storage
+            .get_instance(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        InstanceState::Waiting,
+        "a delayed notification from the previous activation opened the new gate"
+    );
+    assert_eq!(
+        engine
+            .storage
+            .get_event_wait(id, "event_gate")
+            .await
+            .unwrap(),
+        Some(current),
+        "the stale notification changed the current registration"
+    );
+    assert_eq!(
+        engine
+            .storage
+            .get_current_await(&current_await.tenant_id, id, &BlockId::new("event_gate"))
+            .await
+            .unwrap(),
+        Some(current_await),
+        "a previous event activation resolved the current durable gate"
+    );
+}
+
 #[tokio::test]
 async fn repeated_event_gate_rearms_with_a_new_registration_and_consumes_each_event_once() {
     let engine = TestEngine::builder().build().await;
@@ -67,6 +111,16 @@ async fn repeated_event_gate_rearms_with_a_new_registration_and_consumes_each_ev
         .unwrap()
         .unwrap();
     assert_eq!(first.status, WaitStatus::Waiting);
+    let first_await = engine
+        .storage
+        .get_current_await(&sequence.tenant_id, id, &BlockId::new("event_gate"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first_await.status,
+        orch8_types::await_record::AwaitStatus::Pending
+    );
     let event = envelope(
         sequence.tenant_id.as_str(),
         "ready",
@@ -94,32 +148,23 @@ async fn repeated_event_gate_rearms_with_a_new_registration_and_consumes_each_ev
     );
     assert!(current.matched_event_ids.is_empty());
     assert!(current.matched_names.is_empty());
-    engine
+    let current_await = engine
         .storage
-        .enqueue_signal(&event_reply(id, first.id))
+        .get_current_await(&sequence.tenant_id, id, &BlockId::new("event_gate"))
         .await
+        .unwrap()
         .unwrap();
-    dispatch_after_signal(&engine).await;
-    assert_eq!(
-        engine
-            .storage
-            .get_instance(id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        InstanceState::Waiting,
-        "a delayed notification from the previous activation opened the new gate"
+    assert_ne!(
+        current_await.id, first_await.id,
+        "loop reset reused the accepted durable gate"
     );
+    assert_ne!(current_await.activation_id, first_await.activation_id);
+    assert_eq!(current_await.generation, first_await.generation + 1);
     assert_eq!(
-        engine
-            .storage
-            .get_event_wait(id, "event_gate")
-            .await
-            .unwrap(),
-        Some(current),
-        "the stale notification changed the current registration"
+        current_await.status,
+        orch8_types::await_record::AwaitStatus::Pending
     );
+    assert_stale_event_reply_is_ignored(&engine, first.id, current, current_await).await;
     let event = envelope(
         sequence.tenant_id.as_str(),
         "ready",
