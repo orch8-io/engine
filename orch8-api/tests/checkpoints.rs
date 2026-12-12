@@ -1,9 +1,142 @@
 //! End-to-end coverage for the instance checkpoint HTTP contract.
 
-use orch8_api::test_harness::spawn_test_server;
+use std::sync::Arc;
+
+use orch8_api::test_harness::{TestServerOptions, spawn_test_server, spawn_test_server_with};
+use orch8_storage::{ContinuityStore, ResourceStore, sqlite::SqliteStorage};
+use orch8_types::{
+    continuity::{ContinuityExecution, ContinuityId, ExecutionEpoch, OwnershipState, RuntimeId},
+    ids::{InstanceId, TenantId},
+};
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+#[tokio::test]
+async fn authenticated_checkpoint_writes_require_the_observed_ownership_epoch() {
+    const ROOT: &str = "checkpoint-test-root-key";
+    const TENANT: &str = "checkpoint-owner";
+    const EPOCH: u64 = 9_007_199_254_740_993;
+
+    let storage = Arc::new(SqliteStorage::in_memory().await.unwrap());
+    let server = spawn_test_server_with(
+        storage.clone(),
+        TestServerOptions {
+            root_api_key: Some(ROOT.into()),
+            ..TestServerOptions::default()
+        },
+    )
+    .await;
+    let client = Client::builder()
+        .default_headers(HeaderMap::from_iter([(
+            reqwest::header::HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static(ROOT),
+        )]))
+        .build()
+        .unwrap();
+    let base = server.v1_url();
+    let instance = create_instance(&client, &base, TENANT).await;
+    let existing = save_checkpoint(&client, &base, TENANT, instance, json!({ "cursor": 1 })).await;
+    let owner = ContinuityExecution {
+        continuity_id: ContinuityId::new(),
+        tenant_id: TenantId::new(TENANT).unwrap(),
+        current_instance_id: InstanceId::from_uuid(instance),
+        owner_runtime_id: RuntimeId::new(),
+        epoch: ExecutionEpoch::from_u64(EPOCH),
+        state: OwnershipState::Owned,
+        updated_at: chrono::Utc::now(),
+    };
+    storage.create_continuity_execution(&owner).await.unwrap();
+
+    let owner_url = format!("{base}/continuity/executions/{}", owner.continuity_id);
+    let observed = client
+        .get(&owner_url)
+        .header("X-Tenant-Id", TENANT)
+        .query(&[("tenant_id", TENANT)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(observed["current_instance_id"], instance.to_string());
+    assert_eq!(observed["epoch"], EPOCH);
+
+    let checkpoints = format!("{base}/instances/{instance}/checkpoints");
+    let prune = format!("{checkpoints}/prune");
+    let unauthenticated = Client::new()
+        .get(&checkpoints)
+        .header("X-Tenant-Id", TENANT)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+    let send = |url: &str, body: Value| {
+        client
+            .post(url)
+            .header("X-Tenant-Id", TENANT)
+            .json(&body)
+            .send()
+    };
+    let stale_save = send(
+        &checkpoints,
+        json!({ "checkpoint_data": { "cursor": 99 }, "expected_epoch": EPOCH - 1 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stale_save.status(), StatusCode::CONFLICT);
+    let stale_prune = send(&prune, json!({ "keep": 0, "expected_epoch": EPOCH - 1 }))
+        .await
+        .unwrap();
+    assert_eq!(stale_prune.status(), StatusCode::CONFLICT);
+    let list = || {
+        client
+            .get(&checkpoints)
+            .header("X-Tenant-Id", TENANT)
+            .send()
+    };
+    let before = list()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0]["id"], existing.to_string());
+
+    let accepted = send(
+        &checkpoints,
+        json!({ "checkpoint_data": { "cursor": 2 }, "expected_epoch": observed["epoch"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted.status(), StatusCode::CREATED);
+    let new_id = accepted.json::<Value>().await.unwrap()["id"].clone();
+    let accepted = send(
+        &prune,
+        json!({ "keep": 1, "expected_epoch": observed["epoch"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+    assert_eq!(accepted.json::<Value>().await.unwrap()["count"], 1);
+    let after = list()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["id"], new_id);
+    assert_eq!(after[0]["checkpoint_data"], json!({ "cursor": 2 }));
+}
 
 fn sequence_body(id: Uuid, tenant: &str) -> Value {
     json!({
@@ -23,6 +156,67 @@ fn sequence_body(id: Uuid, tenant: &str) -> Value {
         "interceptors": null,
         "created_at": chrono::Utc::now().to_rfc3339()
     })
+}
+
+#[tokio::test]
+async fn exact_checkpoint_lookup_reaches_beyond_history_and_is_scoped_to_the_instance() {
+    let server = spawn_test_server().await;
+    let client = Client::new();
+    let base = server.v1_url();
+    let instance = create_instance(&client, &base, "tenant-a").await;
+    let other_instance = create_instance(&client, &base, "tenant-a").await;
+    let old = save_checkpoint(&client, &base, "tenant-a", instance, json!({"cursor": 1})).await;
+    let future = chrono::Utc::now() + chrono::Duration::seconds(10);
+    for _ in 0..100 {
+        server
+            .storage
+            .save_checkpoint(&orch8_types::checkpoint::Checkpoint {
+                id: Uuid::now_v7(),
+                instance_id: InstanceId::from_uuid(instance),
+                checkpoint_data: json!({}),
+                created_at: future,
+            })
+            .await
+            .unwrap();
+    }
+    let read = |instance, tenant| {
+        client
+            .get(format!("{base}/instances/{instance}/checkpoints/{old}"))
+            .header("X-Tenant-Id", tenant)
+            .send()
+    };
+    let history = client
+        .get(format!("{base}/instances/{instance}/checkpoints"))
+        .header("X-Tenant-Id", "tenant-a")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 100);
+    assert!(history.iter().all(|row| row["id"] != old.to_string()));
+    let found = read(instance, "tenant-a")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(found["id"], old.to_string());
+    assert_eq!(found["instance_id"], instance.to_string());
+    assert_eq!(found["checkpoint_data"], json!({"cursor": 1}));
+    assert_eq!(
+        read(other_instance, "tenant-a").await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        read(instance, "tenant-b").await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 async fn create_instance(client: &Client, base: &str, tenant: &str) -> Uuid {

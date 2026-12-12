@@ -48,6 +48,19 @@ pub(super) async fn get_latest_on(
     row.as_ref().map(row_to_checkpoint).transpose()
 }
 
+pub(super) async fn get(
+    storage: &SqliteStorage,
+    instance_id: InstanceId,
+    checkpoint_id: Uuid,
+) -> Result<Option<Checkpoint>, StorageError> {
+    let row = sqlx::query("SELECT * FROM checkpoints WHERE id=?1 AND instance_id=?2")
+        .bind(checkpoint_id.to_string())
+        .bind(instance_id.to_string())
+        .fetch_optional(&storage.pool)
+        .await?;
+    row.as_ref().map(row_to_checkpoint).transpose()
+}
+
 pub(super) async fn list(
     storage: &SqliteStorage,
     instance_id: InstanceId,

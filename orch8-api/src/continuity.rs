@@ -102,6 +102,10 @@ pub fn routes() -> Router<AppState> {
             post(consume_continuation_grant),
         )
         .route("/continuity/executions/{id}/effects", get(list_effects))
+        .route(
+            "/continuity/executions/{id}/effects/{effect_id}",
+            get(get_execution_effect),
+        )
         .route("/instances/{id}/effects", get(list_instance_effects))
         .route(
             "/continuity/effects/review",
@@ -118,6 +122,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/continuity/executions/{id}/provenance/verify",
             get(verify_provenance),
+        )
+        .route(
+            "/continuity/executions/{id}/provenance/entries/{entry_id}",
+            get(get_provenance_entry),
+        )
+        .route(
+            "/continuity/executions/{id}/provenance/boundary",
+            get(review_exact_provenance_boundary).post(append_exact_provenance_boundary),
         )
         .route("/runtimes/register", post(register_runtime))
         .route("/runtimes", get(list_runtimes))
@@ -139,6 +151,7 @@ pub fn routes() -> Router<AppState> {
             "/continuity/invariants",
             get(list_invariants).post(create_invariant),
         )
+        .route("/continuity/invariants/{rule_id}", get(get_invariant_rule))
         .route(
             "/continuity/executions/{id}/invariants/evaluate",
             post(evaluate_invariants),
@@ -2589,6 +2602,48 @@ async fn list_effects(
     Ok(Json(receipts))
 }
 
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub(crate) struct ExecutionEffectLookup {
+    tenant_id: TenantId,
+    continuity_id: ContinuityId,
+    effect_id: EffectId,
+    effect: Option<EffectReceipt>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/continuity/executions/{id}/effects/{effect_id}",
+    tag = "continuity",
+    params(
+        ("id" = ContinuityId, Path, description = "Continuity execution ID"),
+        ("effect_id" = EffectId, Path, description = "Stored effect receipt ID"),
+        ("tenant_id" = String, Query, description = "Execution tenant"),
+    ),
+    responses(
+        (status = 200, description = "Exact scoped effect lookup", body = ExecutionEffectLookup),
+    )
+)]
+pub(crate) async fn get_execution_effect(
+    State(state): State<AppState>,
+    tenant_ctx: crate::auth::OptionalTenant,
+    Path((id, effect_id)): Path<(ContinuityId, EffectId)>,
+    Query(query): Query<TenantQuery>,
+) -> Result<Json<ExecutionEffectLookup>, ApiError> {
+    let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
+    let effect = state
+        .storage
+        .get_effect_receipt(&tenant_id, effect_id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "effect receipt"))?
+        .filter(|row| row.tenant_id == tenant_id && row.continuity_id == id && row.id == effect_id);
+    Ok(Json(ExecutionEffectLookup {
+        tenant_id,
+        continuity_id: id,
+        effect_id,
+        effect,
+    }))
+}
+
 async fn list_instance_effects(
     State(state): State<AppState>,
     tenant_ctx: crate::auth::OptionalTenant,
@@ -2629,11 +2684,186 @@ async fn list_provenance(
     Ok(Json(entries))
 }
 
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct ProvenanceEntryLookup {
+    tenant_id: TenantId,
+    continuity_id: ContinuityId,
+    entry_id: uuid::Uuid,
+    entry: Option<orch8_types::continuity::ProvenanceEntry>,
+}
+
+#[utoipa::path(
+    get, path = "/continuity/executions/{id}/provenance/entries/{entry_id}", tag = "continuity",
+    params(
+        ("id" = ContinuityId, Path, description = "Continuity execution ID"),
+        ("entry_id" = uuid::Uuid, Path, description = "Stored provenance entry ID"),
+        ("tenant_id" = String, Query, description = "Execution tenant"),
+    ),
+    responses((status = 200, description = "Scoped stored entry lookup without chain verification", body = ProvenanceEntryLookup))
+)]
+pub(crate) async fn get_provenance_entry(
+    State(state): State<AppState>,
+    tenant_ctx: crate::auth::OptionalTenant,
+    Path((id, entry_id)): Path<(ContinuityId, uuid::Uuid)>,
+    Query(query): Query<TenantQuery>,
+) -> Result<Json<ProvenanceEntryLookup>, ApiError> {
+    let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
+    let entry = state
+        .storage
+        .get_provenance_entry(&tenant_id, id, entry_id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "provenance entry"))?;
+    if entry.as_ref().is_some_and(|entry| {
+        entry.tenant_id != tenant_id || entry.continuity_id != id || entry.id != entry_id
+    }) {
+        return Err(ApiError::Internal(
+            "stored provenance entry scope differs".into(),
+        ));
+    }
+    Ok(Json(ProvenanceEntryLookup {
+        tenant_id,
+        continuity_id: id,
+        entry_id,
+        entry,
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 struct RecordProvenanceRequest {
     tenant_id: TenantId,
     kind: String,
     payload_sha256: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
+pub(crate) struct ExactProvenanceBaseline {
+    ownership: ContinuityExecution,
+    current_head: Option<orch8_types::continuity::ProvenanceEntry>,
+}
+
+async fn exact_provenance_baseline(
+    state: &AppState,
+    tenant: &TenantId,
+    id: ContinuityId,
+) -> Result<ExactProvenanceBaseline, ApiError> {
+    let ownership = state
+        .storage
+        .get_continuity_execution(tenant, id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let current_head = state
+        .storage
+        .get_provenance_head(tenant, id)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "provenance head"))?;
+    Ok(ExactProvenanceBaseline {
+        ownership,
+        current_head,
+    })
+}
+
+#[utoipa::path(
+    get, path = "/continuity/executions/{id}/provenance/boundary", tag = "continuity",
+    params(("id" = ContinuityId, Path), ("tenant_id" = String, Query)),
+    responses((status = 200, description = "Current ownership, stored head and append capabilities", body = ExactProvenanceReview))
+)]
+pub(crate) async fn review_exact_provenance_boundary(
+    State(state): State<AppState>,
+    tenant_ctx: crate::auth::OptionalTenant,
+    Path(id): Path<ContinuityId>,
+    Query(query): Query<TenantQuery>,
+) -> Result<Json<ExactProvenanceReview>, ApiError> {
+    let tenant = query_tenant(&tenant_ctx, &query.tenant_id)?;
+    let baseline = exact_provenance_baseline(&state, &tenant, id).await?;
+    Ok(Json(ExactProvenanceReview {
+        baseline,
+        supports_entry_id: true,
+    }))
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct ExactProvenanceReview {
+    #[serde(flatten)]
+    baseline: ExactProvenanceBaseline,
+    supports_entry_id: bool,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExactProvenanceAppend {
+    tenant_id: TenantId,
+    kind: String,
+    payload_sha256: String,
+    expected: ExactProvenanceBaseline,
+    /// UUID reserved by the caller before dispatch for read-only recovery.
+    entry_id: Option<uuid::Uuid>,
+}
+
+#[utoipa::path(
+    post, path = "/continuity/executions/{id}/provenance/boundary", tag = "continuity",
+    params(("id" = ContinuityId, Path)), request_body = ExactProvenanceAppend,
+    responses((status = 201, description = "The exact record inserted by this request", body = orch8_types::continuity::ProvenanceEntry),
+              (status = 409, description = "The reviewed observation changed"))
+)]
+pub(crate) async fn append_exact_provenance_boundary(
+    State(state): State<AppState>,
+    tenant_ctx: crate::auth::OptionalTenant,
+    Path(id): Path<ContinuityId>,
+    Json(body): Json<ExactProvenanceAppend>,
+) -> Result<impl IntoResponse, ApiError> {
+    let tenant = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
+    if body
+        .entry_id
+        .is_some_and(|id| id.get_version() != Some(uuid::Version::Random))
+    {
+        return Err(ApiError::InvalidArgument(
+            "entry_id must be a random UUID v4".into(),
+        ));
+    }
+    validate_sha256(&body.payload_sha256, "payload_sha256")?;
+    let summary = provenance_boundary_summary(&body.kind)?;
+    let current = exact_provenance_baseline(&state, &tenant, id).await?;
+    if current != body.expected {
+        return Err(ApiError::Conflict(
+            "reviewed provenance boundary changed".into(),
+        ));
+    }
+    let mut entry = orch8_engine::continuity::build_provenance_entry_with_summary(
+        &current.ownership,
+        body.kind,
+        Some(summary.into()),
+        body.payload_sha256,
+        current.current_head.map(|head| head.entry_sha256),
+        Utc::now(),
+    );
+    if let Some(entry_id) = body.entry_id {
+        entry.id = entry_id;
+    }
+    if let Some(signer) = state.provenance_signer() {
+        entry = orch8_engine::continuity::sign_provenance_entry(
+            entry,
+            signer.key_id.to_owned(),
+            signer.signing_key,
+        );
+    }
+    state
+        .storage
+        .append_provenance(&entry)
+        .await
+        .map_err(|error| ApiError::from_storage(error, "provenance append"))?;
+    Ok((StatusCode::CREATED, Json(entry)))
+}
+
+fn provenance_boundary_summary(kind: &str) -> Result<&'static str, ApiError> {
+    match kind {
+        "package_identity" => Ok("workflow package identity recorded"),
+        "model_selected" => Ok("model routing decision recorded"),
+        "terminal_outcome" => Ok("terminal execution outcome recorded"),
+        _ => Err(ApiError::InvalidArgument(
+            "kind must be package_identity, model_selected, or terminal_outcome".into(),
+        )),
+    }
 }
 
 async fn record_provenance_boundary(
@@ -2644,16 +2874,7 @@ async fn record_provenance_boundary(
 ) -> Result<impl IntoResponse, ApiError> {
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
     validate_sha256(&body.payload_sha256, "payload_sha256")?;
-    let summary = match body.kind.as_str() {
-        "package_identity" => "workflow package identity recorded",
-        "model_selected" => "model routing decision recorded",
-        "terminal_outcome" => "terminal execution outcome recorded",
-        _ => {
-            return Err(ApiError::InvalidArgument(
-                "kind must be package_identity, model_selected, or terminal_outcome".into(),
-            ));
-        }
-    };
+    let summary = provenance_boundary_summary(&body.kind)?;
     let execution = state
         .storage
         .get_continuity_execution(&tenant_id, id)
@@ -3127,6 +3348,62 @@ async fn list_invariants(
         .await
         .map_err(|error| ApiError::from_storage(error, "workflow invariants"))?;
     Ok(Json(invariants))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct InvariantRuleQuery {
+    tenant_id: String,
+    sequence_id: SequenceId,
+    sequence_version: i32,
+}
+
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub(crate) struct InvariantRuleLookup {
+    tenant_id: TenantId,
+    sequence_id: SequenceId,
+    sequence_version: i32,
+    rule_id: InvariantId,
+    rule: Option<WorkflowInvariant>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/continuity/invariants/{rule_id}",
+    tag = "continuity",
+    params(
+        ("rule_id" = InvariantId, Path, description = "Enabled invariant rule ID"),
+        ("tenant_id" = String, Query, description = "Rule tenant"),
+        ("sequence_id" = SequenceId, Query, description = "Rule sequence ID"),
+        ("sequence_version" = i32, Query, description = "Version to test for applicability"),
+    ),
+    responses(
+        (status = 200, description = "Exact enabled rule lookup", body = InvariantRuleLookup),
+    )
+)]
+pub(crate) async fn get_invariant_rule(
+    State(state): State<AppState>,
+    tenant_ctx: crate::auth::OptionalTenant,
+    Path(rule_id): Path<InvariantId>,
+    Query(query): Query<InvariantRuleQuery>,
+) -> Result<Json<InvariantRuleLookup>, ApiError> {
+    let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
+    let rule = state
+        .storage
+        .get_enabled_workflow_invariant(
+            &tenant_id,
+            query.sequence_id,
+            query.sequence_version,
+            rule_id,
+        )
+        .await
+        .map_err(|error| ApiError::from_storage(error, "workflow invariant"))?;
+    Ok(Json(InvariantRuleLookup {
+        tenant_id,
+        sequence_id: query.sequence_id,
+        sequence_version: query.sequence_version,
+        rule_id,
+        rule,
+    }))
 }
 
 #[derive(Debug, Deserialize)]

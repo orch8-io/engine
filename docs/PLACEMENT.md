@@ -271,8 +271,19 @@ PUT /api/v1/rate-budgets/stripe-api
 - `capacity` is the burst (1..=1000000); `refill_per_sec` the sustained rate
   (e.g. `0.5` = 30 per minute). Creating a budget fills it; reshaping keeps
   the current tokens clamped to the new capacity.
-- `GET /api/v1/rate-budgets` lists them with the current `tokens`;
-  `DELETE /api/v1/rate-budgets/{key}` removes one.
+- `GET /api/v1/rate-budgets` lists budgets with their current token counts.
+  `GET /api/v1/rate-budgets/{key}` returns the tenant, case-sensitive key, and
+  one budget or null for an absent key. `DELETE /api/v1/rate-budgets/{key}`
+  removes one.
+- When the exact read reports `conditional_write: true`, use
+  `POST /api/v1/rate-budgets/{key}/change` to apply the operator's reviewed
+  settings. Send `operation: "create"` with `settings`, `"update"` with
+  `expected` and `settings`, or `"delete"` with `expected`. Each settings
+  object contains `capacity` and `refill_per_sec`. Creation checks that the
+  key is absent. Updates and deletes compare both reviewed settings in the
+  write statement. A mismatch returns HTTP 409 with code
+  `rate_budget_not_applied`. Success returns the exact-read shape with the
+  stored budget or null after deletion.
 - A step with `"rate_budget": "stripe-api"` takes one token right before
   dispatch (after `delay`, `send_window`, and `rate_limit_key`). With no
   token the instance is parked until the next token refills

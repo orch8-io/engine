@@ -998,6 +998,7 @@ passthrough_impl! {
         async fn get_residency_evaluation(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, evaluation_id: uuid::Uuid) -> Result<Option<orch8_types::continuity_advanced::RecordedResidencyEvaluation>, StorageError>;
         async fn list_residency_evaluations(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, before: Option<uuid::Uuid>, limit: u32) -> Result<Vec<orch8_types::continuity_advanced::ResidencyEvaluationSummary>, StorageError>;
         async fn get_provenance_head(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId) -> Result<Option<orch8_types::continuity::ProvenanceEntry>, StorageError>;
+        async fn get_provenance_entry(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, entry_id: uuid::Uuid) -> Result<Option<orch8_types::continuity::ProvenanceEntry>, StorageError>;
         async fn list_provenance(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, limit: u32) -> Result<Vec<orch8_types::continuity::ProvenanceEntry>, StorageError>;
         async fn commit_federation_signature(&self, record: &orch8_types::continuity_advanced::RecordedFederationSignature) -> Result<bool, StorageError>;
         async fn get_federation_signature(&self, tenant_id: &TenantId, continuity_id: orch8_types::continuity::ContinuityId, receipt_id: uuid::Uuid) -> Result<Option<orch8_types::continuity_advanced::RecordedFederationSignature>, StorageError>;
@@ -1175,6 +1176,18 @@ impl crate::InvariantStore for EncryptingStorage {
             .await
     }
 
+    async fn get_enabled_workflow_invariant(
+        &self,
+        tenant_id: &orch8_types::ids::TenantId,
+        sequence_id: orch8_types::ids::SequenceId,
+        sequence_version: i32,
+        id: orch8_types::continuity_advanced::InvariantId,
+    ) -> Result<Option<orch8_types::continuity_advanced::WorkflowInvariant>, StorageError> {
+        self.inner
+            .get_enabled_workflow_invariant(tenant_id, sequence_id, sequence_version, id)
+            .await
+    }
+
     async fn append_invariant_result(
         &self,
         tenant_id: &orch8_types::ids::TenantId,
@@ -1200,7 +1213,9 @@ impl crate::InvariantStore for EncryptingStorage {
         continuity_id: orch8_types::continuity::ContinuityId,
         id: orch8_types::continuity_advanced::InvariantResultId,
     ) -> Result<Option<orch8_types::continuity_advanced::InvariantResult>, StorageError> {
-        self.inner.get_invariant_result(tenant_id, continuity_id, id).await
+        self.inner
+            .get_invariant_result(tenant_id, continuity_id, id)
+            .await
     }
 
     async fn save_what_if_run(
@@ -2733,6 +2748,8 @@ passthrough_impl! {
         async fn put_placement_policies(&self, tenant_id: &orch8_types::ids::TenantId, policies: &orch8_types::placement::PlacementPolicies) -> Result<(), StorageError>;
         async fn upsert_rate_budget(&self, budget: &orch8_types::placement::RateBudget) -> Result<orch8_types::placement::RateBudget, StorageError>;
         async fn list_rate_budgets(&self, tenant_id: &orch8_types::ids::TenantId) -> Result<Vec<orch8_types::placement::RateBudget>, StorageError>;
+        async fn get_rate_budget(&self, tenant_id: &orch8_types::ids::TenantId, key: &str) -> Result<Option<orch8_types::placement::RateBudget>, StorageError>;
+        async fn change_rate_budget(&self, tenant_id: &orch8_types::ids::TenantId, key: &str, change: orch8_types::placement::RateBudgetChange, now: DateTime<Utc>) -> Result<Option<orch8_types::placement::RateBudget>, StorageError>;
         async fn delete_rate_budget(&self, tenant_id: &orch8_types::ids::TenantId, key: &str) -> Result<bool, StorageError>;
         async fn take_rate_budget_token(&self, tenant_id: &orch8_types::ids::TenantId, key: &str, now: DateTime<Utc>) -> Result<orch8_types::placement::RateBudgetCheck, StorageError>;
     }
@@ -3425,6 +3442,17 @@ passthrough_impl! {
             c.checkpoint_data = self.decrypt_json_value(&c.checkpoint_data)?;
         }
         Ok(cp)
+    }
+    async fn get_checkpoint(
+        &self,
+        instance_id: InstanceId,
+        checkpoint_id: Uuid,
+    ) -> Result<Option<orch8_types::checkpoint::Checkpoint>, StorageError> {
+        let mut checkpoint = self.inner.get_checkpoint(instance_id, checkpoint_id).await?;
+        if let Some(row) = &mut checkpoint {
+            row.checkpoint_data = self.decrypt_json_value(&row.checkpoint_data)?;
+        }
+        Ok(checkpoint)
     }
     async fn list_checkpoints(
         &self,

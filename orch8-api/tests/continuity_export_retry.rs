@@ -125,7 +125,10 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
         "{}/api/v1/continuity/handoffs/{}/export",
         server.base_url, handoff.id
     );
-    let stored_url = format!("{}/api/v1/continuity/handoffs/{}", server.base_url, handoff.id);
+    let stored_url = format!(
+        "{}/api/v1/continuity/handoffs/{}",
+        server.base_url, handoff.id
+    );
     let ordinary: serde_json::Value = client
         .get(&stored_url)
         .query(&[("tenant_id", instance.tenant_id.as_str())])
@@ -158,7 +161,10 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
     );
     let foreign = client
         .get(&stored_url)
-        .query(&[("tenant_id", "other"), ("include_export_requirements", "true")])
+        .query(&[
+            ("tenant_id", "other"),
+            ("include_export_requirements", "true"),
+        ])
         .send()
         .await
         .unwrap();
@@ -196,10 +202,12 @@ async fn interrupted_export_retries(method: &'static str, ambiguous: bool) {
     let response: serde_json::Value = retry.json().await.unwrap();
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["handoff"]["state"], "exported");
-    let recover = || client.get(&stored_url).query(&[
-        ("tenant_id", instance.tenant_id.as_str()),
-        ("include_export_bundle", "true"),
-    ]);
+    let recover = || {
+        client.get(&stored_url).query(&[
+            ("tenant_id", instance.tenant_id.as_str()),
+            ("include_export_bundle", "true"),
+        ])
+    };
     let recovery = recover()
         .send()
         .await

@@ -1,7 +1,10 @@
 //! E2E tests for placement policies, rate budgets, create-time placement
 //! validation, and priority lanes (docs/PLACEMENT.md).
 
-use orch8_api::test_harness::spawn_test_server;
+use orch8_api::test_harness::{spawn_test_server, spawn_test_server_on};
+use orch8_storage::testing::backends::TestBackend;
+use orch8_types::ids::TenantId;
+use orch8_types::placement::RateBudgetCheck;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
@@ -122,6 +125,28 @@ async fn rate_budget_crud() {
         .unwrap();
     assert_eq!(list["items"].as_array().unwrap().len(), 1);
 
+    for (tenant, key, expected) in [
+        ("acme", "stripe-api", budget.clone()),
+        ("acme", "Stripe-api", Value::Null),
+        ("globex", "stripe-api", Value::Null),
+    ] {
+        let found: Value = client
+            .get(format!("{base}/rate-budgets/{key}"))
+            .header("X-Tenant-Id", tenant)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            found,
+            json!({"tenant_id":tenant, "key":key, "budget":expected, "conditional_write":true})
+        );
+    }
+
     for (key, body) in [
         ("bad key", json!({"capacity": 1, "refill_per_sec": 1.0})),
         ("ok", json!({"capacity": 0, "refill_per_sec": 1.0})),
@@ -144,6 +169,21 @@ async fn rate_budget_crud() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let missing: Value = client
+        .get(format!("{base}/rate-budgets/stripe-api"))
+        .header("X-Tenant-Id", "acme")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        missing,
+        json!({"tenant_id":"acme", "key":"stripe-api", "budget":null, "conditional_write":true})
+    );
     let resp = client
         .delete(format!("{base}/rate-budgets/stripe-api"))
         .header("X-Tenant-Id", "acme")
@@ -151,6 +191,110 @@ async fn rate_budget_crud() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn conditional_rate_budget_changes_compare_stored_settings_atomically() {
+    for backend in TestBackend::sqlite_and_postgres().await {
+        exercise_conditional_rate_budget_changes(&backend).await;
+    }
+}
+
+async fn exercise_conditional_rate_budget_changes(backend: &TestBackend) {
+    let srv = spawn_test_server_on(backend.storage.clone(), None).await;
+    let client = reqwest::Client::new();
+    let lookup = format!("{}/rate-budgets/shared%3Aapi", srv.v1_url());
+    let submit = |tenant: &str, change: Value| {
+        client
+            .post(format!("{lookup}/change"))
+            .header("X-Tenant-Id", tenant)
+            .json(&change)
+            .send()
+    };
+    let expect_conflict = async |response: reqwest::Response| {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let response: Value = response.json().await.unwrap();
+        assert_eq!(response["error"]["code"], "rate_budget_not_applied");
+    };
+    let initial = json!({"capacity":10,"refill_per_sec":0.30000000000000004});
+    let reduced = json!({"capacity":5,"refill_per_sec":2});
+    let another = json!({"capacity":20,"refill_per_sec":3});
+    let create = json!({"operation":"create","settings":initial});
+    let (first, second) = tokio::join!(submit("acme", create.clone()), submit("acme", create));
+    let (created, refused) = (first.unwrap(), second.unwrap());
+    let (created, refused) = if created.status() == StatusCode::OK {
+        (created, refused)
+    } else {
+        (refused, created)
+    };
+    assert_eq!(created.status(), StatusCode::OK);
+    let created: Value = created.json().await.unwrap();
+    assert_eq!(created["conditional_write"], true);
+    assert_eq!(created["budget"]["tokens"], 10.0);
+    expect_conflict(refused).await;
+    assert_eq!(
+        backend
+            .storage
+            .take_rate_budget_token(
+                &TenantId::unchecked("acme"),
+                "shared:api",
+                chrono::Utc::now()
+            )
+            .await
+            .unwrap(),
+        RateBudgetCheck::Allowed
+    );
+
+    let update =
+        |settings: &Value| json!({"operation":"update","expected":initial,"settings":settings});
+    let (first, second) = tokio::join!(
+        submit("acme", update(&reduced)),
+        submit("acme", update(&another))
+    );
+    let (saved, refused) = (first.unwrap(), second.unwrap());
+    let (saved, refused, winner, available) = if saved.status() == StatusCode::OK {
+        (saved, refused, reduced, 5.0)
+    } else {
+        (refused, saved, another, 9.0)
+    };
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved: Value = saved.json().await.unwrap();
+    assert_eq!(saved["budget"]["capacity"], winner["capacity"]);
+    assert_eq!(saved["budget"]["tokens"], available);
+    expect_conflict(refused).await;
+    let delete = |expected: &Value| json!({"operation":"delete","expected":expected});
+    expect_conflict(submit("globex", delete(&winner)).await.unwrap()).await;
+    expect_conflict(submit("acme", delete(&initial)).await.unwrap()).await;
+    expect_conflict(
+        submit(
+            "acme",
+            delete(&json!({
+                "capacity":winner["capacity"], "refill_per_sec":0.5
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let stored: Value = client
+        .get(&lookup)
+        .header("X-Tenant-Id", "acme")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stored, saved);
+    let response = submit("acme", delete(&winner)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({
+            "tenant_id":"acme", "key":"shared:api", "budget":null, "conditional_write":true
+        })
+    );
+    expect_conflict(submit("acme", delete(&winner)).await.unwrap()).await;
 }
 
 #[tokio::test]

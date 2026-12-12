@@ -80,6 +80,15 @@ async fn seed_worker_task_at(
     instance_id: Uuid,
     created_at: chrono::DateTime<chrono::Utc>,
 ) -> Uuid {
+    seed_worker_task_in_queue(srv, instance_id, created_at, Some("q1")).await
+}
+
+async fn seed_worker_task_in_queue(
+    srv: &orch8_api::test_harness::TestServer,
+    instance_id: Uuid,
+    created_at: chrono::DateTime<chrono::Utc>,
+    queue_name: Option<&str>,
+) -> Uuid {
     use orch8_types::worker::{WorkerTask, WorkerTaskState};
     let native_id = orch8_types::ids::InstanceId::from_uuid(instance_id);
     let mut parent = srv.storage.get_instance(native_id).await.unwrap().unwrap();
@@ -104,7 +113,7 @@ async fn seed_worker_task_at(
         instance_id: orch8_types::ids::InstanceId::from_uuid(instance_id),
         block_id: orch8_types::ids::BlockId::new("s1"),
         handler_name: "external_handler".into(),
-        queue_name: Some("q1".into()),
+        queue_name: queue_name.map(str::to_owned),
         requirements: orch8_types::continuity::CapsuleRequirements::default(),
         params: json!({}),
         context: serde_json::to_value(&parent.context).unwrap(),
@@ -132,6 +141,57 @@ async fn seed_worker_task_at(
     };
     srv.storage.create_worker_task(&task).await.unwrap();
     task.id
+}
+
+#[tokio::test]
+async fn list_tasks_filters_the_default_queue_before_paging() {
+    let srv = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let seq_id = create_sequence(&client, &srv.base_url).await;
+    let first_instance = create_instance(&client, &srv.base_url, seq_id).await;
+    let second_instance = create_instance(&client, &srv.base_url, seq_id).await;
+    let named_instance = create_instance(&client, &srv.base_url, seq_id).await;
+    let now = chrono::Utc::now();
+    let first = seed_worker_task_in_queue(
+        &srv,
+        first_instance,
+        now - chrono::Duration::seconds(2),
+        None,
+    )
+    .await;
+    let second = seed_worker_task_in_queue(
+        &srv,
+        second_instance,
+        now - chrono::Duration::seconds(1),
+        None,
+    )
+    .await;
+    seed_worker_task_in_queue(&srv, named_instance, now, Some("q1")).await;
+    let base = format!("{}/workers/tasks", srv.base_url);
+    for (offset, expected) in [second, first].iter().enumerate() {
+        let response = client
+            .get(format!("{base}?default_queue=true&handler_name=external_handler&state=pending&limit=1&offset={offset}"))
+            .header("X-Tenant-Id", "t1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["x-orch8-worker-task-queue-filter"],
+            "default"
+        );
+        let tasks: Vec<serde_json::Value> = response.json().await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], expected.to_string());
+        assert!(tasks[0].get("queue_name").is_none());
+    }
+    let conflicting = client
+        .get(format!("{base}?default_queue=true&queue_name=q1"))
+        .header("X-Tenant-Id", "t1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflicting.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

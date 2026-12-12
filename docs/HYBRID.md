@@ -354,8 +354,15 @@ orch8 receipts signing-key                     # pin this public key
 orch8 receipts verify receipts.jsonl --public-key "<base64>"
 ```
 
-HTTP: `GET /api/v1/instances/{id}/receipts/export`,
-`GET /api/v1/receipts/export?from=&to=`, `GET /api/v1/receipts/signing-key`.
+Use `GET /api/v1/instances/{id}/receipts/{receipt_id}/export` to sign one
+stored receipt by UUID. Its signed scope contains `execution_id` and
+`receipt_id`. The verifier requires exactly one record matching both IDs.
+An exact export reads the receipt directly, including when the execution
+export's 10,000-record limit would omit it.
+
+The execution, window and key endpoints are
+`GET /api/v1/instances/{id}/receipts/export`,
+`GET /api/v1/receipts/export?from=&to=`, and `GET /api/v1/receipts/signing-key`.
 
 Bundle layout: a header (claim `at-most-once dispatch evidence`, scope,
 tenant, signing key id and Ed25519 public key), one line per receipt, and a

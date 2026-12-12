@@ -92,6 +92,11 @@ pub(crate) const CONTINUITY_OPERATIONS: &[(&str, HttpMethod, &str)] = &[
         "list_effects",
     ),
     (
+        "/continuity/executions/{id}/effects/{effect_id}",
+        HttpMethod::Get,
+        "get_execution_effect",
+    ),
+    (
         "/instances/{id}/effects",
         HttpMethod::Get,
         "list_instance_effects",
@@ -116,6 +121,21 @@ pub(crate) const CONTINUITY_OPERATIONS: &[(&str, HttpMethod, &str)] = &[
         "/continuity/executions/{id}/provenance/verify",
         HttpMethod::Get,
         "verify_provenance",
+    ),
+    (
+        "/continuity/executions/{id}/provenance/entries/{entry_id}",
+        HttpMethod::Get,
+        "get_provenance_entry",
+    ),
+    (
+        "/continuity/executions/{id}/provenance/boundary",
+        HttpMethod::Get,
+        "review_exact_provenance_boundary",
+    ),
+    (
+        "/continuity/executions/{id}/provenance/boundary",
+        HttpMethod::Post,
+        "append_exact_provenance_boundary",
     ),
     ("/runtimes/register", HttpMethod::Post, "register_runtime"),
     ("/runtimes", HttpMethod::Get, "list_runtimes"),
@@ -147,6 +167,11 @@ pub(crate) const CONTINUITY_OPERATIONS: &[(&str, HttpMethod, &str)] = &[
     ),
     ("/continuity/invariants", HttpMethod::Get, "list_invariants"),
     (
+        "/continuity/invariants/{rule_id}",
+        HttpMethod::Get,
+        "get_invariant_rule",
+    ),
+    (
         "/continuity/invariants",
         HttpMethod::Post,
         "create_invariant",
@@ -160,6 +185,11 @@ pub(crate) const CONTINUITY_OPERATIONS: &[(&str, HttpMethod, &str)] = &[
         "/continuity/executions/{id}/invariants/results",
         HttpMethod::Get,
         "list_invariant_results",
+    ),
+    (
+        "/continuity/executions/{id}/invariants/results/{result_id}",
+        HttpMethod::Get,
+        "get_invariant_result",
     ),
     (
         "/continuity/executions/{id}/evaluations",
@@ -551,6 +581,7 @@ impl Modify for EmbedSecurity {
         crate::instances::save_checkpoint,
         crate::instances::list_checkpoints,
         crate::instances::get_latest_checkpoint,
+        crate::instances::get_checkpoint,
         crate::instances::prune_checkpoints,
         crate::instances::list_audit_log,
         crate::instances::inject_blocks,
@@ -652,8 +683,10 @@ impl Modify for EmbedSecurity {
         crate::placement::get_policies,
         crate::placement::put_policies,
         crate::placement::list_budgets,
+        crate::placement::get_budget,
         crate::placement::put_budget,
         crate::placement::delete_budget,
+        crate::placement::change_budget,
         // Queue dispatch
         crate::queue_dispatch::set_dispatch,
         crate::queue_dispatch::set_guarded_dispatch,
@@ -700,6 +733,11 @@ impl Modify for EmbedSecurity {
         crate::triggers::get_trigger,
         crate::continuity::list_attention_tasks,
         crate::continuity::list_execution_budget_reservations,
+        crate::continuity::get_execution_effect,
+        crate::continuity::get_provenance_entry,
+        crate::continuity::review_exact_provenance_boundary,
+        crate::continuity::append_exact_provenance_boundary,
+        crate::continuity::get_invariant_rule,
         crate::continuity::get_invariant_result,
         crate::continuity::inspect_attention_task,
         crate::triggers::delete_trigger,
@@ -728,6 +766,7 @@ impl Modify for EmbedSecurity {
         crate::alerts::delete_rule,
         // Signed effect receipts (at-most-once dispatch evidence)
         crate::receipts::export_instance_receipts,
+        crate::receipts::export_exact_receipt,
         crate::receipts::export_window_receipts,
         crate::receipts::signing_key,
         // Embedded -> remote migration
@@ -1003,6 +1042,8 @@ impl Modify for EmbedSecurity {
         orch8_types::placement::PolicyPreference,
         orch8_types::placement::PlacementPreference,
         orch8_types::placement::RateBudget,
+        orch8_types::placement::RateBudgetChange,
+        orch8_types::placement::RateBudgetSettings,
         crate::placement::plan::PlacementPlan,
         crate::placement::plan::StepPlan,
         crate::placement::plan::WorkerExclusion,
@@ -1010,6 +1051,7 @@ impl Modify for EmbedSecurity {
         crate::placement::plan::InventoryCompleteness,
         crate::placement::plan::PlacementRecipe,
         crate::placement::RateBudgetList,
+        crate::placement::RateBudgetLookup,
         crate::placement::RateBudgetRequest,
         orch8_types::queue_dispatch::QueueDispatchConfig,
         orch8_types::queue_dispatch::DispatchMode,
