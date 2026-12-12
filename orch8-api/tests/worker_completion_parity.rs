@@ -30,17 +30,17 @@ async fn held(
         .step_def(step.clone())
         .build();
     storage.create_sequence(&sequence).await.unwrap();
-    let mut instance = InstanceBuilder::for_sequence(&sequence).due_now().build();
+    let mut instance = InstanceBuilder::for_sequence(&sequence)
+        .state(InstanceState::Running)
+        .build();
+    // Earlier scenarios can leave other runs scheduled in the shared backend.
+    // Seed this run's scheduler claim and read back the persisted fence.
+    instance.claimed_at = Some(Utc::now());
     instance.context.runtime.run_id = Some(Uuid::now_v7().to_string());
     instance.context.runtime.current_step = Some(step.id.clone());
     instance.context.runtime.current_step_started_at = Some(Utc::now());
     storage.create_instance(&instance).await.unwrap();
-    let instance = storage
-        .claim_due_instances(Utc::now() + chrono::Duration::seconds(1), 1, 0)
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
+    let instance = storage.get_instance(instance.id).await.unwrap().unwrap();
     let task = WorkerTaskBuilder::for_step(&instance, &step)
         .attempt(0)
         .created_at(Utc::now())
@@ -113,14 +113,18 @@ async fn held(
         1,
     )
     .unwrap();
-    let task = storage
+    let claimed_task = storage
         .claim_worker_tasks_with_authority(&claim)
         .await
         .unwrap()
         .pop()
         .unwrap();
-    let claim = WorkerClaim::new(task.worker_id.clone().unwrap(), task.claim_epoch);
-    (instance, task, claim)
+    assert_eq!(claimed_task.id, task.id);
+    let claim = WorkerClaim::new(
+        claimed_task.worker_id.clone().unwrap(),
+        claimed_task.claim_epoch,
+    );
+    (instance, claimed_task, claim)
 }
 
 fn scoped<T>(payload: T, tenant: &TenantId) -> Request<T> {
