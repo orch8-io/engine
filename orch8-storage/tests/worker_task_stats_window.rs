@@ -8,8 +8,10 @@ use uuid::Uuid;
 
 use orch8_storage::backend_test;
 use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder};
+use orch8_types::filter::Pagination;
 use orch8_types::ids::{BlockId, InstanceId};
 use orch8_types::worker::{WorkerTask, WorkerTaskState};
+use orch8_types::worker_filter::WorkerTaskFilter;
 
 fn task(
     instance_id: InstanceId,
@@ -96,5 +98,36 @@ backend_test!(
         let wide = b.storage.worker_task_stats(None, Some(2 * 86_400)).await.unwrap();
         assert_eq!(wide.by_handler["h"]["completed"], 10);
         assert_eq!(wide.by_handler["h"]["failed"], 4);
+    }
+);
+
+backend_test!(
+    async fn default_queue_task_filter_runs_before_pagination(b) {
+        let seq = SequenceBuilder::new("t").step("s", "noop").build();
+        b.storage.create_sequence(&seq).await.unwrap();
+        let inst = InstanceBuilder::for_sequence(&seq).build();
+        b.storage.create_instance(&inst).await.unwrap();
+
+        let matching = task(inst.id, 0, "h", WorkerTaskState::Pending, 5);
+        let mut named = task(inst.id, 1, "h", WorkerTaskState::Pending, 1);
+        named.queue_name = Some("default".into());
+        let other = task(inst.id, 2, "other", WorkerTaskState::Pending, 1);
+        for task in [&matching, &named, &other] {
+            b.storage.create_worker_task(task).await.unwrap();
+        }
+
+        let tasks = b.storage.list_worker_tasks(
+            &WorkerTaskFilter {
+                tenant_id: Some(seq.tenant_id.clone()),
+                states: Some(vec![WorkerTaskState::Pending]),
+                handler_name: Some("h".into()),
+                default_queue: true,
+                ..WorkerTaskFilter::default()
+            },
+            &Pagination { limit: 1, offset: 0, sort_ascending: false },
+        ).await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, matching.id);
+        assert!(tasks[0].queue_name.is_none());
     }
 );

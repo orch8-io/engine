@@ -340,6 +340,8 @@ fault_impl! {
         async fn put_placement_policies(&self, tenant_id: &TenantId, policies: &orch8_types::placement::PlacementPolicies) -> Result<(), StorageError>;
         async fn upsert_rate_budget(&self, budget: &orch8_types::placement::RateBudget) -> Result<orch8_types::placement::RateBudget, StorageError>;
         async fn list_rate_budgets(&self, tenant_id: &TenantId) -> Result<Vec<orch8_types::placement::RateBudget>, StorageError>;
+        async fn get_rate_budget(&self, tenant_id: &TenantId, key: &str) -> Result<Option<orch8_types::placement::RateBudget>, StorageError>;
+        async fn change_rate_budget(&self, tenant_id: &TenantId, key: &str, change: orch8_types::placement::RateBudgetChange, now: DateTime<Utc>) -> Result<Option<orch8_types::placement::RateBudget>, StorageError>;
         async fn delete_rate_budget(&self, tenant_id: &TenantId, key: &str) -> Result<bool, StorageError>;
         async fn take_rate_budget_token(&self, tenant_id: &TenantId, key: &str, now: DateTime<Utc>) -> Result<orch8_types::placement::RateBudgetCheck, StorageError>;
     }
@@ -514,6 +516,7 @@ fault_impl! {
         async fn increment_resource_usage(&self, resource_id: uuid::Uuid, today: chrono::NaiveDate) -> Result<(), StorageError>;
         async fn save_checkpoint(&self, checkpoint: &orch8_types::checkpoint::Checkpoint) -> Result<(), StorageError>;
         async fn get_latest_checkpoint(&self, instance_id: InstanceId) -> Result<Option<orch8_types::checkpoint::Checkpoint>, StorageError>;
+        async fn get_checkpoint(&self, instance_id: InstanceId, checkpoint_id: Uuid) -> Result<Option<orch8_types::checkpoint::Checkpoint>, StorageError>;
         async fn list_checkpoints(&self, instance_id: InstanceId, limit: u32) -> Result<Vec<orch8_types::checkpoint::Checkpoint>, StorageError>;
         async fn list_checkpoint_page(&self, instance_id: InstanceId, after: Option<Uuid>, limit: u32) -> Result<Vec<orch8_types::checkpoint::Checkpoint>, StorageError>;
         async fn prune_checkpoints(&self, instance_id: InstanceId, keep: u32) -> Result<u64, StorageError>;
@@ -622,6 +625,7 @@ fault_impl! {
         async fn get_residency_evaluation(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, evaluation_id: uuid::Uuid) -> Result<Option<orch8_types::continuity_advanced::RecordedResidencyEvaluation>, StorageError>;
         async fn list_residency_evaluations(&self, tenant_id: &orch8_types::ids::TenantId, continuity_id: orch8_types::continuity::ContinuityId, before: Option<uuid::Uuid>, limit: u32) -> Result<Vec<orch8_types::continuity_advanced::ResidencyEvaluationSummary>, StorageError>;
         async fn get_provenance_head(&self, tenant_id: &TenantId, continuity_id: ContinuityId) -> Result<Option<ProvenanceEntry>, StorageError>;
+        async fn get_provenance_entry(&self, tenant_id: &TenantId, continuity_id: ContinuityId, entry_id: uuid::Uuid) -> Result<Option<ProvenanceEntry>, StorageError>;
         async fn list_provenance(&self, tenant_id: &TenantId, continuity_id: ContinuityId, limit: u32) -> Result<Vec<ProvenanceEntry>, StorageError>;
         async fn commit_federation_signature(&self, record: &orch8_types::continuity_advanced::RecordedFederationSignature) -> Result<bool, StorageError>;
         async fn get_federation_signature(&self, tenant_id: &TenantId, continuity_id: ContinuityId, receipt_id: uuid::Uuid) -> Result<Option<orch8_types::continuity_advanced::RecordedFederationSignature>, StorageError>;
@@ -678,6 +682,7 @@ fault_impl! {
         async fn create_workflow_invariant(&self, invariant: &WorkflowInvariant) -> Result<(), StorageError>;
         async fn list_effect_commit_guards(&self, tenant_id: &TenantId, sequence_id: SequenceId, sequence_version: i32, kind: orch8_types::continuity::EffectKind, limit: u32) -> Result<Vec<WorkflowInvariant>, StorageError>;
         async fn list_workflow_invariants(&self, tenant_id: &TenantId, sequence_id: SequenceId, sequence_version: i32, limit: u32) -> Result<Vec<WorkflowInvariant>, StorageError>;
+        async fn get_enabled_workflow_invariant(&self, tenant_id: &TenantId, sequence_id: SequenceId, sequence_version: i32, id: orch8_types::continuity_advanced::InvariantId) -> Result<Option<WorkflowInvariant>, StorageError>;
         async fn append_invariant_result(&self, tenant_id: &TenantId, result: &InvariantResult) -> Result<bool, StorageError>;
         async fn list_invariant_results(&self, tenant_id: &TenantId, continuity_id: ContinuityId, limit: u32) -> Result<Vec<InvariantResult>, StorageError>;
         async fn get_invariant_result(&self, tenant_id: &TenantId, continuity_id: ContinuityId, id: orch8_types::continuity_advanced::InvariantResultId) -> Result<Option<InvariantResult>, StorageError>;

@@ -26,7 +26,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
-use orch8_types::continuity::{EffectReceipt, EffectState};
+use orch8_types::continuity::{EffectId, EffectReceipt, EffectState};
+use orch8_types::ids::InstanceId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -45,6 +46,10 @@ const TRAILER_KIND: &str = "orch8.effect_receipts.signature";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum BundleScope {
+    Receipt {
+        execution_id: InstanceId,
+        receipt_id: EffectId,
+    },
     Instance {
         instance_id: String,
     },
@@ -191,6 +196,8 @@ pub enum VerifyError {
     Key(String),
     #[error("receipt tenant `{0}` does not match the bundle tenant")]
     TenantMismatch(String),
+    #[error("the bundle does not contain exactly the receipt identified in its signed scope")]
+    ExactScopeMismatch,
 }
 
 fn decode_key(b64: &str) -> Result<VerifyingKey, VerifyError> {
@@ -271,6 +278,14 @@ pub fn verify_bundle(
         if receipt.tenant_id.as_str() != header.tenant_id {
             return Err(VerifyError::TenantMismatch(receipt.tenant_id.to_string()));
         }
+        if let BundleScope::Receipt {
+            execution_id,
+            receipt_id,
+        } = &header.scope
+            && (&receipt.instance_id != execution_id || &receipt.id != receipt_id)
+        {
+            return Err(VerifyError::ExactScopeMismatch);
+        }
         let state = serde_json::to_value(receipt.state)
             .ok()
             .and_then(|v| v.as_str().map(ToOwned::to_owned))
@@ -292,6 +307,9 @@ pub fn verify_bundle(
             .or_default() += 1;
     }
     let records = (signed.len() - 1) as u64;
+    if matches!(header.scope, BundleScope::Receipt { .. }) && records != 1 {
+        return Err(VerifyError::ExactScopeMismatch);
+    }
     if records != trailer.records {
         return Err(VerifyError::Count {
             expected: trailer.records,
@@ -368,6 +386,31 @@ mod tests {
             Utc::now(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn verifies_exact_scope_and_rejects_signed_wrong_or_repeated_records() {
+        let row = receipt(EffectState::Unknown, 1);
+        let scope = BundleScope::Receipt {
+            execution_id: row.instance_id,
+            receipt_id: row.id,
+        };
+        let sign =
+            |rows| build_bundle("acme", scope.clone(), rows, &key(), "test", Utc::now()).unwrap();
+        assert_eq!(
+            verify_bundle(&sign(vec![row.clone()]), None).unwrap().scope,
+            scope
+        );
+        for rows in [
+            vec![],
+            vec![row.clone(), row.clone()],
+            vec![receipt(EffectState::Unknown, 1)],
+        ] {
+            assert_eq!(
+                verify_bundle(&sign(rows), None).unwrap_err(),
+                VerifyError::ExactScopeMismatch
+            );
+        }
     }
 
     #[test]

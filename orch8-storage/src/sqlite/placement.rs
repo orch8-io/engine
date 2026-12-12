@@ -9,7 +9,7 @@ use orch8_types::error::StorageError;
 use orch8_types::ids::TenantId;
 use orch8_types::instance::Priority;
 use orch8_types::placement::{
-    PlacementPolicies, QueueDepthRow, RateBudget, RateBudgetCheck, take_token,
+    PlacementPolicies, QueueDepthRow, RateBudget, RateBudgetChange, RateBudgetCheck, take_token,
 };
 
 use super::SqliteStorage;
@@ -104,6 +104,21 @@ pub(super) async fn list_budgets(
     rows.iter().map(row_to_budget).collect()
 }
 
+pub(super) async fn get_budget(
+    storage: &SqliteStorage,
+    tenant_id: &TenantId,
+    key: &str,
+) -> Result<Option<RateBudget>, StorageError> {
+    let row = sqlx::query(AssertSqlSafe(format!(
+        "SELECT {BUDGET_COLUMNS} FROM rate_budgets WHERE tenant_id = ?1 AND budget_key = ?2"
+    )))
+    .bind(tenant_id.as_str())
+    .bind(key)
+    .fetch_optional(&storage.pool)
+    .await?;
+    row.as_ref().map(row_to_budget).transpose()
+}
+
 pub(super) async fn delete_budget(
     storage: &SqliteStorage,
     tenant_id: &TenantId,
@@ -115,6 +130,49 @@ pub(super) async fn delete_budget(
         .execute(&storage.pool)
         .await?;
     Ok(result.rows_affected() > 0)
+}
+
+pub(super) async fn change_budget(
+    storage: &SqliteStorage,
+    tenant_id: &TenantId,
+    key: &str,
+    change: RateBudgetChange,
+    now: DateTime<Utc>,
+) -> Result<Option<RateBudget>, StorageError> {
+    let statement = match change {
+        RateBudgetChange::Create { settings } => sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO rate_budgets (tenant_id, budget_key, capacity, refill_per_sec, tokens, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?3, ?5)
+             ON CONFLICT (tenant_id, budget_key) DO NOTHING RETURNING {BUDGET_COLUMNS}"
+        )))
+        .bind(tenant_id.as_str())
+        .bind(key)
+        .bind(i64::from(settings.capacity))
+        .bind(settings.refill_per_sec)
+        .bind(ts(now)),
+        RateBudgetChange::Update { expected, settings } => sqlx::query(AssertSqlSafe(format!(
+            "UPDATE rate_budgets SET capacity = ?5, refill_per_sec = ?6, tokens = MIN(tokens, ?5)
+             WHERE tenant_id = ?1 AND budget_key = ?2 AND capacity = ?3 AND refill_per_sec = ?4
+             RETURNING {BUDGET_COLUMNS}"
+        )))
+        .bind(tenant_id.as_str())
+        .bind(key)
+        .bind(i64::from(expected.capacity))
+        .bind(expected.refill_per_sec)
+        .bind(i64::from(settings.capacity))
+        .bind(settings.refill_per_sec),
+        RateBudgetChange::Delete { expected } => sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM rate_budgets
+             WHERE tenant_id = ?1 AND budget_key = ?2 AND capacity = ?3 AND refill_per_sec = ?4
+             RETURNING {BUDGET_COLUMNS}"
+        )))
+        .bind(tenant_id.as_str())
+        .bind(key)
+        .bind(i64::from(expected.capacity))
+        .bind(expected.refill_per_sec),
+    };
+    let row = statement.fetch_optional(&storage.pool).await?;
+    row.as_ref().map(row_to_budget).transpose()
 }
 
 pub(super) async fn take_budget_token(

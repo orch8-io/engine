@@ -1967,6 +1967,7 @@ mod tests {
             handler_name: Some("external_q".into()),
             worker_id: None,
             queue_name: None,
+            default_queue: false,
             instance_id: None,
         };
         let tasks = storage

@@ -1764,6 +1764,23 @@ impl crate::ContinuityStore for PostgresStorage {
         row.map(|row| decode(row.get("record"))).transpose()
     }
 
+    async fn get_provenance_entry(
+        &self,
+        tenant_id: &TenantId,
+        continuity_id: ContinuityId,
+        entry_id: uuid::Uuid,
+    ) -> Result<Option<ProvenanceEntry>, StorageError> {
+        let record = sqlx::query_scalar(
+            "SELECT record FROM provenance_entries WHERE tenant_id = $1 AND continuity_id = $2 AND id = $3",
+        )
+        .bind(tenant_id.as_str())
+        .bind(continuity_id.into_uuid())
+        .bind(entry_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        record.map(decode).transpose()
+    }
+
     async fn list_provenance(
         &self,
         tenant_id: &TenantId,
@@ -2028,7 +2045,8 @@ impl crate::ContinuityStore for PostgresStorage {
         after: Option<uuid::Uuid>,
         limit: u32,
     ) -> Result<Vec<orch8_types::federation::FederationCallLocator>, StorageError> {
-        super::federation::list_call_locators(self, tenant_id, instance_id, block_id, after, limit).await
+        super::federation::list_call_locators(self, tenant_id, instance_id, block_id, after, limit)
+            .await
     }
 
     async fn cas_federation_call(

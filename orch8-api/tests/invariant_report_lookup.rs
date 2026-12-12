@@ -139,3 +139,137 @@ async fn exact_report_lookup_reaches_outside_the_history_window_and_respects_sco
     .unwrap();
     assert_eq!(foreign.status(), reqwest::StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn exact_rule_lookup_reaches_beyond_inventory_and_enforces_all_selectors() {
+    let storage = Arc::new(SqliteStorage::in_memory().await.unwrap());
+    let sequence = SequenceBuilder::new("rule-lookups")
+        .step("step", "noop")
+        .build();
+    storage.create_sequence(&sequence).await.unwrap();
+    let now = Utc::now();
+    let newest = WorkflowInvariant {
+        id: InvariantId::new(),
+        tenant_id: sequence.tenant_id.clone(),
+        sequence_id: sequence.id,
+        sequence_version: Some(sequence.version),
+        name: "Newest enabled rule".into(),
+        rule: InvariantRule::NoUnknownEffects,
+        commit_guard: false,
+        enabled: true,
+        created_at: now,
+    };
+    for offset in 1..=10_000 {
+        storage
+            .create_workflow_invariant(&WorkflowInvariant {
+                id: InvariantId::new(),
+                created_at: now - Duration::seconds(offset),
+                ..newest.clone()
+            })
+            .await
+            .unwrap();
+    }
+    storage.create_workflow_invariant(&newest).await.unwrap();
+    let global = WorkflowInvariant {
+        id: InvariantId::new(),
+        sequence_version: None,
+        ..newest.clone()
+    };
+    let disabled = WorkflowInvariant {
+        id: InvariantId::new(),
+        enabled: false,
+        ..newest.clone()
+    };
+    storage.create_workflow_invariant(&global).await.unwrap();
+    storage.create_workflow_invariant(&disabled).await.unwrap();
+
+    let server = spawn_test_server_on(storage, None).await;
+    let client = reqwest::Client::new();
+    let base = format!("{}/continuity/invariants", server.v1_url());
+    let read = |url, tenant: &str, sequence_id: orch8_types::ids::SequenceId, version: i32| {
+        client.get(url).header("X-Tenant-Id", tenant).query(&[
+            ("tenant_id", tenant.to_string()),
+            ("sequence_id", sequence_id.to_string()),
+            ("sequence_version", version.to_string()),
+            ("limit", "10000".into()),
+        ])
+    };
+    let tenant = sequence.tenant_id.as_str();
+    let recent: Vec<WorkflowInvariant> = read(base.clone(), tenant, sequence.id, sequence.version)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recent.len(), 10_000);
+    assert!(!recent.iter().any(|row| row.id == newest.id));
+    for (id, query_tenant, query_sequence, version, expected) in [
+        (
+            newest.id,
+            tenant,
+            sequence.id,
+            sequence.version,
+            json!(newest),
+        ),
+        (
+            global.id,
+            tenant,
+            sequence.id,
+            sequence.version + 1,
+            json!(global),
+        ),
+        (
+            newest.id,
+            tenant,
+            sequence.id,
+            sequence.version + 1,
+            Value::Null,
+        ),
+        (
+            disabled.id,
+            tenant,
+            sequence.id,
+            sequence.version,
+            Value::Null,
+        ),
+        (
+            newest.id,
+            tenant,
+            orch8_types::ids::SequenceId::new(),
+            sequence.version,
+            Value::Null,
+        ),
+        (
+            newest.id,
+            "other",
+            sequence.id,
+            sequence.version,
+            Value::Null,
+        ),
+    ] {
+        let observed: Value = read(
+            format!("{base}/{id}"),
+            query_tenant,
+            query_sequence,
+            version,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(
+            observed,
+            json!({
+                "tenant_id": query_tenant, "sequence_id": query_sequence,
+                "sequence_version": version, "rule_id": id, "rule": expected,
+            })
+        );
+    }
+}
