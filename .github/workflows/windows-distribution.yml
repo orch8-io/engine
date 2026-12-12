@@ -1,0 +1,76 @@
+name: Windows distribution build
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to use for the archives
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SQLX_OFFLINE: true
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build-windows:
+    name: Build x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: "1.97.0"
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+        with:
+          key: x86_64-pc-windows-msvc
+      - name: Install protoc
+        shell: pwsh
+        run: choco install protoc --no-progress -y
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - name: Build dashboard
+        working-directory: dashboard
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Build
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --bin orch8-server --bin orch8
+      - name: Check executable versions
+        shell: pwsh
+        run: |
+          & "target/x86_64-pc-windows-msvc/release/orch8.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "target/x86_64-pc-windows-msvc/release/orch8-server.exe" --version
+
+      - name: Package
+        if: inputs.tag != ''
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $target = "x86_64-pc-windows-msvc"
+          $dir = "orch8-$tag-$target"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item "target/$target/release/orch8-server.exe" $dir
+          Copy-Item "target/$target/release/orch8.exe" $dir
+          Copy-Item LICENSE $dir
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          $hash = (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $dir.zip" | Set-Content "$dir.zip.sha256"
+      - name: Upload artifacts
+        if: inputs.tag != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: binaries-x86_64-pc-windows-msvc
+          path: |
+            orch8-*.zip
+            orch8-*.zip.sha256
