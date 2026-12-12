@@ -263,6 +263,7 @@ mod listener {
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             // rediss:// needs a process-level rustls provider; both ring and
             // aws-lc-rs are linked, so pick one explicitly.
+            #[allow(deprecated)] // Preserve the existing TLS provider for this listener.
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
         let client = redis::Client::open(cfg.url.as_str())

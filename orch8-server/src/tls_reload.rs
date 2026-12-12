@@ -48,6 +48,7 @@ impl TlsReloader {
         // `ring` and `aws-lc-rs` are both in the dependency graph, so rustls
         // cannot choose a process default on its own and would panic when the
         // TLS config is built. Idempotent: `Err` just means one is installed.
+        #[allow(deprecated)] // Preserve the existing TLS provider for this listener.
         let _ = rustls::crypto::ring::default_provider().install_default();
         let paths = [
             PathBuf::from(cert),

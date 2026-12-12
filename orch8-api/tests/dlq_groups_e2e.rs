@@ -38,6 +38,7 @@ async fn ctx() -> Ctx {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // The request sequence verifies storage, listing, and exact lookup together.
 async fn reproduction_lookup_resolves_an_older_record_under_exact_scope() {
     let ctx = ctx().await;
     let tenant = TenantId::new("t1").unwrap();

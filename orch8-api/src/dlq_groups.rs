@@ -70,11 +70,12 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Deserialize)]
 pub(crate) struct GroupsQuery {
-    #[serde(default)]
-    tenant_id: Option<String>,
-    #[serde(default)]
-    sequence_id: Option<Uuid>,
-    execution_id: Option<Uuid>,
+    #[serde(default, rename = "tenant_id")]
+    tenant: Option<String>,
+    #[serde(default, rename = "sequence_id")]
+    sequence: Option<Uuid>,
+    #[serde(rename = "execution_id")]
+    execution: Option<Uuid>,
 }
 
 /// The failure evidence extracted for one failed instance.
@@ -99,10 +100,10 @@ pub(crate) async fn list_groups(
     tenant_ctx: crate::auth::OptionalTenant,
     Query(q): Query<GroupsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let scoped = crate::auth::scoped_tenant_id(&tenant_ctx, q.tenant_id.as_deref());
-    let failures = collect_failures(&state, scoped.as_ref(), q.sequence_id).await?;
+    let scoped = crate::auth::scoped_tenant_id(&tenant_ctx, q.tenant.as_deref());
+    let failures = collect_failures(&state, scoped.as_ref(), q.sequence).await?;
     let mut headers = HeaderMap::new();
-    if let Some(id) = q.execution_id {
+    if let Some(id) = q.execution {
         let matched = failures
             .iter()
             .find(|failure| failure.instance.id.as_uuid() == &id)
