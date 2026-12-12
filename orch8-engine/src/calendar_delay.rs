@@ -1,6 +1,7 @@
 //! Pure calendar arithmetic for durable scheduling and dry runs.
 use chrono::{
-    DateTime, Datelike, Days, Duration, NaiveDate, NaiveDateTime, Timelike, Utc, Weekday,
+    DateTime, Datelike, Days, Duration, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike, Utc,
+    Weekday,
 };
 use orch8_types::sequence::DelaySpec;
 
@@ -156,28 +157,40 @@ fn skip_non_business_days(
         tracing::warn!(timezone = %timezone, "invalid timezone, falling back to UTC");
         chrono_tz::UTC
     });
-    let local = dt.with_timezone(&tz).naive_local();
+    let offset = dt.with_timezone(&tz).offset().fix();
+    let Some(local) = dt.naive_utc().checked_add_offset(offset) else {
+        return dt;
+    };
     let mut date = local.date();
 
-    // Advance past weekends and holidays (max 30 days to avoid infinite loop).
-    // Step whole local calendar days, not 24 h blocks: across a DST change a
-    // 24 h block moves the local wall-clock time by an hour.
-    for _ in 0..30 {
+    // Advance in local calendar days so the target keeps its wall-clock time
+    // across offset changes. Bound the search over long holiday calendars.
+    for _ in 0..=30 {
         let days = match date.weekday() {
             Weekday::Sat => 2,
             Weekday::Sun => 1,
             _ if holidays.contains(&date) => 1,
-            _ => break,
+            _ if date == local.date() => return dt,
+            _ => {
+                let candidate = date.and_time(local.time());
+                if let Some(valid) = tz.from_local_datetime(&candidate).earliest() {
+                    return valid.with_timezone(&Utc);
+                }
+                if let Some(end) = chrono_tz::GapInfo::new(&candidate, &tz).and_then(|gap| gap.end)
+                    && end.date_naive() == date
+                {
+                    return end.with_timezone(&Utc);
+                }
+                // An offset change can skip the rest of a day. Check the
+                // next date against the business calendar before scheduling.
+                1
+            }
         };
         let Some(next) = date.checked_add_days(Days::new(days)) else {
-            return DateTime::<Utc>::MAX_UTC;
+            break;
         };
         date = next;
     }
 
-    if date == local.date() {
-        return dt;
-    }
-    crate::scheduling::send_window::resolve_local(tz, date.and_time(local.time()))
-        .with_timezone(&Utc)
+    DateTime::<Utc>::MAX_UTC
 }

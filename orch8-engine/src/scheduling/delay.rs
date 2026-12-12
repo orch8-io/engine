@@ -127,6 +127,26 @@ mod tests {
     }
 
     #[test]
+    fn skipped_local_date_cannot_schedule_on_a_weekend() {
+        // Samoa skipped Friday 2011-12-30. A Thursday holiday should
+        // move the local 12:00 deadline to Monday, January 2.
+        let from = "2011-12-29T22:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let delay = DelaySpec {
+            duration: StdDuration::ZERO,
+            business_days_only: true,
+            jitter: None,
+            holidays: vec!["2011-12-29".to_owned()],
+            fire_at_local: None,
+            timezone: None,
+        };
+        let expected = "2012-01-01T22:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(
+            calculate_next_fire_at(from, &delay, "Pacific/Apia", None),
+            expected
+        );
+    }
+
+    #[test]
     fn sunday_skips_to_monday() {
         // 2024-01-07 is a Sunday
         let sun = chrono::NaiveDate::from_ymd_opt(2024, 1, 7)
