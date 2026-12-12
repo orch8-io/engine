@@ -249,7 +249,7 @@ async fn mobile_routes_flag_operator_keys_but_not_scoped_credentials() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // The older live session is checked against both tenant scopes and the list.
+#[allow(clippy::too_many_lines)] // Keep old registration lookup and tenant checks on the same runtime history.
 async fn exact_runtime_read_reaches_old_live_registrations_and_keeps_tenant_scope() {
     use orch8_types::continuity::RuntimeKind;
     use orch8_types::ids::TenantId;
@@ -278,34 +278,50 @@ async fn exact_runtime_read_reaches_old_live_registrations_and_keeps_tenant_scop
         let old_id = Uuid::now_v7();
         let mut older = runtime(old_id, RuntimeKind::Server, &["review"]);
         older.observed_at -= chrono::Duration::minutes(2);
-        server
-            .storage
-            .upsert_runtime_capabilities(&tenant_id, &older)
-            .await
-            .unwrap();
+        async {
+            server
+                .storage
+                .continuity()?
+                .upsert_runtime_capabilities(&tenant_id, &older)
+                .await
+        }
+        .await
+        .unwrap();
         let mut expired = runtime(Uuid::now_v7(), RuntimeKind::Server, &["review"]);
         expired.observed_at -= chrono::Duration::minutes(10);
         expired.expires_at -= chrono::Duration::minutes(10);
-        server
-            .storage
-            .upsert_runtime_capabilities(&tenant_id, &expired)
-            .await
-            .unwrap();
-        let unrelated = runtime(Uuid::now_v7(), RuntimeKind::Server, &["foreign"]);
-        server
-            .storage
-            .upsert_runtime_capabilities(&foreign_tenant, &unrelated)
-            .await
-            .unwrap();
-        for _ in 0..1000 {
+        async {
             server
                 .storage
-                .upsert_runtime_capabilities(
-                    &tenant_id,
-                    &runtime(Uuid::now_v7(), RuntimeKind::Mobile, &["scan"]),
-                )
+                .continuity()?
+                .upsert_runtime_capabilities(&tenant_id, &expired)
                 .await
-                .unwrap();
+        }
+        .await
+        .unwrap();
+        let unrelated = runtime(Uuid::now_v7(), RuntimeKind::Server, &["foreign"]);
+        async {
+            server
+                .storage
+                .continuity()?
+                .upsert_runtime_capabilities(&foreign_tenant, &unrelated)
+                .await
+        }
+        .await
+        .unwrap();
+        for _ in 0..1000 {
+            async {
+                server
+                    .storage
+                    .continuity()?
+                    .upsert_runtime_capabilities(
+                        &tenant_id,
+                        &runtime(Uuid::now_v7(), RuntimeKind::Mobile, &["scan"]),
+                    )
+                    .await
+            }
+            .await
+            .unwrap();
         }
         let url = format!("{}/runtimes", server.v1_url());
         let key = mint_key(&client, &server, &tenant, &["auditor"]).await;
@@ -442,11 +458,15 @@ async fn device_sessions_see_only_live_delegation_destinations_reduced_to_matchi
         row.expires_at = chrono::Utc::now() - chrono::Duration::minutes(5);
         rows.push(row);
         for row in &rows {
-            server
-                .storage
-                .upsert_runtime_capabilities(&tenant_id, row)
-                .await
-                .unwrap();
+            async {
+                server
+                    .storage
+                    .continuity()?
+                    .upsert_runtime_capabilities(&tenant_id, row)
+                    .await
+            }
+            .await
+            .unwrap();
         }
 
         let response = call(

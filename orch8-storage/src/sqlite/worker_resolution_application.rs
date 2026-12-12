@@ -1,25 +1,16 @@
 //! Native failure application and its durable receipt commit together.
-use crate::worker_resolution_application::{
-    WorkerResolutionApplication as A, WorkerResolutionIntegration, WorkerResolutionRecovery,
-};
-use orch8_types::{
-    error::StorageError, ids::TenantId, instance::InstanceState, worker::WorkerTaskResolutionAction,
-};
-use sqlx::Row;
+use crate::worker_resolution_application::WorkerResolutionApplication as A;
+use crate::worker_resolution_application::WorkerResolutionIntegration;
+use crate::worker_resolution_application::WorkerResolutionRecovery;
+use orch8_types::error::StorageError;
+use orch8_types::ids::TenantId;
+use orch8_types::instance::InstanceState;
+use orch8_types::worker::WorkerTaskResolutionAction;
+use sqlx::Row as _;
+
 use uuid::Uuid;
 
-pub(super) async fn recovery_page(
-    store: &super::SqliteStorage,
-    limit: u32,
-) -> Result<Vec<WorkerResolutionRecovery>, StorageError> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let mut tx = super::helpers::begin_immediate(&store.pool).await?;
-    let result = recovery_page_on(&mut tx, limit).await;
-    super::finish_transaction(tx, result).await
-}
-async fn recovery_page_on(
+pub(super) async fn recovery_page_on(
     conn: &mut sqlx::SqliteConnection,
     limit: u32,
 ) -> Result<Vec<WorkerResolutionRecovery>, StorageError> {
@@ -41,16 +32,8 @@ async fn recovery_page_on(
     }
     Ok(page)
 }
-pub(super) async fn apply(
-    store: &super::SqliteStorage,
-    plan: &WorkerResolutionIntegration,
-) -> Result<A, StorageError> {
-    plan.validate()?;
-    let mut tx = super::helpers::begin_immediate(&store.pool).await?;
-    let result = apply_on(&mut tx, plan).await;
-    super::finish_transaction(tx, result).await
-}
-async fn apply_on(
+
+pub(super) async fn apply_on(
     conn: &mut sqlx::SqliteConnection,
     plan: &WorkerResolutionIntegration,
 ) -> Result<A, StorageError> {

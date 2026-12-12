@@ -44,7 +44,16 @@ pub async fn run_effect_ledger_conformance(
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    backend(DISPATCH, storage.create_continuity_execution(&owner).await)?;
+    backend(
+        DISPATCH,
+        async {
+            storage
+                .continuity()?
+                .create_continuity_execution(&owner)
+                .await
+        }
+        .await,
+    )?;
     let unresolved = verify_dispatch(storage, &owner).await?;
     verify_resolution(storage, &unresolved).await?;
     backend(
@@ -65,6 +74,7 @@ async fn verify_dispatch(
     storage: &dyn StorageBackend,
     owner: &ContinuityExecution,
 ) -> Result<EffectReceipt, ConformanceError> {
+    let storage = backend(DISPATCH, storage.continuity())?;
     let tenant = &owner.tenant_id;
     let prepared = fixture(owner);
     let fence = EffectDispatchFence {
@@ -184,9 +194,13 @@ async fn verify_resolution(
     };
     let commit = backend(
         RESOLUTION,
-        storage
-            .resolve_effect_with_provenance(unresolved, &resolved, &evidence)
-            .await,
+        async {
+            storage
+                .continuity()?
+                .resolve_effect_with_provenance(unresolved, &resolved, &evidence)
+                .await
+        }
+        .await,
     )?;
     require(
         RESOLUTION,
@@ -195,21 +209,33 @@ async fn verify_resolution(
     )?;
     let replay = backend(
         DUPLICATE,
-        storage
-            .resolve_effect_with_provenance(unresolved, &resolved, &evidence)
-            .await,
+        async {
+            storage
+                .continuity()?
+                .resolve_effect_with_provenance(unresolved, &resolved, &evidence)
+                .await
+        }
+        .await,
     )?;
     let stored = backend(
         DUPLICATE,
-        storage
-            .get_effect_receipt(&unresolved.tenant_id, unresolved.id)
-            .await,
+        async {
+            storage
+                .continuity()?
+                .get_effect_receipt(&unresolved.tenant_id, unresolved.id)
+                .await
+        }
+        .await,
     )?;
     let provenance = backend(
         DUPLICATE,
-        storage
-            .list_provenance(&unresolved.tenant_id, unresolved.continuity_id, 2)
-            .await,
+        async {
+            storage
+                .continuity()?
+                .list_provenance(&unresolved.tenant_id, unresolved.continuity_id, 2)
+                .await
+        }
+        .await,
     )?;
     require(
         DUPLICATE,

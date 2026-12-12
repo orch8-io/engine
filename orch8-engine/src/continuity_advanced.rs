@@ -63,9 +63,13 @@ pub async fn evaluate_invariants_complete(
             InvariantRule::EffectAtMostOnce { kind } => {
                 if let std::collections::hash_map::Entry::Vacant(entry) = audits.entry(kind) {
                     entry.insert(
-                        storage
-                            .audit_effect_at_most_once(tenant, continuity, kind, None)
-                            .await?,
+                        async {
+                            storage
+                                .continuity()?
+                                .audit_effect_at_most_once(tenant, continuity, kind, None)
+                                .await
+                        }
+                        .await?,
                     );
                 }
                 let audit = &audits[&kind];
@@ -93,9 +97,13 @@ pub async fn evaluate_invariants_complete(
             InvariantRule::NoUnknownEffects => {
                 if status.is_none() {
                     status = Some(
-                        storage
-                            .summarize_effect_receipts(tenant, continuity)
-                            .await?,
+                        async {
+                            storage
+                                .continuity()?
+                                .summarize_effect_receipts(tenant, continuity)
+                                .await
+                        }
+                        .await?,
                     );
                 }
                 let status = status.as_ref().expect("summary initialized above");

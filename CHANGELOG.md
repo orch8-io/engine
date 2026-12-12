@@ -7,7 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.7.2] — 2026-11-24
+## [0.8.0] — 2026-12-12
+
+### Execution and storage
+
+- Commit instance state, output and signal changes, and typed events atomically
+  with tenant and execution-claim checks. Add resumable instance events with
+  sequence cursors and an explicit response when replay history has expired.
+- Retry dead-letter runs atomically, preserving completed outputs while
+  clearing the failed run's execution tree and provisional outputs.
+- Persist human-input awaits, scheduler deadlines, and terminal follow-up work
+  across restarts. Use indexed deadline discovery and PostgreSQL notifications
+  to wake schedulers.
+- Share completion and failure policy across HTTP and gRPC workers. Preserve
+  checkpoint and receipt identity through retries and reject stale leases.
+- Add capability-specific storage interfaces and deprecate legacy gRPC
+  management RPCs while retaining their wire definitions.
+
+### Upgrade
+
+- PostgreSQL requires a maintenance cutover after schema preparation. Drain and
+  stop the old fleet and close its database sessions before 0.8.0 activates.
+  Keep a pre-cutover backup for downgrade. See [deployment](docs/DEPLOYMENT.md).
+
+## 0.7.2 development milestone — 2026-11-24
 
 ### Workflow and operator reliability
 
@@ -1970,8 +1993,8 @@ First public pre-release.
 
 ---
 
-[Unreleased]: https://github.com/orch8-io/engine/compare/v0.7.2...HEAD
-[0.7.2]: https://github.com/orch8-io/engine/compare/v0.7.1...v0.7.2
+[Unreleased]: https://github.com/orch8-io/engine/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/orch8-io/engine/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/orch8-io/engine/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/orch8-io/engine/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/orch8-io/engine/compare/v0.5.0...v0.6.0

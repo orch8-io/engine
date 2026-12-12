@@ -770,7 +770,7 @@ pub(crate) async fn resolve_approval(
     {
         payload["comment"] = serde_json::Value::String(comment.clone());
     }
-    let signal = Signal {
+    let mut signal = Signal {
         id: Uuid::now_v7(),
         instance_id: instance.id,
         signal_type: SignalType::Custom(format!("human_input:{}", block_id.as_str())),
@@ -779,6 +779,8 @@ pub(crate) async fn resolve_approval(
         created_at: Utc::now(),
         delivered_at: None,
     };
+    orch8_engine::durable_await::stamp_response(state.storage.as_ref(), &instance, &mut signal)
+        .await?;
     state
         .storage
         .enqueue_signal_if_active(&signal)
@@ -803,6 +805,7 @@ pub(crate) async fn resolve_approval(
             )
             .await;
     }
+    orch8_engine::scheduler_wake::notify(&state.storage);
     let entry = orch8_types::audit::AuditLogEntry {
         id: Uuid::now_v7(),
         instance_id: instance.id,

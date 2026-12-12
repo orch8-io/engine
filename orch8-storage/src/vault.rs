@@ -846,7 +846,7 @@ mod tests {
 
     #[tokio::test]
     async fn encrypting_storage_keeps_only_references_in_the_database() {
-        use crate::ResourceStore as _;
+        use crate::{OptionalCapabilities as _, ResourceStore as _};
         let raw = Arc::new(crate::sqlite::SqliteStorage::in_memory().await.unwrap());
         let encryptor =
             orch8_types::encryption::FieldEncryptor::from_hex_key(&"11".repeat(32)).unwrap();
@@ -881,11 +881,14 @@ mod tests {
             .await
             .unwrap();
 
-        let stored = raw
-            .get_externalized_state(instance, "i:ctx:data:card")
-            .await
-            .unwrap()
-            .unwrap();
+        let stored = async {
+            raw.resources()?
+                .get_externalized_state(instance, "i:ctx:data:card")
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         assert!(
             crate::encrypting::is_vault_reference(&stored),
             "db holds {stored}"

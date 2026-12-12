@@ -70,14 +70,18 @@ pub async fn check(
     storage: &dyn StorageBackend,
     region: &str,
 ) -> Result<FenceStatus, StorageError> {
-    Ok(match storage.get_region_fence().await? {
-        None => FenceStatus::Uninitialized,
-        Some(fence) if fence.active_region == region => FenceStatus::Active { epoch: fence.epoch },
-        Some(fence) => FenceStatus::Standby {
-            active_region: fence.active_region,
-            epoch: fence.epoch,
+    Ok(
+        match async { storage.continuity()?.get_region_fence().await }.await? {
+            None => FenceStatus::Uninitialized,
+            Some(fence) if fence.active_region == region => {
+                FenceStatus::Active { epoch: fence.epoch }
+            }
+            Some(fence) => FenceStatus::Standby {
+                active_region: fence.active_region,
+                epoch: fence.epoch,
+            },
         },
-    })
+    )
 }
 
 /// Block until `region` is the active region. Returns the epoch the node
@@ -133,7 +137,7 @@ pub async fn watch(
             () = engine.cancelled() => return FenceLoss::Stopped,
             () = tokio::time::sleep(poll) => {}
         }
-        match storage.get_region_fence().await {
+        match async { storage.continuity()?.get_region_fence().await }.await {
             Ok(Some(fence)) if fence.active_region == region && fence.epoch == acquired_epoch => {
                 last_confirmed = tokio::time::Instant::now();
             }
@@ -187,7 +191,7 @@ pub async fn promote(
     if !is_valid_region(region) {
         return Err(PromoteError::InvalidRegion);
     }
-    let current = storage.get_region_fence().await?;
+    let current = async { storage.continuity()?.get_region_fence().await }.await?;
     if let (Some(expected), Some(fence)) = (expected_epoch, current.as_ref())
         && fence.epoch != expected
     {
@@ -203,9 +207,13 @@ pub async fn promote(
         updated_by: updated_by.chars().take(256).collect(),
         reason: reason.chars().take(1024).collect(),
     };
-    if storage
-        .advance_region_fence(current.map(|fence| fence.epoch), &next)
-        .await?
+    if async {
+        storage
+            .continuity()?
+            .advance_region_fence(current.map(|fence| fence.epoch), &next)
+            .await
+    }
+    .await?
     {
         Ok(next)
     } else {
@@ -273,23 +281,44 @@ mod tests {
             reason: String::new(),
         };
         assert!(
-            storage
-                .advance_region_fence(Some(1), &racing)
-                .await
-                .unwrap()
+            async {
+                storage
+                    .continuity()?
+                    .advance_region_fence(Some(1), &racing)
+                    .await
+            }
+            .await
+            .unwrap()
         );
         // A second promoter that also read epoch 1 must lose.
         let loser = RegionFence {
             active_region: "us".into(),
             ..racing
         };
-        assert!(!storage.advance_region_fence(Some(1), &loser).await.unwrap());
+        assert!(
+            !async {
+                storage
+                    .continuity()?
+                    .advance_region_fence(Some(1), &loser)
+                    .await
+            }
+            .await
+            .unwrap()
+        );
         // And a non-consecutive epoch is refused outright.
         let skip = RegionFence { epoch: 9, ..loser };
-        assert!(!storage.advance_region_fence(Some(2), &skip).await.unwrap());
+        assert!(
+            !async {
+                storage
+                    .continuity()?
+                    .advance_region_fence(Some(2), &skip)
+                    .await
+            }
+            .await
+            .unwrap()
+        );
         assert_eq!(
-            storage
-                .get_region_fence()
+            async { storage.continuity()?.get_region_fence().await }
                 .await
                 .unwrap()
                 .unwrap()

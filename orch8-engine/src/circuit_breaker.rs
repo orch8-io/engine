@@ -173,9 +173,17 @@ const HALF_OPEN_RETRY_SECS: u64 = 5;
 const PROBE_TIMEOUT: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 
 /// A persistence write for one breaker, ordered by `seq`.
+#[derive(Clone)]
 enum PersistOp {
     Upsert(CircuitBreakerState),
     Delete(TenantId, String),
+}
+
+#[derive(Default)]
+struct WorkerReportProjection {
+    initialized: bool,
+    pending: Option<(PersistOp, u64)>,
+    projected: Option<CircuitBreakerState>,
 }
 
 /// In-memory circuit breaker registry. Each `(tenant, handler)` pair gets its
@@ -197,6 +205,7 @@ pub struct CircuitBreakerRegistry {
     /// upsert-after-delete would otherwise revive a closed breaker on the
     /// next boot).
     persist_applied: DashMap<Key, Arc<tokio::sync::Mutex<u64>>>,
+    worker_reports: DashMap<uuid::Uuid, Arc<tokio::sync::Mutex<WorkerReportProjection>>>,
     default_threshold: u32,
     default_cooldown_secs: u64,
     /// Optional storage backend for persisting `Open` transitions. When `None`
@@ -219,6 +228,7 @@ impl CircuitBreakerRegistry {
             probes: DashMap::new(),
             persist_seq: AtomicU64::new(0),
             persist_applied: DashMap::new(),
+            worker_reports: DashMap::new(),
             default_threshold,
             default_cooldown_secs,
             storage: None,
@@ -447,6 +457,146 @@ impl CircuitBreakerRegistry {
         }
     }
 
+    /// Project one durable worker accounting event into the live aggregate.
+    /// An Open upsert/success delete and its receipt commit together under the
+    /// same ordered persistence mutex as in-process transitions. Closed counts
+    /// retain the registry's existing reset-on-restart contract.
+    #[allow(clippy::too_many_lines)]
+    pub async fn worker_report_event(
+        &self,
+        storage: &dyn StorageBackend,
+        claim: &orch8_storage::worker_report::WorkerReportClaim,
+    ) -> Result<bool, orch8_types::error::StorageError> {
+        use orch8_storage::worker_report::{WorkerBreakerChange, WorkerReportKind};
+        let scope = claim.report.scope();
+        // Failed persistence can retain a pending projection. Stop admitting new
+        // projections at the cap; durable intents remain available for retry.
+        if self.worker_reports.len() >= 50_000 && !self.worker_reports.contains_key(&scope.id) {
+            return Err(orch8_types::error::StorageError::PoolExhausted);
+        }
+        let slot = Arc::clone(
+            self.worker_reports
+                .entry(scope.id)
+                .or_insert_with(|| {
+                    Arc::new(tokio::sync::Mutex::new(WorkerReportProjection::default()))
+                })
+                .value(),
+        );
+        let mut projection = slot.lock().await;
+        if storage.worker_report_accounted(claim).await? {
+            if !storage.worker_report_current(claim).await? {
+                self.refresh_superseded_report(storage, scope, projection.projected.as_ref())
+                    .await?;
+            }
+            self.worker_reports.remove(&scope.id);
+            return Ok(true);
+        }
+        if !storage.worker_report_current(claim).await? {
+            let committed = storage.commit_worker_report_accounting(claim, None).await?;
+            if committed {
+                self.refresh_superseded_report(storage, scope, projection.projected.as_ref())
+                    .await?;
+                self.worker_reports.remove(&scope.id);
+            }
+            return Ok(committed);
+        }
+        if !projection.initialized {
+            let key = Key(scope.tenant.clone(), scope.handler.clone());
+            let mut breaker = self
+                .breakers
+                .entry(key)
+                .or_insert_with(|| self.default_breaker(&scope.tenant, &scope.handler));
+            if scope.kind == WorkerReportKind::Completed {
+                breaker.failure_count = 0;
+                breaker.state = BreakerState::Closed;
+                breaker.opened_at = None;
+                projection.pending = Some((
+                    PersistOp::Delete(scope.tenant.clone(), scope.handler.clone()),
+                    self.next_persist_seq(),
+                ));
+            } else {
+                if breaker.state != BreakerState::Open {
+                    breaker.failure_count = breaker.failure_count.saturating_add(1);
+                    if breaker.failure_count >= breaker.failure_threshold {
+                        breaker.state = BreakerState::Open;
+                        breaker.opened_at = Some(Utc::now());
+                    }
+                }
+                if breaker.state == BreakerState::Open {
+                    projection.pending =
+                        Some((PersistOp::Upsert(breaker.clone()), self.next_persist_seq()));
+                }
+            }
+            projection.projected = Some(breaker.clone());
+            drop(breaker);
+            self.probes
+                .remove(&KeyRef(&scope.tenant, &scope.handler) as &dyn CircuitKey);
+            projection.initialized = true;
+        }
+        let key = Key(scope.tenant.clone(), scope.handler.clone());
+        let persistence = Arc::clone(
+            self.persist_applied
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(0)))
+                .value(),
+        );
+        let mut applied = persistence.lock().await;
+        let pending = projection.pending.clone();
+        let change = pending
+            .as_ref()
+            .filter(|(_, seq)| *seq >= *applied)
+            .map(|(op, _)| match op {
+                PersistOp::Upsert(state) => WorkerBreakerChange::Upsert(state.clone()),
+                PersistOp::Delete(tenant, handler) => WorkerBreakerChange::Delete {
+                    tenant: tenant.clone(),
+                    handler: handler.clone(),
+                },
+            });
+        let committed = storage
+            .commit_worker_report_accounting(claim, change.as_ref())
+            .await?;
+        if committed {
+            if !storage.worker_report_current(claim).await? {
+                self.refresh_superseded_report(storage, scope, projection.projected.as_ref())
+                    .await?;
+            }
+            if let Some((_, seq)) = pending {
+                *applied = (*applied).max(seq);
+            }
+            self.worker_reports.remove(&scope.id);
+        }
+        Ok(committed)
+    }
+
+    async fn refresh_superseded_report(
+        &self,
+        storage: &dyn StorageBackend,
+        scope: &orch8_storage::worker_report::WorkerReportScope,
+        projected: Option<&CircuitBreakerState>,
+    ) -> Result<(), orch8_types::error::StorageError> {
+        let Some(projected) = projected else {
+            return Ok(());
+        };
+        let persisted = storage
+            .list_open_circuit_breakers()
+            .await?
+            .into_iter()
+            .find(|state| state.tenant_id == scope.tenant && state.handler == scope.handler);
+        let query = KeyRef(&scope.tenant, &scope.handler);
+        let query: &dyn CircuitKey = &query;
+        if let Some(mut current) = self.breakers.get_mut(query)
+            && &*current == projected
+        {
+            *current =
+                persisted.unwrap_or_else(|| self.default_breaker(&scope.tenant, &scope.handler));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn forget_worker_report(&self, id: uuid::Uuid) {
+        self.worker_reports.remove(&id);
+    }
+
     /// List all breakers for a given tenant.
     pub fn list_for_tenant(&self, tenant_id: &TenantId) -> Vec<CircuitBreakerState> {
         self.breakers
@@ -580,27 +730,16 @@ impl CircuitBreakerRegistry {
             if *applied > seq {
                 return; // a newer transition for this key already landed
             }
-            *applied = seq;
-            match op {
-                PersistOp::Upsert(state) => {
-                    if let Err(err) = storage.upsert_circuit_breaker(&state).await {
-                        tracing::warn!(
-                            tenant_id = %state.tenant_id,
-                            handler = %state.handler,
-                            error = %err,
-                            "failed to persist circuit breaker open state"
-                        );
-                    }
-                }
+            let result = match op {
+                PersistOp::Upsert(state) => storage.upsert_circuit_breaker(&state).await,
                 PersistOp::Delete(tenant, handler) => {
-                    if let Err(err) = storage.delete_circuit_breaker(&tenant, &handler).await {
-                        tracing::warn!(
-                            tenant_id = %tenant,
-                            handler = %handler,
-                            error = %err,
-                            "failed to delete persisted circuit breaker row"
-                        );
-                    }
+                    storage.delete_circuit_breaker(&tenant, &handler).await
+                }
+            };
+            match result {
+                Ok(()) => *applied = seq,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to persist ordered circuit breaker transition");
                 }
             }
         });

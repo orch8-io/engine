@@ -1,5 +1,7 @@
 use crate::worker_callback::WorkerCallbackBinding;
-use orch8_types::{error::StorageError, ids::TenantId, worker::WorkerClaim};
+use orch8_types::error::StorageError;
+use orch8_types::ids::TenantId;
+use orch8_types::worker::WorkerClaim;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -31,19 +33,6 @@ pub(super) async fn get_for_claim_on(
     row.as_ref().map(parse).transpose()
 }
 
-pub(super) async fn lookup(
-    store: &super::SqliteStorage,
-    tenant: Option<&TenantId>,
-    token: &str,
-) -> Result<Option<WorkerCallbackBinding>, StorageError> {
-    if !crate::worker_callback::valid_token(token) {
-        return Ok(None);
-    }
-    let row = sqlx::query("SELECT * FROM worker_callback_tokens WHERE token=?1 AND (?2 IS NULL OR tenant_id=?2) AND julianday(expires_at)>julianday('now')")
-        .bind(token).bind(tenant.map(TenantId::as_str)).fetch_optional(&store.pool).await?;
-    row.as_ref().map(parse).transpose()
-}
-
 /// Recheck callback authority under the same transaction as the worker outcome.
 pub(super) async fn authorized_on(
     conn: &mut sqlx::SqliteConnection,
@@ -71,7 +60,7 @@ pub(super) async fn authorized_on(
     }
 }
 
-fn parse(row: &sqlx::sqlite::SqliteRow) -> Result<WorkerCallbackBinding, StorageError> {
+pub(super) fn parse(row: &sqlx::sqlite::SqliteRow) -> Result<WorkerCallbackBinding, StorageError> {
     let epoch = u64::try_from(row.try_get::<i64, _>("claim_epoch")?)
         .map_err(|_| StorageError::Constraint("invalid callback claim epoch".into()))?;
     Ok(WorkerCallbackBinding {

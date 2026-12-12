@@ -81,14 +81,18 @@ async fn prepared_transfer(
 ) {
     let (service, storage) = artifact_service().await;
     seed_instance(&storage, INST, "test").await;
-    let artifact = storage
-        .put_artifact(
-            InstanceId::from_uuid(Uuid::parse_str(INST).unwrap()),
-            "application/octet-stream",
-            bytes.to_vec().into(),
-        )
-        .await
-        .unwrap();
+    let artifact = async {
+        storage
+            .resources()?
+            .put_artifact(
+                InstanceId::from_uuid(Uuid::parse_str(INST).unwrap()),
+                "application/octet-stream",
+                bytes.to_vec().into(),
+            )
+            .await
+    }
+    .await
+    .unwrap();
     (service, storage, open_for(&artifact.key))
 }
 
@@ -197,14 +201,18 @@ async fn missing_artifact_of_a_known_instance_is_not_found() {
 async fn cross_tenant_artifact_read_is_not_found() {
     let (service, storage, _own) = prepared_transfer(b"payload").await;
     seed_instance(&storage, FOREIGN_INST, "foreign").await;
-    let foreign_artifact = storage
-        .put_artifact(
-            InstanceId::from_uuid(Uuid::parse_str(FOREIGN_INST).unwrap()),
-            "application/octet-stream",
-            b"foreign-bytes".to_vec().into(),
-        )
-        .await
-        .unwrap();
+    let foreign_artifact = async {
+        storage
+            .resources()?
+            .put_artifact(
+                InstanceId::from_uuid(Uuid::parse_str(FOREIGN_INST).unwrap()),
+                "application/octet-stream",
+                b"foreign-bytes".to_vec().into(),
+            )
+            .await
+    }
+    .await
+    .unwrap();
     let caller = TenantId::unchecked("test");
     let status = service
         .prepare_artifact_transfer(open_for(&foreign_artifact.key), Some(&caller))

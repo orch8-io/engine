@@ -194,11 +194,10 @@ pub async fn fork_instance(
         sequence_id: source.sequence_id,
         tenant_id: source.tenant_id.clone(),
         namespace: source.namespace.clone(),
-        state: InstanceState::Scheduled,
-        // Created un-claimable (no fire time): the claim predicate is
-        // `next_fire_at <= now()`, so the scheduler cannot pick the fork up
-        // until the output copy and injected signals below have landed. The
-        // final transition arms it.
+        // Stage in the state required by the finalization and cleanup CAS.
+        // The scheduler cannot claim a Paused row while outputs/signals are
+        // being copied. Only the guarded Paused -> Scheduled transition arms it.
+        state: InstanceState::Paused,
         next_fire_at: None,
         priority: source.priority,
         timezone: source.timezone.clone(),
@@ -221,8 +220,9 @@ pub async fn fork_instance(
         .create_instance(&fork)
         .await
         .map_err(|e| ApiError::from_storage(e, "instance"))?;
+    orch8_engine::scheduler_wake::notify(&state.storage);
 
-    // The fork row now exists with `next_fire_at: None`. Every step below is
+    // The fork row now exists Paused with `next_fire_at: None`. Every step below is
     // fallible; returning early here would leave an un-claimable zombie, so
     // on any error the fork is first cancelled (best effort) and only then
     // is the error propagated.
@@ -257,12 +257,22 @@ pub async fn fork_instance(
                 .map_err(|e| ApiError::from_storage(e, "signal"))?;
         }
 
-        // Arm the fork: outputs and signals are in place, make it claimable.
-        state
+        // Arm only the still-paused fork; a concurrent cancel wins.
+        if !state
             .storage
-            .update_instance_state(fork.id, InstanceState::Scheduled, Some(Utc::now()))
+            .conditional_update_instance_state(
+                fork.id,
+                InstanceState::Paused,
+                InstanceState::Scheduled,
+                Some(Utc::now()),
+            )
             .await
-            .map_err(|e| ApiError::from_storage(e, "instance"))?;
+            .map_err(|e| ApiError::from_storage(e, "instance"))?
+        {
+            return Err(ApiError::Conflict(
+                "fork changed during finalization".into(),
+            ));
+        }
 
         Ok::<_, ApiError>(copied_rows)
     };
@@ -271,7 +281,12 @@ pub async fn fork_instance(
         Err(e) => {
             if let Err(cleanup) = state
                 .storage
-                .update_instance_state(fork.id, InstanceState::Cancelled, None)
+                .conditional_update_instance_state(
+                    fork.id,
+                    InstanceState::Paused,
+                    InstanceState::Cancelled,
+                    None,
+                )
                 .await
             {
                 tracing::error!(

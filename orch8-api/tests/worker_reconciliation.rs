@@ -116,7 +116,8 @@ orch8_storage::backend_test!(async fn operator_reconciles_a_legacy_completion_wi
     assert_eq!(b.storage.get_instance(task.instance_id).await.unwrap().unwrap().context.data["recovered"],true);
     b.storage.delete_worker_task(task.id).await.unwrap();
     b.storage.update_instance_state(task.instance_id,InstanceState::Completed,None).await.unwrap();
-    assert_eq!(b.storage.purge_terminal_instances(&[task.instance_id]).await.unwrap(),1);
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(b.storage.as_ref()).await;
+    assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[task.instance_id]).await }.await.unwrap(),1);
 
     let response=client.post(&url).header("x-api-key",ROOT).json(&body).send().await.unwrap();
     assert!(response.status().is_success(),"{}",response.text().await.unwrap());
@@ -308,7 +309,7 @@ orch8_storage::backend_test!(async fn revoked_or_unprivileged_approval_cannot_co
     use orch8_types::{api_key::ApiCapability,ids::TenantId};
     use orch8_storage::{worker_claim::WorkerClaimPrincipal,worker_outcome::WorkerCompletion,worker_reconciliation::WorkerReconciliationApproval};
     let task=dispatch_claim(b.storage.as_ref(),None,true).await;let tenant=TenantId::unchecked("reconciliation");let claim=WorkerClaim::new("legacy",task.claim_epoch);
-    let effect=b.storage.get_effect_receipt(&tenant,task.effect_id.unwrap()).await.unwrap().unwrap();
+    let effect=async { b.storage.continuity()?.get_effect_receipt(&tenant,task.effect_id.unwrap()).await }.await.unwrap().unwrap();
     for role in [ApiCapability::Operator,ApiCapability::Worker] {
         let operator=key(b.storage.as_ref(),tenant.as_str(),vec![role]).await;
         if role==ApiCapability::Operator {assert!(b.storage.revoke_api_key(&operator.record.id).await.unwrap());}
@@ -318,7 +319,7 @@ orch8_storage::backend_test!(async fn revoked_or_unprivileged_approval_cannot_co
     }
     assert_eq!(b.storage.get_worker_task(task.id).await.unwrap().unwrap().state,orch8_types::worker::WorkerTaskState::Claimed);
     assert!(b.storage.get_worker_accepted_outcome(Some(&tenant),task.id,&claim).await.unwrap().is_none());
-    assert_eq!(b.storage.get_effect_receipt(&tenant,task.effect_id.unwrap()).await.unwrap().unwrap(),effect);
+    assert_eq!(async { b.storage.continuity()?.get_effect_receipt(&tenant,task.effect_id.unwrap()).await }.await.unwrap().unwrap(),effect);
 });
 
 orch8_storage::backend_test!(async fn reconciliation_insertion_failure_and_codec_floor_preserve_the_original_lease(b) {
@@ -417,12 +418,12 @@ fn effect_plan(
 orch8_storage::backend_test!(async fn explicit_legacy_approval_settles_the_original_unknown_effect_and_recovers_native_result(b) {
     use orch8_types::{continuity::EffectState,ids::TenantId};
     let task=dispatch_claim(b.storage.as_ref(),None,true).await;let tenant=TenantId::unchecked("reconciliation");let claim=WorkerClaim::new("legacy",task.claim_epoch);
-    let mut effect=b.storage.get_effect_receipt(&tenant,task.effect_id.unwrap()).await.unwrap().unwrap();
-    effect.transition(EffectState::Unknown,Utc::now()).unwrap();assert!(b.storage.cas_effect_receipt(&tenant,effect.id,EffectState::Dispatched,&effect).await.unwrap());
+    let mut effect=async { b.storage.continuity()?.get_effect_receipt(&tenant,task.effect_id.unwrap()).await }.await.unwrap().unwrap();
+    effect.transition(EffectState::Unknown,Utc::now()).unwrap();assert!(async { b.storage.continuity()?.cas_effect_receipt(&tenant,effect.id,EffectState::Dispatched,&effect).await }.await.unwrap());
     let server=spawn_test_server_on(b.storage.clone(),Some(ROOT)).await;let mut body=report(&task);body["output"]["provider_receipt_id"]=json!("provider-confirmed-123");
     let response=reqwest::Client::new().post(format!("{}/workers/tasks/{}/reconcile-completion",server.v1_url(),task.id)).header("x-api-key",ROOT).json(&body).send().await.unwrap();
     assert_eq!(response.status(),reqwest::StatusCode::ACCEPTED,"{}",response.text().await.unwrap());
-    let settled=b.storage.get_effect_receipt(&tenant,effect.id).await.unwrap().unwrap();assert_eq!(settled.state,EffectState::Committed);assert_eq!(settled.provider_receipt_id.as_deref(),Some("provider-confirmed-123"));
+    let settled=async { b.storage.continuity()?.get_effect_receipt(&tenant,effect.id).await }.await.unwrap().unwrap();assert_eq!(settled.state,EffectState::Committed);assert_eq!(settled.provider_receipt_id.as_deref(),Some("provider-confirmed-123"));
     assert_eq!(orch8_storage::worker_outcome::integrate_worker_outcome(b.storage.as_ref(),&tenant,task.id,&claim,1_048_576).await.unwrap(),orch8_storage::worker_outcome::WorkerOutcomeApplication::Applied);
     assert_eq!(b.storage.get_instance(task.instance_id).await.unwrap().unwrap().context.data["recovered"],true);
     assert!(b.storage.get_worker_accepted_outcome(Some(&tenant),task.id,&claim).await.unwrap().unwrap().reconciliation.is_some());

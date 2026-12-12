@@ -38,6 +38,9 @@ use async_trait::async_trait;
 #[allow(clippy::wildcard_imports)]
 use crate::*;
 
+#[path = "faulty_flat.rs"]
+mod faulty_flat;
+
 /// Builds the [`StorageError`] an armed rule returns. Called once per
 /// injected fault so each caller gets an owned error.
 pub type ErrorFactory = Arc<dyn Fn(&'static str) -> StorageError + Send + Sync>;
@@ -173,11 +176,11 @@ impl FaultHandle {
     }
 
     /// Start arming a rule for `method`. Panics if `method` is not a
-    /// `StorageBackend` method name.
+    /// backend method name or a nested flat-session hook.
     pub fn on(&self, method: &'static str) -> RuleBuilder<'_> {
         assert!(
             is_known_method(method),
-            "FaultStorage: `{method}` is not a StorageBackend method"
+            "FaultStorage: `{method}` is not a StorageBackend method or flat-session hook"
         );
         RuleBuilder {
             handle: self,
@@ -390,6 +393,10 @@ pub fn clone_storage_error(error: &StorageError) -> StorageError {
             id: id.clone(),
         },
         StorageError::Conflict(m) => StorageError::Conflict(m.clone()),
+        StorageError::InvalidEventCursor => StorageError::InvalidEventCursor,
+        StorageError::ExpiredEventCursor { resume_after } => StorageError::ExpiredEventCursor {
+            resume_after: *resume_after,
+        },
         StorageError::QuotaExceeded(m) => StorageError::QuotaExceeded(m.clone()),
         StorageError::TerminalTarget { entity, id } => StorageError::TerminalTarget {
             entity: entity.clone(),
@@ -458,10 +465,11 @@ impl FaultStorage {
     }
 }
 
-/// `true` iff `method` names a `StorageBackend` (sub-)trait method.
+/// `true` iff `method` names a backend method or a nested flat-session hook.
 #[must_use]
 pub fn is_known_method(method: &str) -> bool {
     ALL_METHODS.iter().any(|methods| methods.contains(&method))
+        || faulty_flat::METHODS.contains(&method)
 }
 
 /// Same TT-muncher shape as `encrypting.rs`'s `passthrough_impl!` (see the
@@ -486,12 +494,26 @@ macro_rules! fault_impl {
         const $list: &[&str] = &[$($names),*];
     };
 
+    // The returned session must keep the same fault policy as its owner.
+    (@munch [$list:ident] [InstanceStore] [$($methods:tt)*] [$($names:expr),*] async fn begin_flat_run(&self) -> $ret:ty ; $($rest:tt)*) => {
+        fault_impl!(@munch [$list] [InstanceStore] [$($methods)* async fn begin_flat_run(&self) -> $ret {
+            self.faults.intercept("begin_flat_run", faulty_flat::begin(self)).await
+        }] [$($names,)* "begin_flat_run"] $($rest)*);
+    };
+
     (@munch [$list:ident] [$trait_name:ident] [$($methods:tt)*] [$($names:expr),*] async fn $name:ident(&self $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty ; $($rest:tt)*) => {
         fault_impl!(@munch [$list] [$trait_name] [$($methods)* async fn $name(&self, $($arg: $ty),*) -> $ret {
             self.faults
-                .intercept(stringify!($name), $trait_name::$name(&*self.inner, $($arg),*))
+                .intercept(stringify!($name), $trait_name::$name(crate::capabilities::domain_target!(&self.inner, $trait_name), $($arg),*))
                 .await
         }] [$($names,)* stringify!($name)] $($rest)*);
+    };
+
+    (@munch [$list:ident] [ResourceStore] [$($methods:tt)*] [$($names:expr),*] fn artifacts_enabled(&self) -> bool ; $($rest:tt)*) => {
+        fault_impl!(@munch [$list] [ResourceStore] [$($methods)* fn artifacts_enabled(&self) -> bool {
+            self.faults.count_sync("artifacts_enabled");
+            self.inner.resources().is_ok_and(ResourceStore::artifacts_enabled)
+        }] [$($names,)* "artifacts_enabled"] $($rest)*);
     };
 
     // Non-async methods (`ResourceStore::artifacts_enabled`) are counted but
@@ -499,7 +521,7 @@ macro_rules! fault_impl {
     (@munch [$list:ident] [$trait_name:ident] [$($methods:tt)*] [$($names:expr),*] fn $name:ident(&self $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty ; $($rest:tt)*) => {
         fault_impl!(@munch [$list] [$trait_name] [$($methods)* fn $name(&self, $($arg: $ty),*) -> $ret {
             self.faults.count_sync(stringify!($name));
-            $trait_name::$name(&*self.inner, $($arg),*)
+            $trait_name::$name(crate::capabilities::domain_target!(&self.inner, $trait_name), $($arg),*)
         }] [$($names,)* stringify!($name)] $($rest)*);
     };
 }
@@ -540,6 +562,29 @@ const ALL_METHODS: &[&[&str]] = &[
     TENANCY_STORE_METHODS,
     PUSH_OUTBOX_STORE_METHODS,
 ];
+
+impl crate::OptionalCapabilities for FaultStorage {
+    fn resources(&self) -> Result<&dyn crate::ResourceStore, StorageError> {
+        self.inner.resources()?;
+        Ok(self)
+    }
+    fn mobile_sync(&self) -> Result<&dyn crate::MobileSyncStore, StorageError> {
+        self.inner.mobile_sync()?;
+        Ok(self)
+    }
+    fn continuity(&self) -> Result<&dyn crate::ContinuityStore, StorageError> {
+        self.inner.continuity()?;
+        Ok(self)
+    }
+    fn invariants(&self) -> Result<&dyn crate::InvariantStore, StorageError> {
+        self.inner.invariants()?;
+        Ok(self)
+    }
+    fn evaluation(&self) -> Result<&dyn crate::EvaluationStore, StorageError> {
+        self.inner.evaluation()?;
+        Ok(self)
+    }
+}
 
 #[cfg(test)]
 #[path = "faulty_tests.rs"]

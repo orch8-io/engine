@@ -1,36 +1,14 @@
 //! Accepted output and hot completion share a transaction; the journal has no hot FK.
-use super::SqliteStorage;
+
 use crate::worker_outcome::WorkerAcceptedOutcome;
-use orch8_types::{
-    error::StorageError,
-    ids::{InstanceId, TenantId},
-    worker::WorkerClaim,
-};
-use sqlx::Row;
+use orch8_types::error::StorageError;
+use orch8_types::ids::InstanceId;
+use orch8_types::ids::TenantId;
+use orch8_types::worker::WorkerClaim;
+use sqlx::Row as _;
+
 use uuid::Uuid;
 
-pub(super) async fn get(
-    store: &SqliteStorage,
-    tenant: Option<&TenantId>,
-    task_id: Uuid,
-    claim: &WorkerClaim,
-) -> Result<Option<WorkerAcceptedOutcome>, StorageError> {
-    let row=sqlx::query("SELECT tenant_id,instance_id,record FROM worker_accepted_outcomes WHERE task_id=?1 AND (?2 IS NULL OR tenant_id=?2)")
-        .bind(task_id.to_string()).bind(tenant.map(TenantId::as_str)).fetch_optional(&store.pool).await?;
-    let Some(row) = row else { return Ok(None) };
-    let outcome = crate::worker_outcome::decode_record(serde_json::from_str(
-        &row.get::<String, _>("record"),
-    )?)?;
-    outcome.validate(
-        &TenantId::unchecked(row.get::<String, _>("tenant_id")),
-        task_id,
-        InstanceId::from_uuid(
-            Uuid::parse_str(&row.get::<String, _>("instance_id"))
-                .map_err(|e| StorageError::Constraint(e.to_string()))?,
-        ),
-    )?;
-    Ok((outcome.claim == *claim).then_some(outcome))
-}
 pub(super) async fn insert_on(
     conn: &mut sqlx::SqliteConnection,
     task_id: Uuid,
@@ -63,6 +41,20 @@ pub(super) async fn insert_on(
     sqlx::query("INSERT INTO worker_accepted_outcomes(task_id,tenant_id,instance_id,record) VALUES(?1,?2,?3,?4)")
         .bind(task_id.to_string()).bind(outcome.tenant_id.as_str()).bind(outcome.instance_id.to_string()).bind(serde_json::to_string(&crate::worker_outcome::encode_record(&outcome)?)?)
         .execute(&mut *conn).await.map_err(crate::worker_reconciliation::insert_error)?;
+    if let Some(report) = &completion.report {
+        let source = super::worker_resolution::capture_on(conn, task_id).await?;
+        report.validate_source(
+            &source.tenant,
+            source.task_id,
+            source.instance,
+            &source.block,
+            &source.handler,
+            claim,
+            source.effect_id,
+            crate::worker_report::WorkerReportKind::Completed,
+        )?;
+        super::worker_reports::insert_on(conn, report).await?;
+    }
     Ok(())
 }
 
@@ -141,17 +133,7 @@ pub(super) async fn settle_on(
     Ok(())
 }
 
-/// All native writes and the application receipt share this transaction.
-pub(super) async fn apply(
-    store: &super::SqliteStorage,
-    integration: &crate::worker_outcome::WorkerOutcomeIntegration,
-) -> Result<crate::worker_outcome::WorkerOutcomeApplication, StorageError> {
-    let mut tx = super::helpers::begin_immediate(&store.pool).await?;
-    let result = apply_on(&mut tx, integration).await;
-    super::finish_transaction(tx, result).await
-}
-
-async fn apply_on(
+pub(super) async fn apply_on(
     conn: &mut sqlx::SqliteConnection,
     integration: &crate::worker_outcome::WorkerOutcomeIntegration,
 ) -> Result<crate::worker_outcome::WorkerOutcomeApplication, StorageError> {
@@ -283,15 +265,7 @@ async fn apply_on(
     Ok(Applied)
 }
 
-pub(super) async fn recovery_page(
-    store: &super::SqliteStorage,
-    limit: u32,
-) -> Result<Vec<crate::worker_outcome::WorkerOutcomeRecovery>, StorageError> {
-    let mut tx = super::helpers::begin_immediate(&store.pool).await?;
-    let result = recovery_page_on(&mut tx, limit).await;
-    super::finish_transaction(tx, result).await
-}
-async fn recovery_page_on(
+pub(super) async fn recovery_page_on(
     conn: &mut sqlx::SqliteConnection,
     limit: u32,
 ) -> Result<Vec<crate::worker_outcome::WorkerOutcomeRecovery>, StorageError> {

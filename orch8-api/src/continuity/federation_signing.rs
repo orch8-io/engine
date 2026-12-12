@@ -107,23 +107,31 @@ pub(crate) async fn sign(
     let crypto = state.continuity_crypto.as_ref().ok_or_else(|| {
         ApiError::Conflict("federation signing is disabled without an Engine signing key".into())
     })?;
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant, continuity)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant, continuity)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     if execution.epoch != body.expected_epoch {
         return Err(ApiError::Conflict(
             "review the current execution epoch".into(),
         ));
     }
-    if state
-        .storage
-        .get_runtime_capability(&tenant, body.destination_runtime_id, Utc::now())
-        .await
-        .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?
-        .is_none_or(|runtime| runtime.draining)
+    if async {
+        state
+            .storage
+            .continuity()?
+            .get_runtime_capability(&tenant, body.destination_runtime_id, Utc::now())
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?
+    .is_none_or(|runtime| runtime.draining)
     {
         return Err(ApiError::Conflict(
             "destination runtime is unavailable or draining".into(),
@@ -150,12 +158,16 @@ pub(crate) async fn sign(
         envelope,
     };
     for _ in 0..8 {
-        let previous = state
-            .storage
-            .get_provenance_head(&tenant, continuity)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "provenance head"))?
-            .map(|entry| entry.entry_sha256);
+        let previous = async {
+            state
+                .storage
+                .continuity()?
+                .get_provenance_head(&tenant, continuity)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "provenance head"))?
+        .map(|entry| entry.entry_sha256);
         let mut provenance = orch8_engine::continuity::build_provenance_entry_with_summary(
             &execution,
             KIND,
@@ -176,11 +188,15 @@ pub(crate) async fn sign(
             provenance,
             federation_signature: evidence.clone(),
         };
-        if state
-            .storage
-            .commit_federation_signature(&record)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "federation signature"))?
+        if async {
+            state
+                .storage
+                .continuity()?
+                .commit_federation_signature(&record)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "federation signature"))?
         {
             return Ok(Json(record));
         }
@@ -201,11 +217,15 @@ async fn stored(
     request_id: Uuid,
 ) -> Result<Option<RecordedFederationSignature>, ApiError> {
     let id = signature_id(tenant, continuity, request_id);
-    let result = state
-        .storage
-        .get_federation_signature(tenant, continuity, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "federation signature"))?;
+    let result = async {
+        state
+            .storage
+            .continuity()?
+            .get_federation_signature(tenant, continuity, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "federation signature"))?;
     if let Some(record) = &result {
         let proof = &record.provenance;
         let signature = &record.federation_signature;

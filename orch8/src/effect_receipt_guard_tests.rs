@@ -47,18 +47,22 @@ async fn scoped_store() -> (Arc<dyn StorageBackend>, InstanceId, ContinuityId) {
         Arc::new(SqliteStorage::in_memory().await.expect("in-memory sqlite"));
     let instance_id = InstanceId::new();
     let continuity_id = ContinuityId::new();
-    storage
-        .create_continuity_execution(&ContinuityExecution {
-            continuity_id,
-            tenant_id: TenantId::unchecked(TENANT),
-            current_instance_id: instance_id,
-            owner_runtime_id: RuntimeId::new(),
-            epoch: ExecutionEpoch::initial(),
-            state: OwnershipState::Owned,
-            updated_at: chrono::Utc::now(),
-        })
-        .await
-        .expect("continuity scope");
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&ContinuityExecution {
+                continuity_id,
+                tenant_id: TenantId::unchecked(TENANT),
+                current_instance_id: instance_id,
+                owner_runtime_id: RuntimeId::new(),
+                epoch: ExecutionEpoch::initial(),
+                state: OwnershipState::Owned,
+                updated_at: chrono::Utc::now(),
+            })
+            .await
+    }
+    .await
+    .expect("continuity scope");
     (storage, instance_id, continuity_id)
 }
 
@@ -119,10 +123,14 @@ async fn live_effect_without_a_dispatched_receipt_is_a_permanent_invariant() {
 async fn live_effect_whose_receipt_is_no_longer_dispatched_is_refused() {
     // An `unknown` receipt (ambiguous outcome) must never be re-dispatched.
     let (storage, instance_id, continuity_id) = scoped_store().await;
-    storage
-        .create_effect_receipt(&receipt(continuity_id, instance_id, EffectState::Unknown))
-        .await
-        .expect("seed receipt");
+    async {
+        storage
+            .continuity()?
+            .create_effect_receipt(&receipt(continuity_id, instance_id, EffectState::Unknown))
+            .await
+    }
+    .await
+    .expect("seed receipt");
 
     let message = permanent_message(EffectContext::load(step(storage, instance_id, false)).await);
 
@@ -133,8 +141,7 @@ async fn live_effect_whose_receipt_is_no_longer_dispatched_is_refused() {
 async fn live_effect_with_a_dispatched_receipt_exposes_its_id_as_the_idempotency_key() {
     let (storage, instance_id, continuity_id) = scoped_store().await;
     let seeded = receipt(continuity_id, instance_id, EffectState::Dispatched);
-    storage
-        .create_effect_receipt(&seeded)
+    async { storage.continuity()?.create_effect_receipt(&seeded).await }
         .await
         .expect("seed receipt");
 

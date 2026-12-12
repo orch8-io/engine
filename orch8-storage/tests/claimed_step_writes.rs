@@ -1,4 +1,5 @@
 //! A stale step cannot append outputs or replace cached/externalized results.
+
 use chrono::Utc;
 use orch8_storage::backend_test;
 use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder};
@@ -47,14 +48,14 @@ backend_test!(async fn step_writes_follow_the_running_claim(b) {
     assert!(b.storage.update_node_state_claimed(instance.id, node.id, NodeState::Running, old).await.unwrap());
     let first_output = output(instance.id, "first");
     assert!(b.storage.save_block_output_claimed(&first_output, old).await.unwrap());
-    assert!(b.storage.set_instance_kv_claimed(instance.id, "_cache:result", &json!("first"), old).await.unwrap());
-    assert!(b.storage.save_externalized_state_claimed(instance.id, "work-result", &json!("first"), old).await.unwrap());
+    assert!(async { b.storage.resources()?.set_instance_kv_claimed(instance.id, "_cache:result", &json!("first"), old).await }.await.unwrap());
+    assert!(async { b.storage.resources()?.save_externalized_state_claimed(instance.id, "work-result", &json!("first"), old).await }.await.unwrap());
     assert!(b.storage.conditional_update_claimed_instance_state(instance.id, old,
         InstanceState::Running, InstanceState::Scheduled, Some(now)).await.unwrap());
     // Cleared/released claims may not write, even before replacement is claimed.
     assert!(!b.storage.save_block_output_claimed(&output(instance.id, "released"), old).await.unwrap());
-    assert!(!b.storage.delete_instance_kv_claimed(instance.id, "_cache:result", old).await.unwrap());
-    assert_eq!(b.storage.get_instance_kv(instance.id, "_cache:result").await.unwrap(), Some(json!("first")));
+    assert!(!async { b.storage.resources()?.delete_instance_kv_claimed(instance.id, "_cache:result", old).await }.await.unwrap());
+    assert_eq!(async { b.storage.resources()?.get_instance_kv(instance.id, "_cache:result").await }.await.unwrap(), Some(json!("first")));
 
     let second = b.storage.claim_due_instances(now, 1, 0).await.unwrap().pop().unwrap();
     let current = second.updated_at;
@@ -76,30 +77,30 @@ backend_test!(async fn step_writes_follow_the_running_claim(b) {
     assert_ne!(old, current);
     let replacement = output(instance.id, "replacement");
     assert!(b.storage.save_block_output_claimed(&replacement, current).await.unwrap());
-    assert!(b.storage.set_instance_kv_claimed(instance.id, "_cache:result", &json!("replacement"), current).await.unwrap());
-    assert!(b.storage.save_externalized_state_claimed(instance.id, "work-result", &json!("replacement"), current).await.unwrap());
+    assert!(async { b.storage.resources()?.set_instance_kv_claimed(instance.id, "_cache:result", &json!("replacement"), current).await }.await.unwrap());
+    assert!(async { b.storage.resources()?.save_externalized_state_claimed(instance.id, "work-result", &json!("replacement"), current).await }.await.unwrap());
     assert!(!b.storage.save_block_output_claimed(&output(instance.id, "stale"), old).await.unwrap());
-    assert!(!b.storage.set_instance_kv_claimed(instance.id, "_cache:result", &json!("stale"), old).await.unwrap());
-    assert!(!b.storage.delete_instance_kv_claimed(instance.id, "_cache:result", old).await.unwrap());
-    assert!(!b.storage.save_externalized_state_claimed(instance.id, "work-result", &json!("stale"), old).await.unwrap());
+    assert!(!async { b.storage.resources()?.set_instance_kv_claimed(instance.id, "_cache:result", &json!("stale"), old).await }.await.unwrap());
+    assert!(!async { b.storage.resources()?.delete_instance_kv_claimed(instance.id, "_cache:result", old).await }.await.unwrap());
+    assert!(!async { b.storage.resources()?.save_externalized_state_claimed(instance.id, "work-result", &json!("stale"), old).await }.await.unwrap());
     assert_eq!(b.storage.get_block_output(instance.id, &BlockId::new("work")).await.unwrap().unwrap().output, replacement.output);
-    assert_eq!(b.storage.get_instance_kv(instance.id, "_cache:result").await.unwrap(), Some(json!("replacement")));
-    assert_eq!(b.storage.get_externalized_state(instance.id, "work-result").await.unwrap(), Some(json!("replacement")));
+    assert_eq!(async { b.storage.resources()?.get_instance_kv(instance.id, "_cache:result").await }.await.unwrap(), Some(json!("replacement")));
+    assert_eq!(async { b.storage.resources()?.get_externalized_state(instance.id, "work-result").await }.await.unwrap(), Some(json!("replacement")));
     // A failed insert releases its ownership lock and leaves earlier data intact.
     assert!(b.storage.save_block_output_claimed(&replacement, current).await.is_err());
-    assert!(b.storage.set_instance_kv_claimed(instance.id, "after-error", &json!(true), current).await.unwrap());
+    assert!(async { b.storage.resources()?.set_instance_kv_claimed(instance.id, "after-error", &json!(true), current).await }.await.unwrap());
     assert_eq!(b.storage.get_all_outputs(instance.id).await.unwrap().len(), 2);
-    assert!(b.storage.set_instance_kv_claimed(instance.id, "delete-me", &json!(true), current).await.unwrap());
-    assert!(b.storage.delete_instance_kv_claimed(instance.id, "delete-me", current).await.unwrap());
-    assert_eq!(b.storage.get_instance_kv(instance.id, "delete-me").await.unwrap(), None);
-    assert!(b.storage.delete_instance_kv_claimed(instance.id, "delete-me", current).await.unwrap());
+    assert!(async { b.storage.resources()?.set_instance_kv_claimed(instance.id, "delete-me", &json!(true), current).await }.await.unwrap());
+    assert!(async { b.storage.resources()?.delete_instance_kv_claimed(instance.id, "delete-me", current).await }.await.unwrap());
+    assert_eq!(async { b.storage.resources()?.get_instance_kv(instance.id, "delete-me").await }.await.unwrap(), None);
+    assert!(async { b.storage.resources()?.delete_instance_kv_claimed(instance.id, "delete-me", current).await }.await.unwrap());
     for state in [InstanceState::Paused, InstanceState::Completed] {
         // Administrative state changes do not grant an executing step a lease.
         b.storage.update_instance_state(instance.id, state, None).await.unwrap();
         assert!(!b.storage.update_node_state_claimed(instance.id, node.id, NodeState::Failed, current).await.unwrap());
         assert!(!b.storage.save_block_output_claimed(&output(instance.id, "terminal"), current).await.unwrap());
-        assert!(!b.storage.set_instance_kv_claimed(instance.id, "_cache:result", &json!("terminal"), current).await.unwrap());
-        assert!(!b.storage.delete_instance_kv_claimed(instance.id, "_cache:result", current).await.unwrap());
-        assert!(!b.storage.save_externalized_state_claimed(instance.id, "work-result", &json!("terminal"), current).await.unwrap());
+        assert!(!async { b.storage.resources()?.set_instance_kv_claimed(instance.id, "_cache:result", &json!("terminal"), current).await }.await.unwrap());
+        assert!(!async { b.storage.resources()?.delete_instance_kv_claimed(instance.id, "_cache:result", current).await }.await.unwrap());
+        assert!(!async { b.storage.resources()?.save_externalized_state_claimed(instance.id, "work-result", &json!("terminal"), current).await }.await.unwrap());
     }
 });

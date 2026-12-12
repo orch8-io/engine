@@ -88,9 +88,13 @@ pub async fn install_namespace_policy(
     validate_target_namespace(namespace).map_err(StorageError::Unsupported)?;
     policy.validate().map_err(StorageError::Unsupported)?;
     let value = serde_json::to_value(policy)?;
-    storage
-        .set_shared_knowledge(tenant_id.as_str(), POLICY_NAMESPACE, namespace, &value)
-        .await
+    async {
+        storage
+            .resources()?
+            .set_shared_knowledge(tenant_id.as_str(), POLICY_NAMESPACE, namespace, &value)
+            .await
+    }
+    .await
 }
 
 pub(crate) async fn load_namespace_policy(
@@ -98,9 +102,13 @@ pub(crate) async fn load_namespace_policy(
     tenant_id: &TenantId,
     namespace: &str,
 ) -> Result<Option<MemoryNamespacePolicy>, StorageError> {
-    let value = storage
-        .get_shared_knowledge(tenant_id.as_str(), POLICY_NAMESPACE, namespace)
-        .await?;
+    let value = async {
+        storage
+            .resources()?
+            .get_shared_knowledge(tenant_id.as_str(), POLICY_NAMESPACE, namespace)
+            .await
+    }
+    .await?;
     value
         .map(|value| {
             let policy: MemoryNamespacePolicy = serde_json::from_value(value)?;
@@ -143,7 +151,8 @@ pub(crate) fn validate_residency(residency: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch8_storage::ResourceStore;
+    use orch8_storage::OptionalCapabilities as _;
+
     use orch8_storage::sqlite::SqliteStorage;
     use serde_json::json;
 
@@ -417,11 +426,15 @@ mod tests {
             assert!(message.contains(needle), "{case}: {message}");
         }
         assert!(
-            storage
-                .get_shared_knowledge(tenant.as_str(), POLICY_NAMESPACE, "support")
-                .await
-                .unwrap()
-                .is_none(),
+            async {
+                storage
+                    .resources()?
+                    .get_shared_knowledge(tenant.as_str(), POLICY_NAMESPACE, "support")
+                    .await
+            }
+            .await
+            .unwrap()
+            .is_none(),
             "a rejected install must not persist anything"
         );
     }
@@ -453,10 +466,14 @@ mod tests {
         let tenant = TenantId::unchecked("tenant-a");
         let mut value = serde_json::to_value(valid_policy()).unwrap();
         value["policy_version"] = json!(0);
-        storage
-            .set_shared_knowledge(tenant.as_str(), POLICY_NAMESPACE, "support", &value)
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .set_shared_knowledge(tenant.as_str(), POLICY_NAMESPACE, "support", &value)
+                .await
+        }
+        .await
+        .unwrap();
 
         let error = load_namespace_policy(&storage, &tenant, "support")
             .await
@@ -472,15 +489,19 @@ mod tests {
     async fn load_of_a_corrupted_policy_document_is_a_serialization_error() {
         let storage = SqliteStorage::in_memory().await.unwrap();
         let tenant = TenantId::unchecked("tenant-a");
-        storage
-            .set_shared_knowledge(
-                tenant.as_str(),
-                POLICY_NAMESPACE,
-                "support",
-                &json!({"bogus": true}),
-            )
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .set_shared_knowledge(
+                    tenant.as_str(),
+                    POLICY_NAMESPACE,
+                    "support",
+                    &json!({"bogus": true}),
+                )
+                .await
+        }
+        .await
+        .unwrap();
 
         let error = load_namespace_policy(&storage, &tenant, "support")
             .await

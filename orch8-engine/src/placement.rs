@@ -369,20 +369,30 @@ pub async fn candidate_runtimes(
     let mut seen: BTreeSet<RuntimeId> = BTreeSet::new();
     for id in requirements.runtime_id.iter().chain(extra.iter()) {
         if seen.insert(*id)
-            && let Some(found) = storage.get_runtime_capability(tenant_id, *id, now).await?
+            && let Some(found) = async {
+                storage
+                    .continuity()?
+                    .get_runtime_capability(tenant_id, *id, now)
+                    .await
+            }
+            .await?
         {
             out.push(found);
         }
     }
     if requirements.runtime_id.is_none() {
-        let listed = storage
-            .list_runtime_capabilities_by_kind(
-                tenant_id,
-                now,
-                &requirements.runtime_kinds,
-                u32::try_from(MAX_CANDIDATES).unwrap_or(u32::MAX),
-            )
-            .await?;
+        let listed = async {
+            storage
+                .continuity()?
+                .list_runtime_capabilities_by_kind(
+                    tenant_id,
+                    now,
+                    &requirements.runtime_kinds,
+                    u32::try_from(MAX_CANDIDATES).unwrap_or(u32::MAX),
+                )
+                .await
+        }
+        .await?;
         let mut listed: Vec<_> = listed
             .into_iter()
             .filter(|runtime| seen.insert(runtime.runtime_id))

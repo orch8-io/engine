@@ -509,14 +509,18 @@ pub async fn backlog_snapshot(
         if !runtimes.contains_key(&row.tenant_id) {
             // Per-kind cap: a large phone fleet must not hide the cloud /
             // desktop runtimes that actually satisfy server-side placements.
-            let live = storage
-                .list_runtime_capabilities_by_kind(
-                    &TenantId::unchecked(row.tenant_id.clone()),
-                    now,
-                    &[],
-                    1_000,
-                )
-                .await?;
+            let live = async {
+                storage
+                    .continuity()?
+                    .list_runtime_capabilities_by_kind(
+                        &TenantId::unchecked(row.tenant_id.clone()),
+                        now,
+                        &[],
+                        1_000,
+                    )
+                    .await
+            }
+            .await?;
             runtimes.insert(row.tenant_id.clone(), live);
         }
         let satisfied = runtimes[&row.tenant_id].iter().any(|candidate| {

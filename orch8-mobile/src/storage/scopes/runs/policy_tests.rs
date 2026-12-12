@@ -81,10 +81,14 @@ async fn native_builtin_override_and_pure_builtin_keep_separate_scoped_effect_po
                 serde_json::json!({})
             }
         );
-        let continuity = backend
-            .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
-            .await
-            .unwrap();
+        let continuity = async {
+            backend
+                .continuity()?
+                .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(
             continuity.is_some(),
             native,
@@ -153,11 +157,15 @@ async fn scoped_lookup_never_inherits_ambient_native_or_disabled_builtin() {
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(
-        backend
-            .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            backend
+                .continuity()?
+                .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
     hub.shutdown();
     assert!(matches!(
@@ -222,15 +230,23 @@ async fn selection_does_not_pin_foreign_reference_during_effect_preparation() {
         Err(orch8_engine::error::EngineError::ClaimLost { .. })
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let ledger = backend
-        .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let receipts = backend
-        .list_effect_receipts(&ctx.tenant_id, ledger.continuity_id, 10)
-        .await
-        .unwrap();
+    let ledger = async {
+        backend
+            .continuity()?
+            .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
+    let receipts = async {
+        backend
+            .continuity()?
+            .list_effect_receipts(&ctx.tenant_id, ledger.continuity_id, 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(receipts.len(), 1);
     assert_eq!(
         receipts[0].state,
@@ -268,11 +284,15 @@ async fn pure_selection_cannot_switch_to_native_after_policy_resolution() {
     assert_eq!(run.await.unwrap().unwrap().output, serde_json::json!({}));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(
-        backend
-            .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            backend
+                .continuity()?
+                .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
     for receipt in hub.close() {
         receipt.await.unwrap();
@@ -323,11 +343,13 @@ fn production_registry_keeps_scoped_selection_through_legacy_registration_and_bu
         assert!(
             engine
                 .runtime
-                .block_on(
+                .block_on(async {
                     engine
                         .storage
+                        .continuity()?
                         .get_continuity_execution_by_instance(&ctx.tenant_id, ctx.instance_id)
-                )
+                        .await
+                })
                 .unwrap()
                 .is_none()
         );

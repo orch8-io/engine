@@ -521,6 +521,61 @@ mod tests {
         drop(held);
     }
 
+    #[tokio::test]
+    #[serial_test::serial(push_pool)]
+    async fn blackholed_tenant_is_isolated_and_cancellation_releases_both_permits() {
+        let storage: Arc<dyn StorageBackend> = Arc::new(SqliteStorage::in_memory().await.unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/push", listener.local_addr().unwrap());
+        crate::handlers::builtin::mark_url_safe_for_test(&url).await;
+        let now = chrono::Utc::now();
+        for tenant in ["blackhole", "isolated"] {
+            storage
+                .upsert_queue_dispatch(&QueueDispatchConfig {
+                    tenant_id: tenant.into(),
+                    queue_name: "q1".into(),
+                    mode: DispatchMode::Push,
+                    push_url: Some(url.clone()),
+                    secret: None,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+        }
+        let cancel = CancellationToken::new();
+        let mut sockets = Vec::new();
+        for _ in 0..MAX_IN_FLIGHT_PUSHES_PER_TENANT {
+            maybe_push_task(storage.as_ref(), "blackhole", &mk_task(Some("q1")), &cancel).await;
+            // Keep the peer open without responding to black-hole the request.
+            sockets.push(
+                tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let tenant = push_pool().tenant_semaphore("blackhole");
+        assert_eq!(tenant.available_permits(), 0);
+        maybe_push_task(storage.as_ref(), "isolated", &mk_task(Some("q1")), &cancel).await;
+        sockets.push(
+            tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tenant.available_permits() != MAX_IN_FLIGHT_PUSHES_PER_TENANT
+                || push_pool().permits.available_permits() != MAX_IN_FLIGHT_PUSHES
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn idle_tenant_entries_are_pruned_past_the_threshold() {
         let pool = PushPool {

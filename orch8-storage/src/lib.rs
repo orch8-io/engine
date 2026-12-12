@@ -1,3 +1,9 @@
+pub mod capabilities;
+pub mod ownership_parking;
+pub use capabilities::{
+    ContinuityStore, CoreStorage, EvaluationStore, InvariantStore, MobileSyncStore,
+    OptionalCapabilities, ResourceStore,
+};
 mod capsule_activation;
 pub mod capsule_export;
 mod child_adoption;
@@ -19,6 +25,7 @@ pub mod worker_inventory;
 pub mod worker_invocation;
 pub mod worker_outcome;
 pub mod worker_reconciliation;
+pub mod worker_report;
 pub mod worker_resolution;
 pub mod worker_resolution_application;
 pub use compensation_start::CompensationStart;
@@ -44,17 +51,22 @@ pub mod conformance;
 pub mod encrypting;
 pub mod externalizing;
 pub mod fencing;
+pub mod flat_step;
+mod instance_tx;
 pub mod lifecycle;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 mod push_outbox_state;
+pub mod release_activation;
 pub mod release_inventory;
 pub mod restore;
+pub mod scheduler_wake;
 pub mod sqlite;
 pub mod telemetry_validation;
 pub mod tenancy;
 #[cfg(feature = "postgres")]
 pub mod tenant_partition;
+pub mod terminal_externalized;
 pub mod workbench;
 // Test-only infrastructure (fault injection, fixtures, backend matrix).
 #[cfg(any(test, feature = "test-util"))]
@@ -105,7 +117,7 @@ use orch8_types::worker::{WorkerClaim, WorkerTask, WorkerTaskAttemptEvent};
 pub const CRON_CLAIM_LEASE_SECS: i64 = 300;
 
 /// Latest durable schema migration compiled into this release.
-pub const STORAGE_SCHEMA_VERSION: u32 = 173;
+pub const STORAGE_SCHEMA_VERSION: u32 = 185;
 
 /// Keep interrupted migration uploads bounded per tenant, including encrypted framing.
 const MAX_MIGRATION_STAGING_BYTES: i64 = 512 * 1024 * 1024;
@@ -545,6 +557,195 @@ pub struct LifecycleTransition<'a> {
 #[allow(clippy::too_many_arguments)]
 #[async_trait]
 pub trait InstanceStore: Send + Sync + 'static {
+    /// Optional fused execution for trusted storage-free local handlers. The
+    /// returned connection lease must never wrap arbitrary user code or nested
+    /// storage operations. Other backends retain the ordinary fenced path.
+    async fn begin_flat_run(
+        &self,
+    ) -> Result<Option<Box<dyn crate::flat_step::FlatRun>>, StorageError> {
+        Ok(None)
+    }
+
+    /// Persisted compatibility gate; no sequential implementation can emulate it.
+    async fn require_release_activation(&self) -> Result<(), StorageError> {
+        Err(StorageError::Unsupported("release activation".into()))
+    }
+    /// Maintenance-only, permanent cutover after old writers are drained/fenced.
+    async fn activate_release(&self) -> Result<(), StorageError> {
+        Err(StorageError::Unsupported("release activation".into()))
+    }
+
+    /// Read the latest generation of one typed human-input gate, tenant scoped.
+    async fn get_current_await(
+        &self,
+        _tenant: &TenantId,
+        _instance: InstanceId,
+        _block: &BlockId,
+    ) -> Result<Option<orch8_types::await_record::AwaitRecord>, StorageError> {
+        Err(StorageError::Unsupported("durable awaits".into()))
+    }
+
+    /// Nearest future indexed waiting deadline. Optional wake optimization;
+    /// overdue work stays under the normal bounded claim/sweep path.
+    async fn next_scheduler_deadline(
+        &self,
+        _now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, StorageError> {
+        Ok(None)
+    }
+
+    /// Subscribe to optional backend commit hints. Unsupported backends use polling.
+    async fn subscribe_scheduler_wakes(
+        &self,
+    ) -> Result<Option<Box<dyn crate::scheduler_wake::SchedulerWakeSubscription>>, StorageError>
+    {
+        Ok(None)
+    }
+
+    /// Atomically apply a tenant-scoped command, with stable replay identity.
+    async fn apply_instance_tx(
+        &self,
+        command: &orch8_types::instance_tx::InstanceTx,
+    ) -> Result<orch8_types::instance_tx::InstanceTxResult, StorageError> {
+        let fingerprint = crate::instance_tx::fingerprint(command)?;
+        self.apply_encoded_instance_tx(command, &fingerprint).await
+    }
+
+    /// Decorator boundary: fingerprint is measured before randomized encryption.
+    #[doc(hidden)]
+    async fn apply_encoded_instance_tx(
+        &self,
+        _command: &orch8_types::instance_tx::InstanceTx,
+        _fingerprint: &str,
+    ) -> Result<orch8_types::instance_tx::InstanceTxResult, StorageError> {
+        Err(StorageError::Unsupported(
+            "atomic instance transactions".into(),
+        ))
+    }
+
+    /// Earliest retry/lease boundary for unfinished terminal policies or worker
+    /// reports. Completed/ambiguous policies are excluded; blocked cleanup
+    /// inherits the unfinished compensation policy's boundary.
+    async fn next_recoverable_work_at(
+        &self,
+        _now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, StorageError> {
+        Err(StorageError::Unsupported(
+            "durable recovery activity".into(),
+        ))
+    }
+
+    async fn claim_terminal_intents(
+        &self,
+        _now: DateTime<Utc>,
+        _lease_until: DateTime<Utc>,
+        _limit: u32,
+    ) -> Result<Vec<orch8_types::terminal::TerminalClaim>, StorageError> {
+        Err(StorageError::Unsupported(
+            "durable terminal policies".into(),
+        ))
+    }
+    /// Read only the requested immutable generation evidence. Values remain
+    /// encoded/sealed; encryption decorators open them after decrypting refs.
+    async fn load_encoded_terminal_payloads(
+        &self,
+        _claim: &orch8_types::terminal::TerminalClaim,
+        _ref_keys: &[String],
+    ) -> Result<Vec<orch8_types::terminal::TerminalExternalizedPayload>, StorageError> {
+        Err(StorageError::Unsupported(
+            "frozen terminal payload evidence".into(),
+        ))
+    }
+    /// Reconcile an unusable exact lease: obsolete physical generations become
+    /// ambiguous; temporary local authority loss receives a bounded retry.
+    async fn reconcile_terminal_claim(
+        &self,
+        _claim: &orch8_types::terminal::TerminalClaim,
+        _retry_at: DateTime<Utc>,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported(
+            "terminal claim reconciliation".into(),
+        ))
+    }
+    async fn terminal_claim_is_current(
+        &self,
+        _claim: &orch8_types::terminal::TerminalClaim,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported(
+            "terminal policy lease validation".into(),
+        ))
+    }
+    async fn begin_terminal_dispatch(
+        &self,
+        _claim: &orch8_types::terminal::TerminalClaim,
+        _step: &str,
+    ) -> Result<orch8_types::terminal::TerminalDispatch, StorageError> {
+        Err(StorageError::Unsupported(
+            "terminal dispatch receipts".into(),
+        ))
+    }
+    async fn complete_terminal_dispatch(
+        &self,
+        _claim: &orch8_types::terminal::TerminalClaim,
+        _step: &str,
+        _output: Option<&orch8_types::output::BlockOutput>,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported(
+            "terminal dispatch receipts".into(),
+        ))
+    }
+    async fn enqueue_terminal_webhooks(
+        &self,
+        _claim: &orch8_types::terminal::TerminalClaim,
+        _entries: &[orch8_types::webhook_outbox::WebhookOutboxEntry],
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported("terminal webhook policy".into()))
+    }
+    async fn settle_terminal_intent(
+        &self,
+        _claim: &orch8_types::terminal::TerminalClaim,
+        _ambiguous: bool,
+        _retry_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported(
+            "terminal policy acknowledgement".into(),
+        ))
+    }
+
+    /// Bounded indexed due-time selection. Cursor order is (deadline, instance ID).
+    async fn list_due_waiting_deadlines(
+        &self,
+        _now: DateTime<Utc>,
+        _after: Option<&orch8_types::deadline::DeadlineCursor>,
+        _limit: u32,
+    ) -> Result<Vec<orch8_types::deadline::DueDeadline>, StorageError> {
+        Err(StorageError::Unsupported(
+            "indexed instance deadlines".into(),
+        ))
+    }
+
+    /// Guarded mixed-writer reconciliation. Normal writers register in `InstanceTx`.
+    async fn replace_waiting_deadlines(
+        &self,
+        _id: InstanceId,
+        _tenant: &TenantId,
+        _expected_updated_at: DateTime<Utc>,
+        _registrations: &[orch8_types::deadline::DeadlineRegistration],
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported(
+            "instance deadline projection".into(),
+        ))
+    }
+
+    async fn list_instance_events(
+        &self,
+        _tenant: &TenantId,
+        _id: InstanceId,
+        _after: u64,
+        _limit: u32,
+    ) -> Result<Vec<orch8_types::instance_tx::InstanceEvent>, StorageError> {
+        Err(StorageError::Unsupported("instance events".into()))
+    }
     async fn create_instance(&self, instance: &TaskInstance) -> Result<(), StorageError>;
 
     /// Insert a child while atomically holding its parent's original running claim.
@@ -676,9 +877,8 @@ pub trait InstanceStore: Send + Sync + 'static {
     ///
     /// When `threshold_bytes == 0` this degenerates to [`Self::create_instance`].
     ///
-    /// The default impl is non-atomic (save refs, then insert instance) so
-    /// in-memory/test backends keep compiling. Production backends override
-    /// with a single transaction.
+    /// Backends must override this operation atomically when payloads are
+    /// externalized. The default rejects payload writes before mutation.
     async fn create_instance_externalized(
         &self,
         instance: &TaskInstance,
@@ -692,8 +892,9 @@ pub trait InstanceStore: Send + Sync + 'static {
             threshold_bytes,
         );
         if !refs.is_empty() {
-            self.batch_save_externalized_state(instance.id, &refs)
-                .await?;
+            return Err(StorageError::Unsupported(
+                "atomic externalized instance creation".into(),
+            ));
         }
         self.create_instance(&inst_clone).await
     }
@@ -719,7 +920,9 @@ pub trait InstanceStore: Send + Sync + 'static {
                 threshold_bytes,
             );
             if !refs.is_empty() {
-                self.batch_save_externalized_state(inst.id, &refs).await?;
+                return Err(StorageError::Unsupported(
+                    "atomic externalized instance batch creation".into(),
+                ));
             }
             clones.push(c);
         }
@@ -1041,6 +1244,21 @@ pub trait InstanceStore: Send + Sync + 'static {
         self.update_instance_context(id, &inst.context).await
     }
 
+    /// Atomically increment only the step counter under this tenant's original
+    /// running claim and native continuity authority. `None` means authority
+    /// was lost; implementations must not emulate this with a read/write pair.
+    async fn increment_total_steps_claimed(
+        &self,
+        tenant_id: &TenantId,
+        id: InstanceId,
+        claim_token: DateTime<Utc>,
+    ) -> Result<Option<u32>, StorageError> {
+        let _ = (tenant_id, id, claim_token);
+        Err(StorageError::Unsupported(
+            "atomic claimed step counter".into(),
+        ))
+    }
+
     /// Atomically increment `context.runtime.total_steps_executed` and return
     /// the new value.
     ///
@@ -1048,18 +1266,11 @@ pub trait InstanceStore: Send + Sync + 'static {
     /// per completed step, and — critically — touches only the counter path, so
     /// concurrent `context.data` mutations made *during* step execution (e.g.
     /// `merge_context_data`) are not clobbered. Returns `0` when the instance no
-    /// longer exists. The default is a read-modify-write fallback for in-memory
-    /// / test backends; SQL backends override it with a single targeted
-    /// `json_set` / `jsonb_set` UPDATE.
+    /// longer exists. Backends must supply an atomic implementation; the
+    /// default rejects the operation before any mutation.
     async fn increment_total_steps(&self, id: InstanceId) -> Result<u32, StorageError> {
-        let Some(mut inst) = self.get_instance(id).await? else {
-            return Ok(0);
-        };
-        inst.context.runtime.total_steps_executed =
-            inst.context.runtime.total_steps_executed.saturating_add(1);
-        let new_total = inst.context.runtime.total_steps_executed;
-        self.update_instance_context(id, &inst.context).await?;
-        Ok(new_total)
+        let _ = id;
+        Err(StorageError::Unsupported("atomic step counter".into()))
     }
 
     /// Persist `context` with top-level `data` fields >= `threshold_bytes`
@@ -1074,9 +1285,8 @@ pub trait InstanceStore: Send + Sync + 'static {
     /// [`crate::externalizing`] semantics under the configured
     /// `ExternalizationMode`.
     ///
-    /// The default impl is non-atomic (save refs, then update context) to
-    /// keep test/memory backends compiling. Production backends
-    /// (Postgres/SQLite) override this with a single transaction.
+    /// Backends must override this operation atomically when payloads are
+    /// externalized. The default rejects payload writes before mutation.
     async fn update_instance_context_externalized(
         &self,
         id: InstanceId,
@@ -1090,7 +1300,9 @@ pub trait InstanceStore: Send + Sync + 'static {
             threshold_bytes,
         );
         if !refs.is_empty() {
-            self.batch_save_externalized_state(id, &refs).await?;
+            return Err(StorageError::Unsupported(
+                "atomic externalized context update".into(),
+            ));
         }
         self.update_instance_context(id, &ctx_clone).await
     }
@@ -1463,15 +1675,10 @@ pub trait InstanceStore: Send + Sync + 'static {
         limit: u32,
     ) -> Result<u64, StorageError>;
 
-    // The following methods are needed by the default impls above.
-    // They are defined in ResourceStore but must be available here for the
-    // default externalization logic. We use a helper method that sub-trait
-    // impls provide.
-
-    /// Save multiple externalized state entries. Required for default
-    /// `create_instance_externalized` / `update_instance_context_externalized`.
+    /// Atomically save multiple externalized state entries through the core
+    /// persistence contract, independently of optional resource access.
     /// Implementors that also implement `ResourceStore` should delegate to
-    /// the same underlying implementation.
+    /// the same underlying atomic implementation.
     async fn batch_save_externalized_state(
         &self,
         instance_id: InstanceId,
@@ -2489,6 +2696,78 @@ pub trait WorkerStore: Send + Sync + 'static {
             &crate::worker_outcome::WorkerCompletion::new(output.clone()),
         )
         .await
+    }
+
+    /// Atomic report-aware acceptance. Custom backends must explicitly implement
+    /// the report transaction; a legacy acceptance cannot silently drop logs.
+    async fn accept_reported_worker_completion(
+        &self,
+        _task_id: Uuid,
+        _claim: &WorkerClaim,
+        _completion: &crate::worker_outcome::WorkerCompletion,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported(
+            "atomic worker report acceptance".into(),
+        ))
+    }
+    async fn resolve_reported_worker_task(
+        &self,
+        _resolution: &orch8_types::worker::WorkerTaskResolution,
+        _evidence: &crate::worker_resolution::WorkerResolutionEvidence,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported(
+            "atomic worker report resolution".into(),
+        ))
+    }
+    async fn claim_worker_reports(
+        &self,
+        _now: DateTime<Utc>,
+        _lease_until: DateTime<Utc>,
+        _task: Option<Uuid>,
+        _limit: u32,
+    ) -> Result<Vec<crate::worker_report::WorkerReportClaim>, StorageError> {
+        Err(StorageError::Unsupported("worker report recovery".into()))
+    }
+    async fn apply_worker_report(
+        &self,
+        _application: &crate::worker_report::WorkerReportApplication,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported(
+            "atomic worker report application".into(),
+        ))
+    }
+    async fn worker_report_current(
+        &self,
+        _claim: &crate::worker_report::WorkerReportClaim,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported(
+            "worker report durable ordering".into(),
+        ))
+    }
+    async fn worker_report_accounted(
+        &self,
+        _claim: &crate::worker_report::WorkerReportClaim,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported(
+            "worker report accounting receipt".into(),
+        ))
+    }
+    async fn commit_worker_report_accounting(
+        &self,
+        _claim: &crate::worker_report::WorkerReportClaim,
+        _change: Option<&crate::worker_report::WorkerBreakerChange>,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported(
+            "atomic worker report accounting".into(),
+        ))
+    }
+    async fn ack_worker_report(
+        &self,
+        _claim: &crate::worker_report::WorkerReportClaim,
+    ) -> Result<bool, StorageError> {
+        Err(StorageError::Unsupported(
+            "worker report acknowledgement".into(),
+        ))
     }
 
     /// Atomically accept the result, settle its admitted effect and append attempt evidence.
@@ -4265,614 +4544,6 @@ pub trait TelemetryStore: Send + Sync + 'static {
 // Sub-trait 10: ResourceStore
 // ============================================================================
 
-#[async_trait]
-pub trait ResourceStore: Send + Sync + 'static {
-    // === Instance KV State ===
-    //
-    // Per-instance key-value store for workflow state that persists across
-    // ticks. Used by `set_state` / `get_state` / `delete_state` built-in
-    // handlers and the `state.*` template root variable.
-
-    /// Read persisted instance keys in stable order, including their expiration metadata.
-    async fn list_instance_kv_page(
-        &self,
-        _instance: InstanceId,
-        _after: Option<&str>,
-        _limit: u32,
-    ) -> Result<Vec<crate::restore::InstanceKvEntry>, StorageError> {
-        Err(StorageError::Unsupported("instance KV history".into()))
-    }
-
-    /// Administrative KV write with an absolute expiration time.
-    async fn set_instance_kv_expiring(
-        &self,
-        _instance: InstanceId,
-        _key: &str,
-        _value: &serde_json::Value,
-        _expires_at: DateTime<Utc>,
-    ) -> Result<(), StorageError> {
-        Err(StorageError::Unsupported(
-            "expiring instance KV state".into(),
-        ))
-    }
-
-    async fn set_instance_kv(
-        &self,
-        instance_id: InstanceId,
-        key: &str,
-        value: &serde_json::Value,
-    ) -> Result<(), StorageError>;
-
-    /// Write only while the instance is Running under `claim_token`.
-    /// The ownership check and write share a transaction/row lock, so recovery
-    /// cannot replace the claim between them. False means no result record was written.
-    async fn set_instance_kv_claimed(
-        &self,
-        instance_id: InstanceId,
-        key: &str,
-        value: &serde_json::Value,
-        claim_token: DateTime<Utc>,
-    ) -> Result<bool, StorageError>;
-
-    /// Read under the exact running claim, tenant and backend owner fence in
-    /// one storage snapshot. Missing values differ from claim loss. No renewal.
-    async fn get_instance_kv_claimed(
-        &self,
-        instance_id: InstanceId,
-        tenant: &TenantId,
-        key: &str,
-        claim_token: DateTime<Utc>,
-    ) -> Result<ClaimedRead<Option<serde_json::Value>>, StorageError>;
-
-    async fn get_instance_kv(
-        &self,
-        instance_id: InstanceId,
-        key: &str,
-    ) -> Result<Option<serde_json::Value>, StorageError>;
-
-    async fn get_all_instance_kv(
-        &self,
-        instance_id: InstanceId,
-    ) -> Result<HashMap<String, serde_json::Value>, StorageError>;
-
-    /// Delete only while Running under the original claim. Ownership and deletion
-    /// share one transaction. True includes deleting an already absent key;
-    /// false means ownership was lost and no key was changed.
-    async fn delete_instance_kv_claimed(
-        &self,
-        instance_id: InstanceId,
-        key: &str,
-        claim_token: chrono::DateTime<chrono::Utc>,
-    ) -> Result<bool, StorageError>;
-
-    async fn delete_instance_kv(
-        &self,
-        instance_id: InstanceId,
-        key: &str,
-    ) -> Result<(), StorageError>;
-
-    /// Delete several instance-KV entries. Concrete SQL backends override
-    /// this with one bounded statement; the default preserves compatibility
-    /// for third-party backends.
-    async fn delete_instance_kv_batch(
-        &self,
-        instance_id: InstanceId,
-        keys: &[String],
-    ) -> Result<(), StorageError> {
-        for key in keys {
-            self.delete_instance_kv(instance_id, key).await?;
-        }
-        Ok(())
-    }
-
-    // === Shared agent knowledge ===
-    //
-    // Tenant-isolated, namespace-scoped records shared by workflows and agent
-    // instances. The value is opaque to storage; the agent-memory handlers
-    // persist text, embeddings, metadata, and provenance in it.
-
-    async fn set_shared_knowledge(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        key: &str,
-        value: &serde_json::Value,
-    ) -> Result<(), StorageError>;
-
-    async fn get_shared_knowledge(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        key: &str,
-    ) -> Result<Option<serde_json::Value>, StorageError> {
-        let mut records = self
-            .list_shared_knowledge(tenant_id, namespace, 10_000)
-            .await?;
-        Ok(records.remove(key))
-    }
-
-    async fn list_shared_knowledge(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        limit: u32,
-    ) -> Result<HashMap<String, serde_json::Value>, StorageError>;
-
-    async fn delete_shared_knowledge(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        key: &str,
-    ) -> Result<(), StorageError>;
-
-    /// Delete several records from one tenant namespace. Concrete SQL
-    /// backends override this to avoid an N+1 cleanup path.
-    async fn delete_shared_knowledge_batch(
-        &self,
-        tenant_id: &str,
-        namespace: &str,
-        keys: &[String],
-    ) -> Result<(), StorageError> {
-        for key in keys {
-            self.delete_shared_knowledge(tenant_id, namespace, key)
-                .await?;
-        }
-        Ok(())
-    }
-
-    // === Artifacts (durable binary blobs) ===
-    //
-    // Backed by an object-store backend (local FS / S3-compatible) wired into
-    // the concrete storage impl. Defaults return `Unsupported` so a backend
-    // with no artifact store configured fails loudly rather than silently
-    // dropping bytes — losing artifacts would break the durability contract.
-
-    /// True when a durable artifact backend is wired into this storage. Lets
-    /// callers (e.g. the retention sweeper) skip artifact work entirely when
-    /// artifacts are disabled, rather than no-op'ing per instance. Default
-    /// `false` — backends opt in by overriding.
-    fn artifacts_enabled(&self) -> bool {
-        false
-    }
-
-    async fn put_artifact(
-        &self,
-        _instance_id: InstanceId,
-        _content_type: &str,
-        _bytes: bytes::Bytes,
-    ) -> Result<orch8_types::artifact::ArtifactRef, StorageError> {
-        Err(StorageError::Unsupported(
-            "artifact storage is not configured".into(),
-        ))
-    }
-
-    async fn put_artifact_with_id(
-        &self,
-        _instance_id: InstanceId,
-        _artifact_id: Uuid,
-        _content_type: &str,
-        _bytes: bytes::Bytes,
-    ) -> Result<orch8_types::artifact::ArtifactRef, StorageError> {
-        Err(StorageError::Unsupported(
-            "artifact storage is not configured".into(),
-        ))
-    }
-
-    async fn get_artifact(&self, _key: &str) -> Result<Option<Vec<u8>>, StorageError> {
-        Err(StorageError::Unsupported(
-            "artifact storage is not configured".into(),
-        ))
-    }
-
-    async fn put_shared_wasm_module(
-        &self,
-        _tenant: &str,
-        _digest: &orch8_types::plugin::WasmArtifactDigest,
-        _bytes: bytes::Bytes,
-    ) -> Result<(), StorageError> {
-        Err(StorageError::Unsupported(
-            "shared WASM artifact storage".into(),
-        ))
-    }
-
-    async fn get_shared_wasm_module(
-        &self,
-        _tenant: &str,
-        _digest: &orch8_types::plugin::WasmArtifactDigest,
-        _limit: u64,
-    ) -> Result<Option<bytes::Bytes>, StorageError> {
-        Err(StorageError::Unsupported(
-            "shared WASM artifact storage".into(),
-        ))
-    }
-
-    /// List or retire aged shared modules that have no durable reference.
-    async fn collect_unused_wasm_modules(
-        &self,
-        _tenant: &TenantId,
-        _before: chrono::DateTime<chrono::Utc>,
-        _limit: u32,
-        _apply: bool,
-    ) -> Result<Vec<String>, StorageError> {
-        Err(StorageError::Unsupported(
-            "shared WASM module collection".into(),
-        ))
-    }
-
-    async fn delete_artifact(&self, _key: &str) -> Result<(), StorageError> {
-        Err(StorageError::Unsupported(
-            "artifact storage is not configured".into(),
-        ))
-    }
-
-    async fn list_artifacts(
-        &self,
-        _instance_id: InstanceId,
-    ) -> Result<Vec<orch8_types::artifact::ArtifactMeta>, StorageError> {
-        Err(StorageError::Unsupported(
-            "artifact storage is not configured".into(),
-        ))
-    }
-
-    /// Delete every artifact belonging to an instance and return the count
-    /// removed. Best-effort lifecycle cleanup for retention / instance deletion.
-    ///
-    /// Returns `Ok(0)` when no artifact backend is configured (so callers can
-    /// invoke it unconditionally). For S3/R2, also configure a bucket lifecycle
-    /// (TTL) policy as defense-in-depth against orphaned blobs.
-    ///
-    /// Provided method: lists then deletes; concrete backends inherit it.
-    async fn delete_instance_artifacts(
-        &self,
-        instance_id: InstanceId,
-    ) -> Result<u64, StorageError> {
-        let metas = match self.list_artifacts(instance_id).await {
-            Ok(m) => m,
-            // No backend configured → nothing to clean.
-            Err(StorageError::Unsupported(_)) => return Ok(0),
-            Err(e) => return Err(e),
-        };
-        let mut removed = 0u64;
-        for m in metas {
-            self.delete_artifact(&m.key).await?;
-            removed += 1;
-        }
-        Ok(removed)
-    }
-
-    /// Return up to `limit` instances in a **terminal** state whose `updated_at`
-    /// is older than `cutoff` and that have not yet had their artifacts swept
-    /// (no `_artifacts_gced` marker). Drives the background artifact-retention
-    /// sweeper.
-    async fn list_artifact_gc_candidates(
-        &self,
-        cutoff: DateTime<Utc>,
-        limit: u32,
-    ) -> Result<Vec<InstanceId>, StorageError>;
-
-    /// Mark an instance's artifacts as swept (idempotent) so the retention
-    /// sweeper does not re-scan it.
-    async fn mark_artifacts_gced(&self, instance_id: InstanceId) -> Result<(), StorageError>;
-
-    /// Delete up to `limit` **terminal** instances (state Completed / Failed /
-    /// Cancelled -- same set as [`Self::list_artifact_gc_candidates`]) whose
-    /// `updated_at` is older than `cutoff`, along with their execution
-    /// history: `task_instances` row deletion cascades to execution tree,
-    /// block outputs, signals, worker tasks, checkpoints and externalized
-    /// state (all declare `ON DELETE CASCADE`); `step_logs`, `audit_log` and
-    /// `usage_events` have no FK to `task_instances` and are deleted
-    /// explicitly for the same instance ids in the same transaction.
-    ///
-    /// Drives the opt-in instance-retention GC sweeper
-    /// (`instance_retention_secs` in `SchedulerConfig`) -- unlike artifact
-    /// retention this removes queryable instance history, so it is off by
-    /// default. Returns the number of instances deleted.
-    ///
-    /// Provided: [`Self::list_instance_gc_candidates`] then
-    /// [`Self::purge_terminal_instances`].
-    async fn delete_terminal_instances(
-        &self,
-        cutoff: DateTime<Utc>,
-        limit: u32,
-    ) -> Result<u64, StorageError> {
-        let ids = self.list_instance_gc_candidates(cutoff, limit).await?;
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        self.purge_terminal_instances(&ids).await
-    }
-
-    /// Up to `limit` ids of **terminal** instances older than `cutoff`,
-    /// oldest first, for the instance-retention sweep. Read outside any
-    /// transaction (L1-05). Never returns the child of a parent that is still
-    /// live (L3-08): the parent would find its sub-sequence child gone and
-    /// spawn it again. Also never returns an instance that still has any
-    /// child row: the purge cannot delete such a parent (FK) unless the whole
-    /// family is in the batch, so listing it would let blocked parents at the
-    /// head of the oldest-first scan starve retention (D-01). Children go
-    /// first; the parent becomes a candidate on a later pass.
-    /// Dispatched or unknown effect receipts also retain their instance and
-    /// the current instance of their continuity, including historical effects.
-    async fn list_instance_gc_candidates(
-        &self,
-        cutoff: DateTime<Utc>,
-        limit: u32,
-    ) -> Result<Vec<InstanceId>, StorageError>;
-
-    /// Delete the given instances and all of their instance-keyed history in
-    /// one transaction. Re-checks under row locks: ids that are no longer
-    /// terminal (e.g. retried from the DLQ), whose parent became live, or that
-    /// still have a child outside the set are skipped. Also skips instances
-    /// with dispatched/unknown effects or whose continuity contains such
-    /// effects. Reconciliation must resolve
-    /// these receipts before their evidence can be removed by retention.
-    /// Besides the `ON DELETE CASCADE` children and explicitly-deleted
-    /// `step_logs` / `usage_events` / `instance_kv_state` / parent-scoped dedupe rows, this
-    /// removes the worker-task attempt evidence (L1-02), event waits (L1-04)
-    /// and the continuity record whose
-    /// current instance is purged, with its receipts, placements, provenance
-    /// and other continuity-scoped rows (L1-01). Returns the instances deleted.
-    async fn purge_terminal_instances(&self, ids: &[InstanceId]) -> Result<u64, StorageError>;
-
-    /// One bounded batch (at most `limit` rows per table) of the auxiliary
-    /// retention sweep over append-only tables that have no other cleanup
-    /// path; see [`AuxiliaryRetention`]. Returns the largest number of rows
-    /// deleted from any single table, so a caller can keep draining while a
-    /// batch comes back full.
-    async fn delete_expired_auxiliary(
-        &self,
-        retention: &AuxiliaryRetention,
-        limit: u32,
-    ) -> Result<u64, StorageError>;
-
-    /// Give space freed by the GC sweeps back to the OS where the backend
-    /// needs it (L1-18). `SQLite`: `PRAGMA incremental_vacuum` (effective only
-    /// on databases created with `auto_vacuum = INCREMENTAL`, the default for
-    /// new files since this release) and a truncating WAL checkpoint.
-    /// No-op on Postgres (autovacuum).
-    async fn compact_storage(&self) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    // === Externalized State ===
-
-    /// Store a large payload externally, returning the `ref_key`.
-    async fn save_externalized_state(
-        &self,
-        instance_id: InstanceId,
-        ref_key: &str,
-        payload: &serde_json::Value,
-    ) -> Result<(), StorageError>;
-
-    /// Write only while the instance is Running under `claim_token`.
-    /// The ownership check and write share a transaction/row lock, so recovery
-    /// cannot replace the claim between them. False means no result record was written.
-    async fn save_externalized_state_claimed(
-        &self,
-        instance_id: InstanceId,
-        ref_key: &str,
-        payload: &serde_json::Value,
-        claim_token: DateTime<Utc>,
-    ) -> Result<bool, StorageError>;
-
-    /// Persist multiple externalized payloads atomically in one call.
-    ///
-    /// The write-path counterpart of [`Self::batch_get_externalized_state`].
-    /// Used when externalizing multiple context fields in the same scheduler
-    /// tick so that a partial failure can't leave the `task_instances.context`
-    /// markers pointing at ref-keys that don't exist.
-    ///
-    /// The default impl is a **non-atomic** sequential loop so test/memory
-    /// backends compile -- production callers must use a backend that
-    /// overrides this with a real transaction (Postgres/SQLite below).
-    async fn batch_save_externalized_state(
-        &self,
-        instance_id: InstanceId,
-        entries: &[(String, serde_json::Value)],
-    ) -> Result<(), StorageError> {
-        for (ref_key, payload) in entries {
-            self.save_externalized_state(instance_id, ref_key, payload)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Retrieve an externalized payload by `ref_key`, **owned by
-    /// `instance_id`**. A row whose owner differs is reported as absent:
-    /// markers are plain JSON that can be forged into context/outputs, so the
-    /// owner check is what keeps one instance (or tenant) from reading
-    /// another's payload by naming its `ref_key`.
-    async fn get_externalized_state(
-        &self,
-        instance_id: InstanceId,
-        ref_key: &str,
-    ) -> Result<Option<serde_json::Value>, StorageError>;
-
-    /// Read a complete instance payload catalog using an exclusive ref-key cursor.
-    /// Returns at most min(limit, 1000) records in ref-key order, including
-    /// encrypted/opaque payloads and expiry metadata. No sequence/tenant census.
-    async fn list_externalized_entries(
-        &self,
-        instance_id: InstanceId,
-        after: Option<&str>,
-        limit: u32,
-    ) -> Result<Vec<crate::externalizing::ExternalizedEntry>, StorageError>;
-
-    /// Restore a logical payload and its timestamps atomically. A ref key
-    /// owned by another instance must return an error without changing it.
-    async fn restore_externalized_entry(
-        &self,
-        entry: &crate::externalizing::ExternalizedEntry,
-    ) -> Result<(), StorageError>;
-
-    /// Retrieve multiple externalized payloads in one round-trip.
-    ///
-    /// Each request is an `(owner instance, ref_key)` pair; the result is
-    /// keyed the same way and only contains rows actually owned by the
-    /// requested instance (see [`Self::get_externalized_state`]). Absent
-    /// entries mean the key did not exist for that owner (missing keys are
-    /// **not** errors -- the scheduler's preload path treats them as
-    /// "nothing to hydrate").
-    ///
-    /// The default impl just loops over [`Self::get_externalized_state`] so
-    /// less-hot backends (memory/test) compile without extra work. Production
-    /// backends should override with a single batched query (e.g. `ANY($1)` on
-    /// Postgres, `IN (?,?,...)` on `SQLite`) to amortize round-trip cost.
-    async fn batch_get_externalized_state(
-        &self,
-        refs: &[(InstanceId, String)],
-    ) -> Result<HashMap<(InstanceId, String), serde_json::Value>, StorageError> {
-        let mut out = HashMap::with_capacity(refs.len());
-        for (instance_id, key) in refs {
-            if let Some(v) = self.get_externalized_state(*instance_id, key).await? {
-                out.insert((*instance_id, key.clone()), v);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Delete externalized state by `ref_key`.
-    async fn delete_externalized_state(&self, ref_key: &str) -> Result<(), StorageError>;
-
-    /// Delete up to `limit` `externalized_state` rows whose `expires_at` has
-    /// elapsed. Returns the number of rows actually deleted.
-    ///
-    /// This is the GC sweeper's storage primitive (M4). Limiting per-sweep
-    /// deletion prevents a single long transaction from blocking writers on a
-    /// backlog of stale rows. The sweeper calls this on a fixed interval and
-    /// logs the deletion count.
-    ///
-    /// Rows with `expires_at IS NULL` never expire and are never touched.
-    /// The default impl returns `Ok(0)` so test/memory backends remain
-    /// compilable without an implementation.
-    async fn delete_expired_externalized_state(&self, limit: u32) -> Result<u64, StorageError>;
-
-    // === Resource Pools ===
-
-    async fn create_resource_pool(
-        &self,
-        pool: &orch8_types::pool::ResourcePool,
-    ) -> Result<(), StorageError>;
-
-    async fn get_resource_pool(
-        &self,
-        id: uuid::Uuid,
-    ) -> Result<Option<orch8_types::pool::ResourcePool>, StorageError>;
-
-    async fn list_resource_pools(
-        &self,
-        tenant_id: &TenantId,
-    ) -> Result<Vec<orch8_types::pool::ResourcePool>, StorageError>;
-
-    async fn update_pool_round_robin_index(
-        &self,
-        pool_id: uuid::Uuid,
-        index: u32,
-    ) -> Result<(), StorageError>;
-
-    async fn delete_resource_pool(&self, id: uuid::Uuid) -> Result<(), StorageError>;
-
-    async fn add_pool_resource(
-        &self,
-        resource: &orch8_types::pool::PoolResource,
-    ) -> Result<(), StorageError>;
-
-    async fn list_pool_resources(
-        &self,
-        pool_id: uuid::Uuid,
-    ) -> Result<Vec<orch8_types::pool::PoolResource>, StorageError>;
-
-    async fn update_pool_resource(
-        &self,
-        resource: &orch8_types::pool::PoolResource,
-    ) -> Result<(), StorageError>;
-
-    async fn delete_pool_resource(&self, id: uuid::Uuid) -> Result<(), StorageError>;
-
-    /// Atomically increment the daily usage counter for a resource.
-    /// Resets the counter if the date has changed.
-    async fn increment_resource_usage(
-        &self,
-        resource_id: uuid::Uuid,
-        today: chrono::NaiveDate,
-    ) -> Result<(), StorageError>;
-
-    // === Checkpoints ===
-
-    /// Save a checkpoint for an instance.
-    async fn save_checkpoint(
-        &self,
-        checkpoint: &orch8_types::checkpoint::Checkpoint,
-    ) -> Result<(), StorageError>;
-
-    /// Apply an external checkpoint write only at the instance's current ownership epoch.
-    async fn save_checkpoint_at_epoch(
-        &self,
-        _tenant: &TenantId,
-        _expected_epoch: u64,
-        _checkpoint: &orch8_types::checkpoint::Checkpoint,
-    ) -> Result<bool, StorageError> {
-        Err(StorageError::Unsupported(
-            "checkpoint ownership fencing".into(),
-        ))
-    }
-
-    /// Get the latest checkpoint for an instance.
-    async fn get_latest_checkpoint(
-        &self,
-        instance_id: InstanceId,
-    ) -> Result<Option<orch8_types::checkpoint::Checkpoint>, StorageError>;
-
-    /// Read one checkpoint in the specified instance, regardless of its age.
-    async fn get_checkpoint(
-        &self,
-        _instance_id: InstanceId,
-        _checkpoint_id: Uuid,
-    ) -> Result<Option<orch8_types::checkpoint::Checkpoint>, StorageError> {
-        Err(StorageError::Unsupported("exact checkpoint lookup".into()))
-    }
-
-    /// List checkpoints for an instance (most recent first).
-    async fn list_checkpoints(
-        &self,
-        instance_id: InstanceId,
-        limit: u32,
-    ) -> Result<Vec<orch8_types::checkpoint::Checkpoint>, StorageError>;
-
-    /// Page all checkpoints by immutable checkpoint ID for snapshot export.
-    async fn list_checkpoint_page(
-        &self,
-        instance_id: InstanceId,
-        after: Option<Uuid>,
-        limit: u32,
-    ) -> Result<Vec<orch8_types::checkpoint::Checkpoint>, StorageError> {
-        let _ = (instance_id, after, limit);
-        Err(StorageError::Unsupported(
-            "checkpoint history pagination".into(),
-        ))
-    }
-
-    /// Delete old checkpoints, keeping only the latest N.
-    async fn prune_checkpoints(
-        &self,
-        instance_id: InstanceId,
-        keep: u32,
-    ) -> Result<u64, StorageError>;
-
-    /// Returns `None` when the requested epoch has lost write authority.
-    async fn prune_checkpoints_at_epoch(
-        &self,
-        _tenant: &TenantId,
-        _instance_id: InstanceId,
-        _expected_epoch: u64,
-        _keep: u32,
-    ) -> Result<Option<u64>, StorageError> {
-        Err(StorageError::Unsupported(
-            "checkpoint ownership fencing".into(),
-        ))
-    }
-}
-
 // ============================================================================
 // Sub-trait 11: MobileSyncStore
 // ============================================================================
@@ -4937,1400 +4608,9 @@ pub struct MobileCommand {
     pub acked_at: Option<String>,
 }
 
-#[async_trait]
-pub trait MobileSyncStore: Send + Sync + 'static {
-    // --- Devices ---
-
-    async fn register_mobile_device(&self, device: &MobileDevice) -> Result<(), StorageError>;
-
-    async fn get_mobile_device(
-        &self,
-        device_id: &str,
-    ) -> Result<Option<MobileDevice>, StorageError>;
-
-    async fn update_device_last_sync(&self, device_id: &str) -> Result<(), StorageError>;
-
-    async fn list_mobile_devices(
-        &self,
-        tenant_id: Option<&str>,
-        limit: u32,
-    ) -> Result<Vec<MobileDevice>, StorageError>;
-
-    async fn mark_stale_devices_inactive(
-        &self,
-        stale_threshold_secs: i64,
-    ) -> Result<u64, StorageError>;
-
-    // --- Instance Status ---
-
-    async fn upsert_mobile_instance_status(
-        &self,
-        status: &MobileInstanceStatus,
-    ) -> Result<(), StorageError>;
-
-    /// Upsert many statuses in ONE statement/transaction. Rows for the same
-    /// `(device_id, instance_id)` collapse to the newest; a stored row is only
-    /// overwritten by an update that is not older than it (a delayed retry can
-    /// neither roll state back nor revive a terminal instance), and client
-    /// timestamps in the future are clamped to the server clock.
-    ///
-    /// # Errors
-    /// `StorageError::Constraint` when an `updated_at` is not RFC 3339 (the
-    /// whole batch is rejected, nothing is written).
-    async fn upsert_mobile_instance_status_batch(
-        &self,
-        statuses: &[MobileInstanceStatus],
-    ) -> Result<(), StorageError> {
-        for s in statuses {
-            self.upsert_mobile_instance_status(s).await?;
-        }
-        Ok(())
-    }
-
-    async fn list_mobile_instance_status(
-        &self,
-        tenant_id: Option<&str>,
-        device_id: Option<&str>,
-        limit: u32,
-    ) -> Result<Vec<MobileInstanceStatus>, StorageError>;
-
-    // --- Approval Requests ---
-
-    async fn insert_mobile_approval(
-        &self,
-        approval: &MobileApprovalRequest,
-    ) -> Result<bool, StorageError>;
-
-    async fn get_mobile_approval(
-        &self,
-        id: &str,
-    ) -> Result<Option<MobileApprovalRequest>, StorageError>;
-
-    async fn resolve_mobile_approval(
-        &self,
-        id: &str,
-        resolution: &str,
-    ) -> Result<Option<MobileApprovalRequest>, StorageError>;
-
-    async fn list_mobile_approvals(
-        &self,
-        tenant_id: Option<&str>,
-        state: Option<&str>,
-        limit: u32,
-    ) -> Result<Vec<MobileApprovalRequest>, StorageError> {
-        self.list_mobile_approvals_page(tenant_id, state, limit, 0)
-            .await
-    }
-
-    async fn list_mobile_approvals_page(
-        &self,
-        tenant_id: Option<&str>,
-        state: Option<&str>,
-        limit: u32,
-        offset: u64,
-    ) -> Result<Vec<MobileApprovalRequest>, StorageError>;
-
-    /// Insert many approval requests in one statement/transaction
-    /// (`ON CONFLICT DO NOTHING` on `(device_id, instance_id, block_id)`).
-    /// Returns the number of rows actually inserted.
-    async fn insert_mobile_approvals_batch(
-        &self,
-        approvals: &[MobileApprovalRequest],
-    ) -> Result<u64, StorageError> {
-        let mut inserted = 0;
-        for approval in approvals {
-            if self.insert_mobile_approval(approval).await? {
-                inserted += 1;
-            }
-        }
-        Ok(inserted)
-    }
-
-    async fn expire_mobile_approvals(&self) -> Result<u64, StorageError>;
-
-    // --- Commands ---
-
-    async fn create_mobile_command(&self, command: &MobileCommand) -> Result<(), StorageError>;
-
-    /// Insert a command whose id is deterministic (e.g. derived from a
-    /// device-supplied request id). Returns `false`, writing nothing, when a
-    /// command with that id already exists, so a retried request is idempotent.
-    async fn create_mobile_command_if_absent(
-        &self,
-        command: &MobileCommand,
-    ) -> Result<bool, StorageError>;
-
-    /// Atomically persist a mobile command and its provider wake outbox row.
-    async fn create_mobile_command_with_wake(
-        &self,
-        command: &MobileCommand,
-        tenant_id: &str,
-        created_at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<uuid::Uuid, StorageError>;
-
-    async fn fetch_pending_commands(
-        &self,
-        device_id: &str,
-        limit: u32,
-    ) -> Result<Vec<MobileCommand>, StorageError>;
-
-    async fn ack_mobile_commands(
-        &self,
-        device_id: &str,
-        command_ids: &[String],
-    ) -> Result<u64, StorageError>;
-
-    async fn cleanup_acked_commands(&self, older_than_secs: i64) -> Result<u64, StorageError>;
-
-    async fn cleanup_expired_commands(&self, ttl_secs: i64) -> Result<u64, StorageError>;
-}
-
 // ============================================================================
 // Sub-trait 12: ContinuityStore
 // ============================================================================
-
-/// Durable portable-execution state. Compare-and-swap methods are the only
-/// supported way to advance ownership, handoff, and effect state.
-#[async_trait]
-pub trait ContinuityStore: Send + Sync + 'static {
-    /// Permanent compact evidence that a relay ran on the wrong runtime.
-    /// Physical identity is globally unique; this fact survives hot/native GC.
-    /// It prevents automatic resume and new destination dispatch, not access checks.
-    async fn is_delegation_proxy_quarantined(
-        &self,
-        instance_id: orch8_types::ids::InstanceId,
-    ) -> Result<bool, StorageError>;
-    async fn get_published_delegation_input(
-        &self,
-        tenant: &TenantId,
-        task: uuid::Uuid,
-    ) -> Result<Option<delegation_input::PublishedDelegationInput>, StorageError>;
-    async fn get_published_delegation_definition(
-        &self,
-        tenant: &TenantId,
-        task: uuid::Uuid,
-    ) -> Result<Option<delegation_definition::PublishedDelegationDefinition>, StorageError>;
-    async fn get_delegation_publication(
-        &self,
-        tenant: &TenantId,
-        id: uuid::Uuid,
-    ) -> Result<Option<delegation_publication::DelegationPublication>, StorageError>;
-    async fn publish_delegation(
-        &self,
-        intent: &delegation_publication::DelegationPublishIntent,
-    ) -> Result<delegation_publication::DelegationPublishResult, StorageError>;
-
-    /// Permanent, globally unique physical identity fence, independent of tenant
-    /// and continuity history GC. This does not authorize resource reads or
-    /// establish that an offline owner has stopped. Use it before admitting
-    /// forward execution when missing continuity history would mean legacy work.
-    async fn is_physical_instance_retired(
-        &self,
-        instance_id: InstanceId,
-    ) -> Result<bool, StorageError>;
-
-    async fn create_continuity_execution(
-        &self,
-        execution: &ContinuityExecution,
-    ) -> Result<(), StorageError>;
-
-    /// Return the durable execution scope for an instance, creating the
-    /// supplied candidate when absent.
-    ///
-    /// `create_continuity_execution` is protected by unique constraints on
-    /// both continuity ID and current instance. If concurrent dispatchers race
-    /// to create the same scope, the loser re-reads the winner. A create error
-    /// is only suppressed when that durable winner is observable.
-    async fn ensure_continuity_execution(
-        &self,
-        candidate: &ContinuityExecution,
-    ) -> Result<ContinuityExecution, StorageError> {
-        if let Some(existing) = self
-            .get_continuity_execution_touching_instance(
-                &candidate.tenant_id,
-                candidate.current_instance_id,
-            )
-            .await?
-        {
-            return Ok(existing);
-        }
-
-        match self.create_continuity_execution(candidate).await {
-            Ok(()) => Ok(candidate.clone()),
-            Err(create_error) => self
-                .get_continuity_execution_touching_instance(
-                    &candidate.tenant_id,
-                    candidate.current_instance_id,
-                )
-                .await?
-                .ok_or(create_error),
-        }
-    }
-
-    async fn get_continuity_execution(
-        &self,
-        tenant_id: &TenantId,
-        id: ContinuityId,
-    ) -> Result<Option<ContinuityExecution>, StorageError>;
-
-    async fn get_continuity_execution_by_instance(
-        &self,
-        tenant_id: &TenantId,
-        instance_id: InstanceId,
-    ) -> Result<Option<ContinuityExecution>, StorageError>;
-
-    /// The continuity execution whose ownership history contains
-    /// `instance_id` — either as its current instance or as a former
-    /// location (a handed-off source). Callers compare
-    /// `current_instance_id` to detect a superseded local instance.
-    async fn get_continuity_execution_touching_instance(
-        &self,
-        tenant_id: &TenantId,
-        instance_id: InstanceId,
-    ) -> Result<Option<ContinuityExecution>, StorageError> {
-        self.get_continuity_execution_by_instance(tenant_id, instance_id)
-            .await
-    }
-
-    async fn list_continuity_locations(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        limit: u32,
-    ) -> Result<Vec<orch8_types::continuity::ContinuityLocation>, StorageError>;
-
-    /// Replace an owner only while the epoch/runtime compare token is current.
-    /// A captured, sealed or retired source cut forbids reviving its physical
-    /// source through this generic operation; abort and acknowledgement use
-    /// their own atomic protocols. The next record must keep tenant/continuity.
-    async fn cas_continuity_owner(
-        &self,
-        tenant_id: &TenantId,
-        id: ContinuityId,
-        expected_epoch: ExecutionEpoch,
-        expected_owner: RuntimeId,
-        next: &ContinuityExecution,
-    ) -> Result<bool, StorageError>;
-
-    /// Release a staged migration owner and insert its durable state in one transaction.
-    async fn release_migrated_instance(
-        &self,
-        staged: &ContinuityExecution,
-        state: &orch8_types::migration::MigratedInstanceState,
-    ) -> Result<bool, StorageError> {
-        if !state.is_empty() {
-            return Err(StorageError::Unsupported("migration state import".into()));
-        }
-        let next = ContinuityExecution {
-            state: orch8_types::continuity::OwnershipState::Owned,
-            updated_at: chrono::Utc::now(),
-            ..staged.clone()
-        };
-        self.cas_continuity_owner(
-            &staged.tenant_id,
-            staged.continuity_id,
-            staged.epoch,
-            staged.owner_runtime_id,
-            &next,
-        )
-        .await
-    }
-
-    async fn create_handoff(&self, handoff: &ExecutionHandoff) -> Result<(), StorageError>;
-
-    async fn get_handoff(
-        &self,
-        tenant_id: &TenantId,
-        id: HandoffId,
-    ) -> Result<Option<ExecutionHandoff>, StorageError>;
-
-    async fn list_handoffs(
-        &self,
-        _tenant_id: &TenantId,
-        _continuity_id: ContinuityId,
-        _before: Option<HandoffId>,
-        _limit: u32,
-    ) -> Result<Vec<orch8_types::continuity::HandoffSummary>, StorageError> {
-        Err(StorageError::Unsupported("handoff history".into()))
-    }
-
-    async fn cas_handoff(
-        &self,
-        tenant_id: &TenantId,
-        id: HandoffId,
-        expected_state: HandoffState,
-        expected_version: u64,
-        next: &ExecutionHandoff,
-    ) -> Result<bool, StorageError>;
-
-    /// Atomically accept a handoff and transfer execution ownership. Returns
-    /// false when either the handoff CAS token or ownership epoch is stale.
-    async fn accept_handoff(
-        &self,
-        tenant_id: &TenantId,
-        expected_handoff: &ExecutionHandoff,
-        accepted_handoff: &ExecutionHandoff,
-        expected_execution: &ContinuityExecution,
-        accepted_execution: &ContinuityExecution,
-    ) -> Result<bool, StorageError>;
-
-    /// Atomically attach an exported capsule and move ownership into the
-    /// transferring state without advancing the epoch.
-    async fn commit_handoff_export(
-        &self,
-        tenant_id: &TenantId,
-        expected_handoff: &ExecutionHandoff,
-        exported_handoff: &ExecutionHandoff,
-        expected_execution: &ContinuityExecution,
-        transferring_execution: &ContinuityExecution,
-    ) -> Result<bool, StorageError>;
-
-    /// Commit source ownership, exported handoff, and its provenance boundary
-    /// together. A conflicting chain predecessor rolls back all three writes.
-    async fn commit_handoff_export_with_provenance(
-        &self,
-        tenant_id: &TenantId,
-        expected_handoff: &ExecutionHandoff,
-        exported_handoff: &ExecutionHandoff,
-        expected_execution: &ContinuityExecution,
-        transferring_execution: &ContinuityExecution,
-        provenance: &ProvenanceEntry,
-    ) -> Result<bool, StorageError> {
-        let _ = (
-            tenant_id,
-            expected_handoff,
-            exported_handoff,
-            expected_execution,
-            transferring_execution,
-            provenance,
-        );
-        Err(StorageError::Unsupported("atomic export provenance".into()))
-    }
-
-    /// Atomically schedule the paused destination and record the handoff as
-    /// resumed. Returns false when either compare-and-swap token is stale.
-    async fn resume_handoff(
-        &self,
-        tenant_id: &TenantId,
-        expected_handoff: &ExecutionHandoff,
-        resumed_handoff: &ExecutionHandoff,
-        destination_instance_id: InstanceId,
-    ) -> Result<bool, StorageError>;
-
-    async fn save_capsule_manifest(&self, manifest: &CapsuleManifest) -> Result<(), StorageError>;
-
-    async fn get_capsule_manifest(
-        &self,
-        tenant_id: &TenantId,
-        id: CapsuleId,
-    ) -> Result<Option<CapsuleManifest>, StorageError>;
-
-    /// Idempotently import a capsule by atomically claiming the destination,
-    /// creating its paused local instance, and storing its checkpoint.
-    async fn import_capsule_instance(
-        &self,
-        capsule_id: CapsuleId,
-        destination_runtime_id: RuntimeId,
-        instance: &TaskInstance,
-        checkpoint: &orch8_types::checkpoint::Checkpoint,
-    ) -> Result<InstanceId, StorageError>;
-
-    /// Atomically import the checkpoint and complete output history with the
-    /// paused instance and immutable capsule binding. Replays return the first
-    /// instance without modifying its history. Output identities must already
-    /// be remapped to the destination instance.
-    ///
-    /// Custom backends must implement the transaction before accepting output
-    /// evidence; the fallback never publishes a partially restored instance.
-    async fn import_capsule_instance_with_outputs(
-        &self,
-        capsule_id: CapsuleId,
-        destination_runtime_id: RuntimeId,
-        instance: &TaskInstance,
-        checkpoint: &orch8_types::checkpoint::Checkpoint,
-        outputs: &[orch8_types::output::BlockOutput],
-    ) -> Result<InstanceId, StorageError> {
-        if !outputs.is_empty() {
-            return Err(StorageError::Unsupported(
-                "atomic capsule output import".into(),
-            ));
-        }
-        self.import_capsule_instance(capsule_id, destination_runtime_id, instance, checkpoint)
-            .await
-    }
-
-    /// Publish complete capsule recovery state and its immutable binding in a
-    /// single transaction. Validate ownership, unique identities and the tree
-    /// before writing. Replays preserve all existing destination state.
-    async fn import_capsule_snapshot(
-        &self,
-        capsule_id: CapsuleId,
-        destination_runtime_id: RuntimeId,
-        snapshot: &crate::restore::InstanceSnapshot,
-        checkpoint: &orch8_types::checkpoint::Checkpoint,
-    ) -> Result<InstanceId, StorageError> {
-        if !snapshot.nodes.is_empty() || !snapshot.payloads.is_empty() {
-            return Err(StorageError::Unsupported(
-                "atomic capsule execution-state import".into(),
-            ));
-        }
-        self.import_capsule_instance_with_outputs(
-            capsule_id,
-            destination_runtime_id,
-            &snapshot.instance,
-            checkpoint,
-            &snapshot.outputs,
-        )
-        .await
-    }
-
-    /// Idempotently bind a capsule to an instance hosted by an external
-    /// runtime. Unlike `import_capsule_instance`, this records control-plane
-    /// evidence only; the instance and checkpoint remain in the destination
-    /// runtime's local store.
-    async fn record_external_capsule_import(
-        &self,
-        tenant_id: &TenantId,
-        capsule_id: CapsuleId,
-        destination_runtime_id: RuntimeId,
-        instance_id: InstanceId,
-        imported_at: DateTime<Utc>,
-    ) -> Result<InstanceId, StorageError>;
-
-    /// Verify that an imported instance was created from the given capsule for
-    /// the destination runtime. Import records are immutable.
-    async fn is_capsule_import_instance(
-        &self,
-        tenant_id: &TenantId,
-        capsule_id: CapsuleId,
-        destination_runtime_id: RuntimeId,
-        instance_id: InstanceId,
-    ) -> Result<bool, StorageError>;
-
-    async fn upsert_runtime_capabilities(
-        &self,
-        tenant_id: &TenantId,
-        capabilities: &RuntimeCapabilities,
-    ) -> Result<(), StorageError>;
-
-    async fn list_runtime_capabilities(
-        &self,
-        tenant_id: &TenantId,
-        observed_after: DateTime<Utc>,
-        limit: u32,
-    ) -> Result<Vec<RuntimeCapabilities>, StorageError>;
-
-    /// Primary-key lookup of one *live* runtime registration (`expires_at >
-    /// observed_after`). Prefer this over scanning [`list_runtime_capabilities`]
-    /// whenever the runtime id is known: the list is capped, so in a tenant
-    /// with thousands of phones a specific cloud/desktop runtime can fall
-    /// outside the window.
-    ///
-    /// [`list_runtime_capabilities`]: ContinuityStore::list_runtime_capabilities
-    async fn get_runtime_capability(
-        &self,
-        tenant_id: &TenantId,
-        runtime_id: RuntimeId,
-        observed_after: DateTime<Utc>,
-    ) -> Result<Option<RuntimeCapabilities>, StorageError>;
-
-    /// Live registrations restricted to `kinds` (empty = every kind), at most
-    /// `per_kind_limit` per kind (most recently observed first), so a large
-    /// fleet of one kind (phones) cannot crowd out the others.
-    async fn list_runtime_capabilities_by_kind(
-        &self,
-        tenant_id: &TenantId,
-        observed_after: DateTime<Utc>,
-        kinds: &[orch8_types::continuity::RuntimeKind],
-        per_kind_limit: u32,
-    ) -> Result<Vec<RuntimeCapabilities>, StorageError>;
-
-    /// Delete registrations that expired before `expired_before` (all tenants),
-    /// at most `limit` rows. Returns the number deleted.
-    async fn prune_expired_runtime_capabilities(
-        &self,
-        expired_before: DateTime<Utc>,
-        limit: u32,
-    ) -> Result<u64, StorageError>;
-
-    async fn create_effect_receipt(&self, receipt: &EffectReceipt) -> Result<(), StorageError>;
-
-    /// Insert a deterministic receipt if absent and return the durable value.
-    /// Low-level explicit-ID operation; engine preparation uses `ensure_effect_attempt`.
-    async fn ensure_effect_receipt(
-        &self,
-        receipt: &EffectReceipt,
-    ) -> Result<EffectReceipt, StorageError>;
-
-    /// Atomically select the identity for one active logical invocation.
-    /// Retry/concurrent preparation returns the same receipt. Iteration
-    /// retirement clears the binding, so a new loop intent gets a fresh ID.
-    /// `legacy_id` permits adoption of an existing pre-binding receipt without
-    /// replaying a committed or ambiguous effect during a coordinated upgrade.
-    async fn ensure_effect_attempt(
-        &self,
-        candidate: &EffectReceipt,
-        legacy_id: orch8_types::continuity::EffectId,
-    ) -> Result<EffectReceipt, StorageError> {
-        let _ = (candidate, legacy_id);
-        Err(StorageError::Unsupported(
-            "atomic effect attempt identity".into(),
-        ))
-    }
-
-    /// Find an unresolved (`dispatched` or `unknown`) receipt for this exact
-    /// active retry attempt of a block; retired iteration history is excluded.
-    /// Scoped to `attempt` so a prior attempt that
-    /// ended `unknown` (ambiguous outcome, needs operator/verifier
-    /// resolution) blocks re-entry into *that* attempt — e.g. crash
-    /// recovery, or two workers racing the same attempt — without also
-    /// blocking every later attempt the retry policy legitimately creates.
-    async fn find_unresolved_effect_receipt(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        instance_id: InstanceId,
-        block_id: &orch8_types::ids::BlockId,
-        attempt: u32,
-    ) -> Result<Option<EffectReceipt>, StorageError>;
-
-    /// Retire active invocation identities at an iteration boundary. Preserve
-    /// ambiguous outcomes and history required by enabled workflow invariants.
-    /// Returns the number of receipts physically pruned. Custom backends must
-    /// implement the atomic reset protocol before enabling loop side effects.
-    async fn retire_effect_attempts_for_blocks(
-        &self,
-        tenant_id: &TenantId,
-        instance_id: InstanceId,
-        block_ids: &[BlockId],
-    ) -> Result<u64, StorageError> {
-        let _ = (tenant_id, instance_id, block_ids);
-        Err(StorageError::Unsupported(
-            "effect invocation retirement".into(),
-        ))
-    }
-
-    /// As above, only while the original scheduler claim remains current.
-    async fn retire_effect_attempts_for_blocks_claimed(
-        &self,
-        tenant_id: &TenantId,
-        instance_id: InstanceId,
-        block_ids: &[BlockId],
-        claim_token: DateTime<Utc>,
-    ) -> Result<Option<u64>, StorageError> {
-        let _ = (tenant_id, instance_id, block_ids, claim_token);
-        Err(StorageError::Unsupported(
-            "claimed effect invocation retirement".into(),
-        ))
-    }
-
-    /// Retire active child invocations for a new composite attempt while
-    /// preserving effect history. An unresolved receipt refuses retirement.
-    async fn retire_composite_retry_effects(
-        &self,
-        tenant_id: &TenantId,
-        instance_id: InstanceId,
-        block_ids: &[BlockId],
-        claim_token: DateTime<Utc>,
-    ) -> Result<ClaimedRead<Option<EffectReceipt>>, StorageError> {
-        let _ = (tenant_id, instance_id, block_ids, claim_token);
-        Err(StorageError::Unsupported(
-            "effect-preserving composite retry".into(),
-        ))
-    }
-
-    /// Delete every effect receipt recorded for the given blocks of an
-    /// instance, regardless of state or attempt. Callers that wipe
-    /// `block_outputs` back to a clean, attempt-0 slate for a block (DLQ
-    /// "resume from block" surgery, fork-target reset) must pair it with
-    /// this call — otherwise a stale (often `unknown`) receipt from the
-    /// wiped attempt survives in `effect_receipts` and
-    /// `EffectGuard::begin`'s per-attempt lookup blocks the fresh re-run
-    /// before it can even start.
-    async fn delete_effect_receipts_for_blocks(
-        &self,
-        tenant_id: &TenantId,
-        instance_id: InstanceId,
-        block_ids: &[orch8_types::ids::BlockId],
-    ) -> Result<u64, StorageError>;
-
-    /// Remove iteration receipts only under this original running claim.
-    /// None means ownership was lost and no receipt was changed.
-    async fn delete_effect_receipts_for_blocks_claimed(
-        &self,
-        tenant_id: &TenantId,
-        instance_id: InstanceId,
-        block_ids: &[BlockId],
-        claim_token: DateTime<Utc>,
-    ) -> Result<Option<u64>, StorageError>;
-
-    async fn get_effect_receipt(
-        &self,
-        tenant_id: &TenantId,
-        id: EffectId,
-    ) -> Result<Option<EffectReceipt>, StorageError>;
-
-    /// Compare-and-set preparation or settlement evidence. This low-level
-    /// mutation is not a runtime admission fence; dispatching runtimes must use
-    /// `dispatch_effect_receipt_owned` before invoking external code.
-    async fn cas_effect_receipt(
-        &self,
-        tenant_id: &TenantId,
-        id: EffectId,
-        expected_state: EffectState,
-        next: &EffectReceipt,
-    ) -> Result<bool, StorageError>;
-
-    /// Commit an explicit effect settlement and its provenance together.
-    /// Compares the entire expected receipt, preserves its immutable identity,
-    /// and refuses stale continuity epochs or consumed chain predecessors.
-    /// This is evidence settlement, never worker ownership or runtime admission.
-    async fn resolve_effect_with_provenance(
-        &self,
-        expected: &EffectReceipt,
-        next: &EffectReceipt,
-        entry: &ProvenanceEntry,
-    ) -> Result<effect_resolution::EffectResolutionCommit, StorageError>;
-
-    /// Atomically transition a prepared receipt to dispatched only when it is
-    /// the first active effect with the same kind, destination, and request
-    /// fingerprint in this continuity execution.
-    /// Dispatch only while the captured instance claim, continuity owner and
-    /// epoch remain live. The authority read and receipt transition are one
-    /// transaction; guarded requests also serialize their duplicate check.
-    async fn dispatch_effect_receipt_owned(
-        &self,
-        tenant_id: &TenantId,
-        next: &EffectReceipt,
-        fence: &EffectDispatchFence,
-        at_most_once: bool,
-    ) -> Result<orch8_types::continuity::EffectDispatchOutcome, StorageError> {
-        let _ = (tenant_id, next, fence, at_most_once);
-        Err(StorageError::Unsupported(
-            "atomic owned effect dispatch".into(),
-        ))
-    }
-
-    /// Legacy duplicate-check primitive without instance/ownership admission.
-    /// Runtime dispatch uses `dispatch_effect_receipt_owned` instead.
-    async fn dispatch_effect_receipt_at_most_once(
-        &self,
-        tenant_id: &TenantId,
-        next: &EffectReceipt,
-    ) -> Result<orch8_types::continuity::EffectDispatchOutcome, StorageError>;
-
-    async fn list_effect_receipts(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        limit: u32,
-    ) -> Result<Vec<EffectReceipt>, StorageError>;
-
-    /// List unresolved effects for one tenant, oldest first.
-    async fn list_unknown_effect_receipts(
-        &self,
-        tenant_id: &TenantId,
-        limit: u32,
-        after: Option<(DateTime<Utc>, orch8_types::continuity::EffectId)>,
-    ) -> Result<Vec<EffectReceipt>, StorageError>;
-
-    /// Read complete compensation evidence from one SELECT snapshot. Decode
-    /// raw rows incrementally and retain compact actionable outcomes plus all
-    /// unsettled work. Memory scales with plan evidence, not raw history.
-    async fn collect_compensation_effects(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-    ) -> Result<Vec<CompensationEffect>, StorageError> {
-        let _ = (tenant_id, continuity_id);
-        Err(StorageError::Unsupported(
-            "complete compensation evidence".into(),
-        ))
-    }
-
-    /// State counts over the complete ledger plus at most 16 unresolved and
-    /// unknown witnesses, all from one backend snapshot. No prefix verdicts.
-    async fn summarize_effect_receipts(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-    ) -> Result<EffectLedgerStatus, StorageError> {
-        let _ = (tenant_id, continuity_id);
-        Err(StorageError::Unsupported(
-            "complete effect state summary".into(),
-        ))
-    }
-
-    /// Audit all dispatched/committed/unknown/verified receipts in one backend
-    /// snapshot. The result bounds witnesses, never the rows used for verdicts.
-    /// A proposed dispatch replaces its stored ID rather than counting it twice.
-    async fn audit_effect_at_most_once(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        kind: orch8_types::continuity::EffectKind,
-        candidate: Option<&EffectReceipt>,
-    ) -> Result<EffectAtMostOnceAudit, StorageError> {
-        let _ = (tenant_id, continuity_id, kind, candidate);
-        Err(StorageError::Unsupported(
-            "complete effect guard audit".into(),
-        ))
-    }
-
-    /// Keyset page of at most 1,000 receipts, ordered by physical SQL
-    /// (`created_at`, `id`). Use this for complete enumeration; the legacy list
-    /// is capped at 10,000. Zero limit returns an empty terminal page.
-    /// Pages do not establish a snapshot: exporters must also fence writers.
-    async fn page_effect_receipts(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        after: Option<&EffectReceiptCursor>,
-        limit: u32,
-    ) -> Result<EffectReceiptPage, StorageError> {
-        let _ = (tenant_id, continuity_id, after, limit);
-        Err(StorageError::Unsupported(
-            "effect receipt pagination".into(),
-        ))
-    }
-
-    /// Active invocation aliases and reset boundaries for one source location.
-    async fn export_effect_attempts(
-        &self,
-        owner: &ContinuityExecution,
-    ) -> Result<
-        (
-            Vec<orch8_types::continuity::CapsuleEffectBinding>,
-            Vec<BlockId>,
-        ),
-        StorageError,
-    > {
-        let _ = owner;
-        Err(StorageError::Unsupported("portable effect attempts".into()))
-    }
-
-    /// Effective current plus execution-frozen commit guards. A kind filter is
-    /// applied before the bound; None is used for complete capsule export.
-    async fn load_effect_guards(
-        &self,
-        tenant: &TenantId,
-        continuity: ContinuityId,
-        sequence: SequenceId,
-        version: i32,
-        kind: Option<orch8_types::continuity::EffectKind>,
-    ) -> Result<Vec<orch8_types::continuity_advanced::WorkflowInvariant>, StorageError> {
-        let _ = (tenant, continuity, sequence, version, kind);
-        Err(StorageError::Unsupported("portable effect guards".into()))
-    }
-
-    /// Read a bounded local migration recovery point without changing native
-    /// or continuity authority. Registers expiry cleanup before artifact I/O.
-    async fn prepare_local_migration_snapshot(
-        &self,
-        request: &crate::local_migration::LocalMigrationSnapshotRequest,
-    ) -> Result<crate::local_migration::LocalMigrationSnapshotCapture, StorageError> {
-        let _ = request;
-        Err(StorageError::Unsupported(
-            "local migration recovery snapshots".into(),
-        ))
-    }
-
-    /// Capture one consistent source state and revoke source admission before
-    /// any artifact publication. Retries return the durable original cut.
-    async fn capture_capsule_cut(
-        &self,
-        request: &crate::capsule_export::CapsuleCutRequest,
-    ) -> Result<crate::capsule_export::CapsuleCutCapture, StorageError> {
-        let _ = request;
-        Err(StorageError::Unsupported(
-            "durable capsule source cut".into(),
-        ))
-    }
-    /// Persist the immutable transport header and ciphertext before upload.
-    async fn seal_capsule_cut(
-        &self,
-        tenant: &TenantId,
-        id: CapsuleId,
-        manifest: &CapsuleManifest,
-        sealed: &[u8],
-    ) -> Result<crate::capsule_export::CapsuleSourceCut, StorageError> {
-        let _ = (tenant, id, manifest, sealed);
-        Err(StorageError::Unsupported(
-            "durable capsule source cut".into(),
-        ))
-    }
-    /// A pre-seal validation failure may safely restore local ownership. Once
-    /// sealed, only explicit coordinator reconciliation can retire the cut.
-    async fn abort_preparing_capsule_cut(
-        &self,
-        tenant: &TenantId,
-        id: CapsuleId,
-    ) -> Result<bool, StorageError> {
-        let _ = (tenant, id);
-        Err(StorageError::Unsupported(
-            "durable capsule source cut".into(),
-        ))
-    }
-
-    /// Record explicit trusted-host acknowledgement of destination acceptance.
-    /// The caller must obtain backend/app ownership confirmation first. Only a
-    /// sealed cut and its exact next epoch/destination are accepted. This drops
-    /// the database retry ciphertext, retaining an immutable compact receipt;
-    /// it does not itself delete the external artifact or resume the source.
-    async fn acknowledge_capsule_cut(
-        &self,
-        tenant: &TenantId,
-        id: CapsuleId,
-        accepted: &ContinuityExecution,
-    ) -> Result<crate::capsule_export::CapsuleCutReceipt, StorageError> {
-        let _ = (tenant, id, accepted);
-        Err(StorageError::Unsupported(
-            "capsule source acknowledgement".into(),
-        ))
-    }
-
-    /// Whether a frozen source cut still permits publication. Exporters check
-    /// before and after external I/O; missing/retired cuts return false.
-    async fn capsule_cut_publishable(
-        &self,
-        tenant: &TenantId,
-        id: CapsuleId,
-    ) -> Result<bool, StorageError> {
-        let _ = (tenant, id);
-        Err(StorageError::Unsupported(
-            "capsule publication fence".into(),
-        ))
-    }
-
-    /// Claim a bounded fair batch of durable artifact-deletion tombstones.
-    /// Move their next sweep to `retry_at` before external I/O. Tombstones remain
-    /// eligible for future sweeps even after deletion, catching late uploads and
-    /// surviving source-history purge. `retry_at` must be later than `now`.
-    async fn claim_retired_capsule_artifacts(
-        &self,
-        now: DateTime<Utc>,
-        retry_at: DateTime<Utc>,
-        limit: u32,
-    ) -> Result<Vec<String>, StorageError> {
-        let _ = (now, retry_at, limit);
-        Ok(Vec::new())
-    }
-
-    /// Atomically accept a proof-bound imported capsule and schedule its paused
-    /// instance. Exact accepted retries perform no writes. The trusted host
-    /// must obtain app/backend ownership acknowledgement before calling this.
-    async fn activate_capsule_import(
-        &self,
-        tenant: &TenantId,
-        capsule: CapsuleId,
-        runtime: RuntimeId,
-        instance: InstanceId,
-        now: DateTime<Utc>,
-    ) -> Result<(), StorageError> {
-        let _ = (tenant, capsule, runtime, instance, now);
-        Err(StorageError::Unsupported(
-            "atomic capsule activation".into(),
-        ))
-    }
-
-    /// Atomic snapshot, immutable receipt evidence, current-location aliases,
-    /// pending ownership and import digest. Replays never downgrade outcomes.
-    async fn import_capsule_recovery(
-        &self,
-        capsule_id: CapsuleId,
-        runtime: RuntimeId,
-        snapshot: &crate::restore::InstanceSnapshot,
-        checkpoint: &orch8_types::checkpoint::Checkpoint,
-        effects: Option<&crate::portable_effects::CapsuleEffectImport>,
-    ) -> Result<InstanceId, StorageError> {
-        let _ = (capsule_id, runtime, snapshot, checkpoint, effects);
-        Err(StorageError::Unsupported(
-            "atomic portable effect recovery".into(),
-        ))
-    }
-
-    /// List the universal effect ledger for one runtime-local instance.
-    async fn list_instance_effect_receipts(
-        &self,
-        tenant_id: &TenantId,
-        instance_id: InstanceId,
-        limit: u32,
-    ) -> Result<Vec<EffectReceipt>, StorageError> {
-        let Some(execution) = self
-            .get_continuity_execution_by_instance(tenant_id, instance_id)
-            .await?
-        else {
-            return Ok(Vec::new());
-        };
-        self.list_effect_receipts(tenant_id, execution.continuity_id, limit)
-            .await
-    }
-
-    async fn append_provenance(&self, entry: &ProvenanceEntry) -> Result<(), StorageError>;
-
-    /// Append the report and its provenance atomically while the observed owner and epoch match.
-    /// Returns false on a changed owner or a concurrent append.
-    async fn commit_residency_evaluation(
-        &self,
-        record: &orch8_types::continuity_advanced::RecordedResidencyEvaluation,
-    ) -> Result<bool, StorageError> {
-        let _ = record;
-        Err(StorageError::Unsupported(
-            "stored residency evaluations".into(),
-        ))
-    }
-
-    async fn get_residency_evaluation(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        evaluation_id: uuid::Uuid,
-    ) -> Result<Option<orch8_types::continuity_advanced::RecordedResidencyEvaluation>, StorageError>
-    {
-        let _ = (tenant_id, continuity_id, evaluation_id);
-        Err(StorageError::Unsupported(
-            "stored residency evaluations".into(),
-        ))
-    }
-
-    /// Page typed residency reports newest first using a scoped evaluation ID as the cursor.
-    async fn list_residency_evaluations(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        before: Option<uuid::Uuid>,
-        limit: u32,
-    ) -> Result<Vec<orch8_types::continuity_advanced::ResidencyEvaluationSummary>, StorageError>
-    {
-        let _ = (tenant_id, continuity_id, before, limit);
-        Err(StorageError::Unsupported(
-            "stored residency evaluation inventory".into(),
-        ))
-    }
-
-    /// Return the current chain head without loading the retained history.
-    async fn get_provenance_head(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-    ) -> Result<Option<ProvenanceEntry>, StorageError>;
-
-    /// Read a stored entry by scope and ID without traversing the rooted chain.
-    async fn get_provenance_entry(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        entry_id: uuid::Uuid,
-    ) -> Result<Option<ProvenanceEntry>, StorageError> {
-        let _ = (tenant_id, continuity_id, entry_id);
-        Err(StorageError::Unsupported(
-            "exact provenance entry lookup".into(),
-        ))
-    }
-
-    async fn list_provenance(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        limit: u32,
-    ) -> Result<Vec<ProvenanceEntry>, StorageError>;
-
-    /// Persist a verified federation message exactly once.
-    ///
-    /// Returns `false` when the peer/message tuple was already retained. The
-    /// uniqueness constraint is the replay boundary; callers must verify the
-    /// signature and epoch before invoking this method.
-    async fn accept_federation_message(
-        &self,
-        envelope: &FederationEnvelope,
-        envelope_sha256: &str,
-        accepted_at: DateTime<Utc>,
-    ) -> Result<bool, StorageError>;
-
-    /// Reserve the shared replay key and append typed provenance in one transaction.
-    /// Returns false if the epoch changed, replay was recorded, or another append won.
-    async fn commit_federation_acceptance(
-        &self,
-        record: &orch8_types::continuity_advanced::RecordedFederationAcceptance,
-        replay_until: DateTime<Utc>,
-    ) -> Result<bool, StorageError> {
-        let _ = (record, replay_until);
-        Err(StorageError::Unsupported(
-            "atomic federation acceptance".into(),
-        ))
-    }
-
-    async fn get_federation_acceptance(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        receipt_id: uuid::Uuid,
-    ) -> Result<Option<orch8_types::continuity_advanced::RecordedFederationAcceptance>, StorageError>
-    {
-        let _ = (tenant_id, continuity_id, receipt_id);
-        Err(StorageError::Unsupported(
-            "stored federation acceptance".into(),
-        ))
-    }
-
-    /// Store a signed envelope with its provenance while the reviewed epoch is current.
-    async fn commit_federation_signature(
-        &self,
-        record: &orch8_types::continuity_advanced::RecordedFederationSignature,
-    ) -> Result<bool, StorageError> {
-        let _ = record;
-        Err(StorageError::Unsupported(
-            "stored federation signature".into(),
-        ))
-    }
-
-    async fn get_federation_signature(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        receipt_id: uuid::Uuid,
-    ) -> Result<Option<orch8_types::continuity_advanced::RecordedFederationSignature>, StorageError>
-    {
-        let _ = (tenant_id, continuity_id, receipt_id);
-        Err(StorageError::Unsupported(
-            "stored federation signature".into(),
-        ))
-    }
-
-    // --- Federation transport (trust registry, outbound calls, region fence) ---
-
-    /// Insert or replace a tenant's trust-registry entry for one peer.
-    async fn upsert_federation_peer(
-        &self,
-        peer: &orch8_types::federation::FederationPeerRecord,
-    ) -> Result<(), StorageError>;
-
-    async fn get_federation_peer(
-        &self,
-        tenant_id: &TenantId,
-        peer_id: orch8_types::continuity_advanced::FederationPeerId,
-    ) -> Result<Option<orch8_types::federation::FederationPeerRecord>, StorageError>;
-
-    async fn list_federation_peers(
-        &self,
-        tenant_id: &TenantId,
-    ) -> Result<Vec<orch8_types::federation::FederationPeerRecord>, StorageError>;
-
-    /// Returns `false` when no such entry existed.
-    async fn delete_federation_peer(
-        &self,
-        tenant_id: &TenantId,
-        peer_id: orch8_types::continuity_advanced::FederationPeerId,
-    ) -> Result<bool, StorageError>;
-
-    /// Insert an outbound call unless `(tenant_id, call_id)` already exists.
-    /// Returns `true` when this call inserted the row.
-    async fn create_federation_call(
-        &self,
-        call: &orch8_types::federation::FederationCall,
-    ) -> Result<bool, StorageError>;
-
-    /// Atomically retain the parent claim while inserting the call. `None`
-    /// means claim lost; `Some(false)` means the call already existed.
-    async fn create_federation_call_claimed(
-        &self,
-        call: &orch8_types::federation::FederationCall,
-        claim_token: DateTime<Utc>,
-    ) -> Result<Option<bool>, StorageError>;
-
-    async fn get_federation_call(
-        &self,
-        tenant_id: &TenantId,
-        call_id: Uuid,
-    ) -> Result<Option<orch8_types::federation::FederationCall>, StorageError>;
-
-    /// List locators in call UUID order within the exact tenant and execution.
-    async fn list_federation_call_locators(
-        &self,
-        _tenant_id: &TenantId,
-        _instance_id: InstanceId,
-        _block_id: Option<&BlockId>,
-        _after: Option<Uuid>,
-        _limit: u32,
-    ) -> Result<Vec<orch8_types::federation::FederationCallLocator>, StorageError> {
-        Err(StorageError::Unsupported(
-            "federation call lookup by execution".into(),
-        ))
-    }
-
-    /// Compare-and-swap on `version`: persists `next` (whose `version` must
-    /// be `expected_version + 1`) only if the stored row is still at
-    /// `expected_version`.
-    async fn cas_federation_call(
-        &self,
-        expected_version: u64,
-        next: &orch8_types::federation::FederationCall,
-    ) -> Result<bool, StorageError>;
-
-    /// Calls that are not yet terminal-and-notified and whose `next_poll_at`
-    /// is due, oldest first, across all tenants (poller input).
-    async fn list_due_federation_calls(
-        &self,
-        now: DateTime<Utc>,
-        limit: u32,
-    ) -> Result<Vec<orch8_types::federation::FederationCall>, StorageError>;
-
-    async fn get_region_fence(
-        &self,
-    ) -> Result<Option<orch8_types::federation::RegionFence>, StorageError>;
-
-    /// Install or advance the singleton region fence. `expected_epoch = None`
-    /// only succeeds when no fence exists; otherwise the stored epoch must
-    /// equal `expected_epoch` and `next.epoch` must be exactly one greater.
-    async fn advance_region_fence(
-        &self,
-        expected_epoch: Option<u64>,
-        next: &orch8_types::federation::RegionFence,
-    ) -> Result<bool, StorageError>;
-
-    async fn save_incident_reproduction(
-        &self,
-        reproduction: &DlqIncidentReproduction,
-    ) -> Result<(), StorageError>;
-
-    async fn list_incident_reproductions(
-        &self,
-        tenant_id: &TenantId,
-        fingerprint: &str,
-        limit: u32,
-    ) -> Result<Vec<DlqIncidentReproduction>, StorageError>;
-
-    async fn list_incident_reproductions_after(
-        &self,
-        tenant_id: &TenantId,
-        fingerprint: &str,
-        after: orch8_types::continuity_advanced::IncidentCaseId,
-        limit: u32,
-    ) -> Result<Vec<DlqIncidentReproduction>, StorageError>;
-
-    async fn get_incident_reproduction(
-        &self,
-        tenant_id: &TenantId,
-        fingerprint: &str,
-        id: orch8_types::continuity_advanced::IncidentCaseId,
-    ) -> Result<Option<DlqIncidentReproduction>, StorageError>;
-
-    async fn create_continuation_grant(
-        &self,
-        grant: &ContinuationGrant,
-    ) -> Result<(), StorageError>;
-
-    async fn get_continuation_grant(
-        &self,
-        tenant_id: &TenantId,
-        id: ContinuationGrantId,
-    ) -> Result<Option<ContinuationGrant>, StorageError>;
-
-    /// Atomically consume an active, unexpired grant. A nonce can win once.
-    async fn consume_continuation_grant(
-        &self,
-        tenant_id: &TenantId,
-        id: ContinuationGrantId,
-        nonce_sha256: &str,
-        now: DateTime<Utc>,
-    ) -> Result<bool, StorageError>;
-
-    async fn cas_continuation_grant_state(
-        &self,
-        tenant_id: &TenantId,
-        id: ContinuationGrantId,
-        expected: ContinuationGrantState,
-        next: &ContinuationGrant,
-    ) -> Result<bool, StorageError>;
-
-    async fn save_placement_decision(
-        &self,
-        decision: &PlacementDecision,
-    ) -> Result<(), StorageError>;
-
-    async fn get_placement_decision(
-        &self,
-        tenant_id: &TenantId,
-        id: PlacementDecisionId,
-    ) -> Result<Option<PlacementDecision>, StorageError>;
-
-    async fn create_continuity_stream(&self, stream: &ContinuityStream)
-    -> Result<(), StorageError>;
-
-    async fn get_continuity_stream(
-        &self,
-        tenant_id: &TenantId,
-        stream_id: StreamId,
-    ) -> Result<Option<ContinuityStream>, StorageError>;
-
-    /// Append exactly the next frame in a single transaction. Returns false
-    /// for a stale epoch, expired stream, or non-contiguous sequence number.
-    async fn append_stream_frame(&self, frame: &StreamFrame) -> Result<bool, StorageError>;
-
-    async fn list_stream_frames(
-        &self,
-        tenant_id: &TenantId,
-        stream_id: StreamId,
-        after_sequence: Option<u64>,
-        now: DateTime<Utc>,
-        limit: u32,
-    ) -> Result<Vec<StreamFrame>, StorageError>;
-
-    async fn retract_stream_frames(
-        &self,
-        tenant_id: &TenantId,
-        stream_id: StreamId,
-        epoch: ExecutionEpoch,
-        after_sequence: u64,
-    ) -> Result<u64, StorageError>;
-
-    /// Stage immutable, bounded migration bytes until the target verifies the batch.
-    async fn stage_migration_chunk(
-        &self,
-        tenant: &TenantId,
-        digest: &str,
-        index: u32,
-        payload: &[u8],
-    ) -> Result<bool, StorageError> {
-        let _ = (tenant, digest, index, payload);
-        Err(StorageError::Unsupported(
-            "chunked migration imports".into(),
-        ))
-    }
-    async fn read_migration_chunk(
-        &self,
-        tenant: &TenantId,
-        digest: &str,
-        index: u32,
-    ) -> Result<Option<Vec<u8>>, StorageError> {
-        let _ = (tenant, digest, index);
-        Err(StorageError::Unsupported(
-            "chunked migration imports".into(),
-        ))
-    }
-
-    async fn clear_migration_chunks(
-        &self,
-        tenant: &TenantId,
-        digest: &str,
-    ) -> Result<(), StorageError> {
-        let _ = (tenant, digest);
-        Err(StorageError::Unsupported(
-            "chunked migration imports".into(),
-        ))
-    }
-
-    /// Store the first successful receipt and remove staged bytes in one transaction.
-    async fn complete_migration_upload(
-        &self,
-        receipt: &orch8_types::migration::StagedMigrationImportReceipt,
-    ) -> Result<(), StorageError> {
-        let _ = receipt;
-        Err(StorageError::Unsupported(
-            "staged migration import receipts".into(),
-        ))
-    }
-
-    async fn get_migration_upload_receipt(
-        &self,
-        tenant: &TenantId,
-        digest: &str,
-    ) -> Result<Option<orch8_types::migration::StagedMigrationImportReceipt>, StorageError> {
-        let _ = (tenant, digest);
-        Err(StorageError::Unsupported(
-            "staged migration import receipts".into(),
-        ))
-    }
-
-    async fn save_live_migration(
-        &self,
-        record: &orch8_types::continuity_advanced::LiveMigrationRecord,
-    ) -> Result<(), StorageError>;
-
-    async fn get_live_migration(
-        &self,
-        tenant_id: &TenantId,
-        id: orch8_types::continuity_advanced::MigrationPlanId,
-    ) -> Result<Option<orch8_types::continuity_advanced::LiveMigrationRecord>, StorageError>;
-
-    /// Newest saved plans first. The cursor is a plan ID in the same tenant and execution.
-    async fn list_live_migrations(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: orch8_types::continuity::ContinuityId,
-        before: Option<orch8_types::continuity_advanced::MigrationPlanId>,
-        limit: u32,
-    ) -> Result<Vec<orch8_types::continuity_advanced::LiveMigrationSummary>, StorageError> {
-        let _ = (tenant_id, continuity_id, before, limit);
-        Err(StorageError::Unsupported("live migration history".into()))
-    }
-
-    async fn cas_live_migration(
-        &self,
-        tenant_id: &TenantId,
-        expected: &orch8_types::continuity_advanced::LiveMigrationRecord,
-        next: &orch8_types::continuity_advanced::LiveMigrationRecord,
-    ) -> Result<bool, StorageError>;
-
-    /// Atomically advance a migration record, continuity epoch, instance
-    /// sequence/context/state, execution tree, and checkpoint. When
-    /// `forbid_effects_epoch` is set, the transaction fails closed if that
-    /// epoch has any dispatched/committed/unknown/verified effect receipt.
-    async fn commit_live_migration_transition(
-        &self,
-        transition: LiveMigrationTransition<'_>,
-    ) -> Result<bool, StorageError>;
-
-    /// Atomically bind a plan to its unchanged source/effect snapshot, persist
-    /// the run, stop forward admission and park the source. Existing worker
-    /// outcomes remain settleable at the same ownership epoch. A stale source
-    /// returns false; an existing run returns `StorageError::Conflict`. Custom backends
-    /// must implement the transaction; the default refuses this operation.
-    async fn begin_compensation_run(
-        &self,
-        start: CompensationStart<'_>,
-    ) -> Result<bool, StorageError> {
-        let _ = start;
-        Err(StorageError::Unsupported(
-            "atomic compensation startup".into(),
-        ))
-    }
-
-    async fn create_compensation_run(
-        &self,
-        run: &orch8_types::continuity_advanced::CompensationRunRecord,
-    ) -> Result<bool, StorageError>;
-
-    /// The sole active run for a continuity, using the active-run unique
-    /// index. This permits recovery when a legacy creation response was lost.
-    async fn get_active_compensation_run(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-    ) -> Result<Option<orch8_types::continuity_advanced::CompensationRunRecord>, StorageError> {
-        let _ = (tenant_id, continuity_id);
-        Err(StorageError::Unsupported(
-            "active compensation lookup".into(),
-        ))
-    }
-
-    async fn get_compensation_run(
-        &self,
-        tenant_id: &TenantId,
-        id: orch8_types::continuity_advanced::CompensationRunId,
-    ) -> Result<Option<orch8_types::continuity_advanced::CompensationRunRecord>, StorageError>;
-
-    /// Advance progress by exactly one version while preserving tenant,
-    /// continuity, source instance and creation identity. Stale versions or
-    /// changed persisted identity return false; invalid tenant/version inputs
-    /// return `StorageError::Constraint` without writing.
-    async fn cas_compensation_run(
-        &self,
-        tenant_id: &TenantId,
-        expected_version: u64,
-        next: &orch8_types::continuity_advanced::CompensationRunRecord,
-    ) -> Result<bool, StorageError>;
-}
 
 /// Inputs to one atomic live-migration state transition. Grouping the fields
 /// prevents apply and rollback call sites from accidentally swapping adjacent
@@ -6359,98 +4639,6 @@ pub struct LiveMigrationTransition<'a> {
 // ============================================================================
 // Sub-traits 13-15: Continuity evidence and policy stores
 // ============================================================================
-
-#[async_trait]
-pub trait InvariantStore: Send + Sync + 'static {
-    async fn create_workflow_invariant(
-        &self,
-        invariant: &WorkflowInvariant,
-    ) -> Result<(), StorageError>;
-
-    /// List enabled synchronous at-most-once guards of this effect kind.
-    /// Apply tenant/sequence/version, commit-guard and rule/kind predicates
-    /// before the bounded result limit. Unrelated invariants cannot hide policy.
-    async fn list_effect_commit_guards(
-        &self,
-        tenant_id: &TenantId,
-        sequence_id: SequenceId,
-        sequence_version: i32,
-        kind: orch8_types::continuity::EffectKind,
-        limit: u32,
-    ) -> Result<Vec<WorkflowInvariant>, StorageError>;
-
-    async fn list_workflow_invariants(
-        &self,
-        tenant_id: &TenantId,
-        sequence_id: SequenceId,
-        sequence_version: i32,
-        limit: u32,
-    ) -> Result<Vec<WorkflowInvariant>, StorageError>;
-
-    /// Read one enabled rule applicable to the specified tenant, sequence and version.
-    async fn get_enabled_workflow_invariant(
-        &self,
-        _tenant_id: &TenantId,
-        _sequence_id: SequenceId,
-        _sequence_version: i32,
-        _id: InvariantId,
-    ) -> Result<Option<WorkflowInvariant>, StorageError> {
-        Err(StorageError::Unsupported(
-            "exact workflow invariant lookup".into(),
-        ))
-    }
-
-    /// Append a deduplicated result. Returns false when the same evidence was
-    /// already evaluated for this tenant.
-    async fn append_invariant_result(
-        &self,
-        tenant_id: &TenantId,
-        result: &InvariantResult,
-    ) -> Result<bool, StorageError>;
-
-    async fn list_invariant_results(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        limit: u32,
-    ) -> Result<Vec<InvariantResult>, StorageError>;
-
-    async fn get_invariant_result(
-        &self,
-        _tenant_id: &TenantId,
-        _continuity_id: ContinuityId,
-        _id: InvariantResultId,
-    ) -> Result<Option<InvariantResult>, StorageError> {
-        Err(StorageError::Unsupported(
-            "exact invariant result lookup".into(),
-        ))
-    }
-
-    async fn save_what_if_run(
-        &self,
-        run: &orch8_types::continuity_advanced::WhatIfRunRecord,
-    ) -> Result<(), StorageError>;
-
-    async fn list_what_if_runs(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        limit: u32,
-    ) -> Result<Vec<orch8_types::continuity_advanced::WhatIfRunRecord>, StorageError>;
-}
-
-#[async_trait]
-pub trait EvaluationStore: Send + Sync + 'static {
-    /// Append a direct or deferred score exactly once by tenant/dedupe key.
-    async fn append_evaluation_score(&self, score: &EvaluationScore) -> Result<bool, StorageError>;
-
-    async fn list_evaluation_scores(
-        &self,
-        tenant_id: &TenantId,
-        continuity_id: ContinuityId,
-        limit: u32,
-    ) -> Result<Vec<EvaluationScore>, StorageError>;
-}
 
 #[async_trait]
 pub trait AttentionStore: Send + Sync + 'static {
@@ -6771,30 +4959,20 @@ pub trait TenancyStore: Send + Sync + 'static {
     ) -> Result<bool, StorageError>;
 }
 
-/// The core storage abstraction.
+/// Full-service workflow persistence with explicit optional domain access.
+/// Optional domains are obtained through [`OptionalCapabilities`] accessors;
+/// limited implementations can return [`StorageError::Unsupported`].
 ///
 /// Object-safe for `dyn StorageBackend` dispatch.
 /// Every method returns `Result<T, StorageError>`.
 /// Batch methods exist for hot paths.
 ///
-/// `StorageBackend` is a supertrait of all domain-scoped sub-traits.
-/// Any type implementing all sub-traits automatically implements
+/// Any type implementing the core and service sub-traits automatically implements
 /// `StorageBackend` via the blanket impl below.
 pub trait StorageBackend:
-    SequenceStore
-    + InstanceStore
-    + ExecutionTreeStore
-    + OutputStore
-    + SignalStore
-    + WorkerStore
-    + SchedulingStore
+    CoreStorage
     + AdminStore
     + TelemetryStore
-    + ResourceStore
-    + MobileSyncStore
-    + ContinuityStore
-    + InvariantStore
-    + EvaluationStore
     + AttentionStore
     + AiStore
     + TenancyStore
@@ -6808,20 +4986,9 @@ pub trait StorageBackend:
 /// Blanket impl: any type implementing all sub-traits automatically
 /// implements `StorageBackend`.
 impl<T> StorageBackend for T where
-    T: SequenceStore
-        + InstanceStore
-        + ExecutionTreeStore
-        + OutputStore
-        + SignalStore
-        + WorkerStore
-        + SchedulingStore
+    T: CoreStorage
         + AdminStore
         + TelemetryStore
-        + ResourceStore
-        + MobileSyncStore
-        + ContinuityStore
-        + InvariantStore
-        + EvaluationStore
         + AttentionStore
         + AiStore
         + TenancyStore

@@ -238,24 +238,32 @@ impl<'a> EffectGuard<'a> {
             return Err(EngineError::ClaimLost { instance_id });
         }
 
-        if let Some(mut unresolved) = storage
-            .find_unresolved_effect_receipt(
-                tenant_id,
-                execution.continuity_id,
-                instance_id,
-                block_id,
-                attempt,
-            )
-            .await?
+        if let Some(mut unresolved) = async {
+            storage
+                .continuity()?
+                .find_unresolved_effect_receipt(
+                    tenant_id,
+                    execution.continuity_id,
+                    instance_id,
+                    block_id,
+                    attempt,
+                )
+                .await
+        }
+        .await?
         {
             if unresolved.state == EffectState::Dispatched {
                 let expected = unresolved.state;
                 unresolved
                     .transition(EffectState::Unknown, Utc::now())
                     .map_err(|error| EngineError::EffectTransition(error.to_string()))?;
-                let _ = storage
-                    .cas_effect_receipt(tenant_id, unresolved.id, expected, &unresolved)
-                    .await?;
+                let _ = async {
+                    storage
+                        .continuity()?
+                        .cas_effect_receipt(tenant_id, unresolved.id, expected, &unresolved)
+                        .await
+                }
+                .await?;
             }
             return Err(blocked(&unresolved));
         }
@@ -289,7 +297,13 @@ impl<'a> EffectGuard<'a> {
             created_at: now,
             updated_at: now,
         };
-        let receipt = storage.ensure_effect_attempt(&candidate, legacy_id).await?;
+        let receipt = async {
+            storage
+                .continuity()?
+                .ensure_effect_attempt(&candidate, legacy_id)
+                .await
+        }
+        .await?;
         candidate.id = receipt.id;
         if !same_effect_identity(&receipt, &candidate) {
             return Err(EngineError::InvalidConfig(
@@ -332,13 +346,14 @@ impl<'a> EffectGuard<'a> {
     }
 
     pub(crate) async fn refresh(&mut self) -> Result<(), EngineError> {
-        let current = self
-            .storage
-            .get_effect_receipt(&self.receipt.tenant_id, self.receipt.id)
-            .await?
-            .ok_or_else(|| {
-                EngineError::InvalidConfig("native effect receipt disappeared".into())
-            })?;
+        let current = async {
+            self.storage
+                .continuity()?
+                .get_effect_receipt(&self.receipt.tenant_id, self.receipt.id)
+                .await
+        }
+        .await?
+        .ok_or_else(|| EngineError::InvalidConfig("native effect receipt disappeared".into()))?;
         if !same_effect_identity(&current, &self.receipt) {
             return Err(EngineError::InvalidConfig(
                 "native effect identity changed".into(),
@@ -374,15 +389,18 @@ impl<'a> EffectGuard<'a> {
         updated
             .transition(EffectState::Dispatched, Utc::now())
             .map_err(|error| EngineError::EffectTransition(error.to_string()))?;
-        match self
-            .storage
-            .dispatch_effect_receipt_owned(
-                &updated.tenant_id,
-                &updated,
-                &self.fence,
-                !guards.is_empty(),
-            )
-            .await?
+        match async {
+            self.storage
+                .continuity()?
+                .dispatch_effect_receipt_owned(
+                    &updated.tenant_id,
+                    &updated,
+                    &self.fence,
+                    !guards.is_empty(),
+                )
+                .await
+        }
+        .await?
         {
             EffectDispatchOutcome::Dispatched => {
                 self.receipt = updated;
@@ -418,11 +436,14 @@ impl<'a> EffectGuard<'a> {
                 })
             }
             EffectDispatchOutcome::Stale => {
-                let current = self
-                    .storage
-                    .get_effect_receipt(&updated.tenant_id, updated.id)
-                    .await?
-                    .unwrap_or(self.receipt.clone());
+                let current = async {
+                    self.storage
+                        .continuity()?
+                        .get_effect_receipt(&updated.tenant_id, updated.id)
+                        .await
+                }
+                .await?
+                .unwrap_or(self.receipt.clone());
                 if matches!(current.state, EffectState::Planned | EffectState::Prepared) {
                     Err(EngineError::ClaimLost {
                         instance_id: self.fence.instance_id,
@@ -440,16 +461,22 @@ impl<'a> EffectGuard<'a> {
         updated
             .transition(next, Utc::now())
             .map_err(|error| EngineError::EffectTransition(error.to_string()))?;
-        if !self
-            .storage
-            .cas_effect_receipt(&updated.tenant_id, updated.id, expected, &updated)
-            .await?
+        if !async {
+            self.storage
+                .continuity()?
+                .cas_effect_receipt(&updated.tenant_id, updated.id, expected, &updated)
+                .await
+        }
+        .await?
         {
-            let current = self
-                .storage
-                .get_effect_receipt(&updated.tenant_id, updated.id)
-                .await?
-                .unwrap_or(self.receipt.clone());
+            let current = async {
+                self.storage
+                    .continuity()?
+                    .get_effect_receipt(&updated.tenant_id, updated.id)
+                    .await
+            }
+            .await?
+            .unwrap_or(self.receipt.clone());
             return Err(blocked(&current));
         }
         self.receipt = updated;
@@ -482,7 +509,13 @@ pub async fn ensure_effect_scope(
         state: OwnershipState::Owned,
         updated_at: now,
     };
-    Ok(storage.ensure_continuity_execution(&candidate).await?)
+    Ok(async {
+        storage
+            .continuity()?
+            .ensure_continuity_execution(&candidate)
+            .await
+    }
+    .await?)
 }
 
 fn deterministic_scope_uuid(domain: &[u8], instance_id: InstanceId) -> Uuid {
@@ -508,15 +541,19 @@ async fn load_effect_commit_guards(
     let Some(sequence) = storage.get_sequence(instance.sequence_id).await? else {
         return Ok(Vec::new());
     };
-    let invariants = storage
-        .load_effect_guards(
-            &receipt.tenant_id,
-            receipt.continuity_id,
-            sequence.id,
-            sequence.version,
-            Some(receipt.kind),
-        )
-        .await?;
+    let invariants = async {
+        storage
+            .continuity()?
+            .load_effect_guards(
+                &receipt.tenant_id,
+                receipt.continuity_id,
+                sequence.id,
+                sequence.version,
+                Some(receipt.kind),
+            )
+            .await
+    }
+    .await?;
     Ok(invariants
         .into_iter()
         .filter(|invariant| {
@@ -536,14 +573,18 @@ async fn record_effect_guard_results(
     current_epoch: ExecutionEpoch,
     include_candidate: bool,
 ) -> Result<(), EngineError> {
-    let audit = storage
-        .audit_effect_at_most_once(
-            &candidate.tenant_id,
-            candidate.continuity_id,
-            candidate.kind,
-            include_candidate.then_some(candidate),
-        )
-        .await?;
+    let audit = async {
+        storage
+            .continuity()?
+            .audit_effect_at_most_once(
+                &candidate.tenant_id,
+                candidate.continuity_id,
+                candidate.kind,
+                include_candidate.then_some(candidate),
+            )
+            .await
+    }
+    .await?;
     let now = Utc::now();
     for invariant in guards {
         let result = crate::continuity_advanced::evaluate_effect_audit(
@@ -554,9 +595,13 @@ async fn record_effect_guard_results(
             include_candidate,
             now,
         );
-        let _ = storage
-            .append_invariant_result(&candidate.tenant_id, &result)
-            .await?;
+        let _ = async {
+            storage
+                .invariants()?
+                .append_invariant_result(&candidate.tenant_id, &result)
+                .await
+        }
+        .await?;
     }
     Ok(())
 }
@@ -625,22 +670,30 @@ async fn bound_effect_receipt_id(
     if let Some(id) = task.effect_id {
         return Ok(Some(id));
     }
-    let Some(execution) = storage
-        .get_continuity_execution_touching_instance(tenant_id, task.instance_id)
-        .await?
+    let Some(execution) = async {
+        storage
+            .continuity()?
+            .get_continuity_execution_touching_instance(tenant_id, task.instance_id)
+            .await
+    }
+    .await?
     else {
         return Ok(None);
     };
-    Ok(storage
-        .find_unresolved_effect_receipt(
-            tenant_id,
-            execution.continuity_id,
-            task.instance_id,
-            &task.block_id,
-            u32::from(task.attempt),
-        )
-        .await?
-        .map(|receipt| receipt.id))
+    Ok(async {
+        storage
+            .continuity()?
+            .find_unresolved_effect_receipt(
+                tenant_id,
+                execution.continuity_id,
+                task.instance_id,
+                &task.block_id,
+                u32::from(task.attempt),
+            )
+            .await
+    }
+    .await?
+    .map(|receipt| receipt.id))
 }
 
 /// Settle the effect receipt bound to a worker task (see
@@ -656,7 +709,14 @@ pub async fn settle_worker_task_effect(
     let Some(id) = bound_effect_receipt_id(storage, tenant_id, task).await? else {
         return Ok(());
     };
-    let Some(mut receipt) = storage.get_effect_receipt(tenant_id, id).await? else {
+    let Some(mut receipt) = async {
+        storage
+            .continuity()?
+            .get_effect_receipt(tenant_id, id)
+            .await
+    }
+    .await?
+    else {
         return Ok(());
     };
     let path: &[EffectState] = match (settlement, receipt.state) {
@@ -679,14 +739,22 @@ pub async fn settle_worker_task_effect(
         receipt
             .transition(*next, Utc::now())
             .map_err(|error| EngineError::EffectTransition(error.to_string()))?;
-        if !storage
-            .cas_effect_receipt(tenant_id, id, expected, &receipt)
-            .await?
+        if !async {
+            storage
+                .continuity()?
+                .cas_effect_receipt(tenant_id, id, expected, &receipt)
+                .await
+        }
+        .await?
         {
-            let current = storage
-                .get_effect_receipt(tenant_id, id)
-                .await?
-                .unwrap_or(receipt);
+            let current = async {
+                storage
+                    .continuity()?
+                    .get_effect_receipt(tenant_id, id)
+                    .await
+            }
+            .await?
+            .unwrap_or(receipt);
             return if current.state == *next || current.state.is_resolved() {
                 Ok(())
             } else {
@@ -741,17 +809,29 @@ pub(crate) async fn stranded_attempt_effect_id(
         });
     }
     let open = match bound_effect_id {
-        Some(id) => storage.get_effect_receipt(tenant_id, id).await?,
+        Some(id) => {
+            async {
+                storage
+                    .continuity()?
+                    .get_effect_receipt(tenant_id, id)
+                    .await
+            }
+            .await?
+        }
         None => {
-            storage
-                .find_unresolved_effect_receipt(
-                    tenant_id,
-                    execution.continuity_id,
-                    task.instance_id,
-                    &task.block_id,
-                    u32::from(task.attempt),
-                )
-                .await?
+            async {
+                storage
+                    .continuity()?
+                    .find_unresolved_effect_receipt(
+                        tenant_id,
+                        execution.continuity_id,
+                        task.instance_id,
+                        &task.block_id,
+                        u32::from(task.attempt),
+                    )
+                    .await
+            }
+            .await?
         }
     };
     if let Some(receipt) = open {
@@ -922,15 +1002,19 @@ pub async fn worker_task_effect_is_ambiguous(
     let Some(id) = bound_effect_receipt_id(storage, tenant_id, task).await? else {
         return Ok(false);
     };
-    Ok(storage
-        .get_effect_receipt(tenant_id, id)
-        .await?
-        .is_some_and(|receipt| {
-            matches!(
-                receipt.state,
-                EffectState::Dispatched | EffectState::Unknown
-            )
-        }))
+    Ok(async {
+        storage
+            .continuity()?
+            .get_effect_receipt(tenant_id, id)
+            .await
+    }
+    .await?
+    .is_some_and(|receipt| {
+        matches!(
+            receipt.state,
+            EffectState::Dispatched | EffectState::Unknown
+        )
+    }))
 }
 
 fn blocked(receipt: &EffectReceipt) -> EngineError {
@@ -1029,13 +1113,12 @@ fn same_effect_identity(left: &EffectReceipt, right: &EffectReceipt) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use orch8_storage::OptionalCapabilities as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use chrono::Utc;
-    use orch8_storage::{
-        ContinuityStore, InstanceStore, InvariantStore, SequenceStore, sqlite::SqliteStorage,
-    };
+    use orch8_storage::{InstanceStore, SequenceStore, sqlite::SqliteStorage};
     use orch8_types::context::ExecutionContext;
     use orch8_types::continuity::{
         ContinuityExecution, ContinuityId, ExecutionEpoch, OwnershipState, RuntimeId,
@@ -1086,10 +1169,14 @@ mod tests {
             state: OwnershipState::Owned,
             updated_at: now,
         };
-        storage
-            .create_continuity_execution(&execution)
-            .await
-            .unwrap();
+        async {
+            storage
+                .continuity()?
+                .create_continuity_execution(&execution)
+                .await
+        }
+        .await
+        .unwrap();
         (storage, instance, execution)
     }
 
@@ -1174,20 +1261,24 @@ mod tests {
             .await
             .unwrap();
         let id = InvariantId::new();
-        storage
-            .create_workflow_invariant(&WorkflowInvariant {
-                id,
-                tenant_id: instance.tenant_id.clone(),
-                sequence_id: instance.sequence_id,
-                sequence_version: Some(1),
-                name: "charge only once".into(),
-                rule: InvariantRule::EffectAtMostOnce { kind },
-                commit_guard: true,
-                enabled: true,
-                created_at: Utc::now(),
-            })
-            .await
-            .unwrap();
+        async {
+            storage
+                .invariants()?
+                .create_workflow_invariant(&WorkflowInvariant {
+                    id,
+                    tenant_id: instance.tenant_id.clone(),
+                    sequence_id: instance.sequence_id,
+                    sequence_version: Some(1),
+                    name: "charge only once".into(),
+                    rule: InvariantRule::EffectAtMostOnce { kind },
+                    commit_guard: true,
+                    enabled: true,
+                    created_at: Utc::now(),
+                })
+                .await
+        }
+        .await
+        .unwrap();
         id
     }
 
@@ -1215,10 +1306,14 @@ mod tests {
             .await
             .unwrap();
 
-        let receipts = storage
-            .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
-            .await
-            .unwrap();
+        let receipts = async {
+            storage
+                .continuity()?
+                .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].state, EffectState::Committed);
         assert_eq!(
@@ -1234,11 +1329,15 @@ mod tests {
     async fn ordinary_instance_gets_a_universal_effect_ledger() {
         let (storage, instance) = ordinary_storage().await;
         assert!(
-            storage
-                .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
-                .await
-                .unwrap()
-                .is_none()
+            async {
+                storage
+                    .continuity()?
+                    .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .is_none()
         );
 
         let guard = EffectGuard::begin(
@@ -1258,15 +1357,23 @@ mod tests {
             .await
             .unwrap();
 
-        let execution = storage
-            .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
-            .await
-            .unwrap()
-            .expect("side-effecting execution must have a durable ledger scope");
-        let receipts = storage
-            .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
-            .await
-            .unwrap();
+        let execution = async {
+            storage
+                .continuity()?
+                .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .expect("side-effecting execution must have a durable ledger scope");
+        let receipts = async {
+            storage
+                .continuity()?
+                .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].state, EffectState::Committed);
     }
@@ -1309,15 +1416,23 @@ mod tests {
             .await
             .unwrap();
 
-        let execution = storage
-            .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
-            .await
-            .unwrap()
-            .unwrap();
-        let receipts = storage
-            .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
-            .await
-            .unwrap();
+        let execution = async {
+            storage
+                .continuity()?
+                .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
+        let receipts = async {
+            storage
+                .continuity()?
+                .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(receipts.len(), 2);
         assert!(
             receipts
@@ -1342,11 +1457,15 @@ mod tests {
         .unwrap();
         assert!(guard.is_none());
         assert!(
-            storage
-                .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
-                .await
-                .unwrap()
-                .is_none()
+            async {
+                storage
+                    .continuity()?
+                    .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -1385,17 +1504,21 @@ mod tests {
                 ..
             })
         ));
-        let unresolved = storage
-            .find_unresolved_effect_receipt(
-                &instance.tenant_id,
-                execution.continuity_id,
-                instance.id,
-                &block,
-                0,
-            )
-            .await
-            .unwrap()
-            .unwrap();
+        let unresolved = async {
+            storage
+                .continuity()?
+                .find_unresolved_effect_receipt(
+                    &instance.tenant_id,
+                    execution.continuity_id,
+                    instance.id,
+                    &block,
+                    0,
+                )
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(unresolved.state, EffectState::Unknown);
     }
 
@@ -1415,11 +1538,15 @@ mod tests {
         .unwrap();
         assert!(guard.is_none());
         assert!(
-            storage
-                .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
-                .await
-                .unwrap()
-                .is_empty()
+            async {
+                storage
+                    .continuity()?
+                    .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
+                    .await
+            }
+            .await
+            .unwrap()
+            .is_empty()
         );
     }
 
@@ -1466,15 +1593,23 @@ mod tests {
             })
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let execution = storage
-            .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
-            .await
-            .unwrap()
-            .expect("real dispatch must create a ledger scope");
-        let receipts = storage
-            .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
-            .await
-            .unwrap();
+        let execution = async {
+            storage
+                .continuity()?
+                .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .expect("real dispatch must create a ledger scope");
+        let receipts = async {
+            storage
+                .continuity()?
+                .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].state, EffectState::Unknown);
     }
@@ -1511,10 +1646,14 @@ mod tests {
             duplicate,
             Err(EngineError::InvariantViolation { .. })
         ));
-        let results = storage
-            .list_invariant_results(&instance.tenant_id, execution.continuity_id, 10)
-            .await
-            .unwrap();
+        let results = async {
+            storage
+                .invariants()?
+                .list_invariant_results(&instance.tenant_id, execution.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].status, EvidenceStatus::Fail);
         assert!(results[0].summary.contains("atomic duplicate refusal=true"));
@@ -1524,12 +1663,16 @@ mod tests {
                 .starts_with("duplicate effect dispatch or commit evidence detected;")
         );
         assert_eq!(
-            storage
-                .get_effect_receipt(&instance.tenant_id, earlier.effect_id())
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
+            async {
+                storage
+                    .continuity()?
+                    .get_effect_receipt(&instance.tenant_id, earlier.effect_id())
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
             EffectState::Prepared
         );
     }
@@ -1576,10 +1719,14 @@ mod tests {
         record_effect_guard_results(&storage, &guards, &receipt, execution.epoch, false)
             .await
             .unwrap();
-        let results = storage
-            .list_invariant_results(&instance.tenant_id, execution.continuity_id, 10)
-            .await
-            .unwrap();
+        let results = async {
+            storage
+                .invariants()?
+                .list_invariant_results(&instance.tenant_id, execution.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(
             results[0].status,
@@ -1631,10 +1778,14 @@ mod tests {
             ));
         }
 
-        let results = storage
-            .list_invariant_results(&instance.tenant_id, execution.continuity_id, 10)
-            .await
-            .unwrap();
+        let results = async {
+            storage
+                .invariants()?
+                .list_invariant_results(&instance.tenant_id, execution.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(
             results
                 .iter()
@@ -1646,10 +1797,14 @@ mod tests {
         assert!(results.iter().any(|result| {
             result.invariant_id == invariant_id && result.status == EvidenceStatus::Pass
         }));
-        let receipts = storage
-            .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
-            .await
-            .unwrap();
+        let receipts = async {
+            storage
+                .continuity()?
+                .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert!(
             results.iter().flat_map(|r| &r.evidence_sha256).all(|hash| {
                 receipts
@@ -1753,24 +1908,36 @@ mod tests {
             .unwrap();
         first_release.notify_one();
         assert!(first.await.unwrap().is_err());
-        let execution = storage
-            .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
-            .await
-            .unwrap()
-            .unwrap();
-        let receipts = storage
-            .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
-            .await
-            .unwrap();
+        let execution = async {
+            storage
+                .continuity()?
+                .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
+        let receipts = async {
+            storage
+                .continuity()?
+                .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].state, EffectState::Dispatched);
         second_release.notify_one();
         second.await.unwrap().unwrap();
         assert_eq!(
-            storage
-                .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
-                .await
-                .unwrap()[0]
+            async {
+                storage
+                    .continuity()?
+                    .list_effect_receipts(&instance.tenant_id, execution.continuity_id, 10)
+                    .await
+            }
+            .await
+            .unwrap()[0]
                 .state,
             EffectState::Committed
         );
@@ -1824,22 +1991,30 @@ mod tests {
             );
         }
         assert_eq!(
-            storage
-                .get_effect_receipt(&instance.tenant_id, guard.receipt.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
+            async {
+                storage
+                    .continuity()?
+                    .get_effect_receipt(&instance.tenant_id, guard.receipt.id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
             EffectState::Prepared
         );
         admission.admit().await.unwrap();
         assert_eq!(
-            storage
-                .get_effect_receipt(&instance.tenant_id, guard.receipt.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
+            async {
+                storage
+                    .continuity()?
+                    .get_effect_receipt(&instance.tenant_id, guard.receipt.id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
             EffectState::Dispatched
         );
     }
@@ -1868,12 +2043,16 @@ mod tests {
             Err(orch8_types::error::StepError::ClaimLost)
         ));
         assert_eq!(
-            storage
-                .get_effect_receipt(&instance.tenant_id, guard.receipt.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
+            async {
+                storage
+                    .continuity()?
+                    .get_effect_receipt(&instance.tenant_id, guard.receipt.id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
             EffectState::Dispatched
         );
     }
@@ -1939,15 +2118,23 @@ mod tests {
             execute_step_dry(&storage, &handlers, native_execution(&instance)).await,
             Err(EngineError::AdmissionBusy { .. })
         ));
-        let ledger = storage
-            .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
-            .await
-            .unwrap()
-            .unwrap();
-        let rows = storage
-            .list_effect_receipts(&instance.tenant_id, ledger.continuity_id, 10)
-            .await
-            .unwrap();
+        let ledger = async {
+            storage
+                .continuity()?
+                .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
+        let rows = async {
+            storage
+                .continuity()?
+                .list_effect_receipts(&instance.tenant_id, ledger.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, EffectState::Prepared);
     }
@@ -2009,12 +2196,16 @@ mod tests {
             "prepared callback dispatched after pause"
         );
         assert_eq!(
-            storage
-                .get_effect_receipt(&instance.tenant_id, id)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
+            async {
+                storage
+                    .continuity()?
+                    .get_effect_receipt(&instance.tenant_id, id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
             EffectState::Prepared
         );
     }
@@ -2040,28 +2231,36 @@ mod tests {
         let mut transferring = execution.clone();
         transferring.state = OwnershipState::Transferring;
         assert!(
-            storage
-                .cas_continuity_owner(
-                    &instance.tenant_id,
-                    execution.continuity_id,
-                    execution.epoch,
-                    execution.owner_runtime_id,
-                    &transferring
-                )
-                .await
-                .unwrap()
+            async {
+                storage
+                    .continuity()?
+                    .cas_continuity_owner(
+                        &instance.tenant_id,
+                        execution.continuity_id,
+                        execution.epoch,
+                        execution.owner_runtime_id,
+                        &transferring,
+                    )
+                    .await
+            }
+            .await
+            .unwrap()
         );
         assert!(
             admission.admit().await.is_err(),
             "prepared callback dispatched after continuity export"
         );
         assert_eq!(
-            storage
-                .get_effect_receipt(&instance.tenant_id, id)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
+            async {
+                storage
+                    .continuity()?
+                    .get_effect_receipt(&instance.tenant_id, id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
             EffectState::Prepared
         );
     }
@@ -2109,12 +2308,16 @@ mod tests {
         assert_ne!(replacement.claimed_at, Some(old));
         assert!(admission.admit().await.is_err());
         assert_eq!(
-            storage
-                .get_effect_receipt(&instance.tenant_id, id)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
+            async {
+                storage
+                    .continuity()?
+                    .get_effect_receipt(&instance.tenant_id, id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
             EffectState::Prepared
         );
         // Fresh work can reuse the safely prepared receipt under its own claim.

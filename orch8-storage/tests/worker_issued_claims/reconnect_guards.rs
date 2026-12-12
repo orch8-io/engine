@@ -1,4 +1,5 @@
 //! Read-side recovery must not restart permanently stopped forward work.
+
 use super::*;
 use orch8_storage::{
     testing::backends::{RawPool, TestBackend},
@@ -112,13 +113,13 @@ orch8_storage::backend_test!(async fn reconnect_skips_retired_identity_without_c
         #[cfg(feature="postgres")]
         RawPool::Postgres(pool) => {sqlx::query("INSERT INTO physical_instance_retirements VALUES($1,$2,$3,$4,$5)").bind(blocked.instance_id.into_uuid()).bind("issued-claims").bind(continuity).bind(capsule).bind(now).execute(pool).await.unwrap();}
     }
-    assert!(b.storage.is_physical_instance_retired(blocked.instance_id).await.unwrap());
+    assert!(async { b.storage.continuity()?.is_physical_instance_retired(blocked.instance_id).await }.await.unwrap());
     hidden(&b,&blocked).await;
 });
 orch8_storage::backend_test!(async fn reconnect_skips_compensating_forward_work_before_limit(b) {
     let blocked = held(&b).await;
     let owner = ContinuityExecution {continuity_id:ContinuityId::new(), tenant_id:TenantId::unchecked("issued-claims"), current_instance_id:blocked.instance_id, owner_runtime_id:RuntimeId::new(), epoch:ExecutionEpoch::initial(), state:OwnershipState::Compensating, updated_at:Utc::now()};
-    b.storage.create_continuity_execution(&owner).await.unwrap();
+    async { b.storage.continuity()?.create_continuity_execution(&owner).await }.await.unwrap();
     hidden(&b,&blocked).await;
 });
 async fn age(b: &TestBackend, task: &WorkerTask, case: u8) {

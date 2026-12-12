@@ -18,6 +18,7 @@
 //! cargo test -p orch8-storage --test security_hardening_2026_06
 //! ```
 
+use orch8_storage::OptionalCapabilities as _;
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
@@ -134,7 +135,14 @@ async fn mobile_command_payload_encrypted_at_rest() {
     .unwrap();
 
     // Raw read (inner): payload is not plaintext.
-    let raw = inner.fetch_pending_commands("dev-1", 10).await.unwrap();
+    let raw = async {
+        inner
+            .mobile_sync()?
+            .fetch_pending_commands("dev-1", 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(raw.len(), 1, "delegation must actually persist the command");
     assert_ne!(
         raw[0].payload, secret_payload,
@@ -217,7 +225,14 @@ async fn command_with_wake_payload_encrypted_at_rest_and_decrypted_for_delivery(
     .await
     .unwrap();
 
-    let raw = inner.fetch_pending_commands("device-a", 10).await.unwrap();
+    let raw = async {
+        inner
+            .mobile_sync()?
+            .fetch_pending_commands("device-a", 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(raw.len(), 1);
     assert!(
         !raw[0].payload.contains("hunter2"),
@@ -237,7 +252,10 @@ async fn device_push_token_is_stored_plaintext_so_wakes_can_be_claimed() {
         .await
         .unwrap();
 
-    let stored = inner.get_mobile_device("device-a").await.unwrap().unwrap();
+    let stored = async { inner.mobile_sync()?.get_mobile_device("device-a").await }
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stored.push_token.as_deref(), Some("token-a"));
     let wakes = enc
         .claim_due_wakes(now, now + Duration::seconds(30), 10)

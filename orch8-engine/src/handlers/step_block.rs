@@ -408,7 +408,9 @@ pub(crate) async fn execute_step_node_with_clock(
     pending_deferrals: Option<&super::step_deferral::PendingStepDeferrals>,
 ) -> Result<bool, EngineError> {
     let local_only = handlers.requires_local_dispatch(&instance.tenant_id);
-    let dispatch_fence = if local_only {
+    let dispatch_fence = if local_only
+        && (step_def.wait_for_input.is_none() || instance.context.runtime.run_id.is_none())
+    {
         None
     } else {
         super::step_dispatch::prepare_dispatch_fence(
@@ -521,15 +523,38 @@ pub(crate) async fn execute_step_node_with_clock(
         // parallel branches overwrite, and at claim time it may still carry a
         // previous step's stamp — either way the timeout baseline would be
         // wrong for this node.
-        let gate_instance = node.started_at.map(|node_started| {
-            let mut patched = instance.clone();
-            patched.context.runtime.current_step = Some(step_def.id.clone());
-            patched.context.runtime.current_step_started_at = Some(node_started);
-            patched
-        });
+        let mut gate_instance = instance.clone();
+        gate_instance.context.runtime.current_step = Some(step_def.id.clone());
+        gate_instance.context.runtime.current_step_started_at =
+            node.started_at.or(instance.context.runtime.started_at);
+        // Node timestamps survive loop/retry resets and cannot identify an
+        // activation. The native token rotates on reset and remains stable
+        // across claims of the same parked gate.
+        let activation = match dispatch_fence.as_ref().map(|fence| &fence.target) {
+            Some(orch8_storage::worker_invocation::WorkerDispatchTarget::Tree {
+                node_id,
+                activation_id,
+            }) if *node_id == node.id => format!("{}:{activation_id}", node.id),
+            // Explicit legacy helpers without a run do not register typed
+            // awaits; retain their historical gate behavior.
+            None if instance.context.runtime.run_id.is_none() => format!(
+                "{}:{}",
+                node.id,
+                node.started_at
+                    .map(|at| at.timestamp_micros())
+                    .unwrap_or_default()
+            ),
+            _ => {
+                return Err(EngineError::ClaimLost {
+                    instance_id: instance.id,
+                });
+            }
+        };
+        gate_instance.metadata[crate::durable_await::ACTIVATION_KEY] =
+            serde_json::json!(activation);
         let deferred = crate::scheduler::check_human_input_at_with_claim(
             storage.as_ref(),
-            gate_instance.as_ref().unwrap_or(instance),
+            &gate_instance,
             step_def,
             human_def,
             clock.now(),
@@ -537,6 +562,15 @@ pub(crate) async fn execute_step_node_with_clock(
         )
         .await?;
         if deferred {
+            if human_def.escalation_handler.is_some()
+                && let Some(wait) = storage
+                    .get_current_await(&instance.tenant_id, instance.id, &step_def.id)
+                    .await?
+                && wait.status == orch8_types::await_record::AwaitStatus::TimedOut
+            {
+                // Durable timeout committed the completion with its output.
+                return Ok(true);
+            }
             // `wait_for_event` steps must register their event wait BEFORE
             // parking — the handler only runs after the gate is satisfied.
             let registration_control =
@@ -1308,7 +1342,8 @@ async fn begin_effect_guard<'a>(
 mod tests {
     use super::*;
     use chrono::Utc;
-    use orch8_storage::{InstanceStore, ResourceStore, sqlite::SqliteStorage};
+    use orch8_storage::OptionalCapabilities as _;
+    use orch8_storage::{InstanceStore, sqlite::SqliteStorage};
     use orch8_types::ids::{InstanceId, Namespace, SequenceId, TenantId};
     use orch8_types::instance::{InstanceState, Priority, TaskInstance};
 
@@ -1346,10 +1381,14 @@ mod tests {
         let instance_id = InstanceId::new();
         seed_instance(&storage, instance_id).await;
         let payload = serde_json::json!({"inflated": true, "n": 42});
-        storage
-            .save_externalized_state(instance_id, "inst:ctx:data:big", &payload)
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .save_externalized_state(instance_id, "inst:ctx:data:big", &payload)
+                .await
+        }
+        .await
+        .unwrap();
 
         let ctx = ExecutionContext {
             data: serde_json::json!({

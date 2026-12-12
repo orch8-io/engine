@@ -187,23 +187,31 @@ async fn assert_preserved(
         "late success/error/retry must not append a new result"
     );
     let value = if let Some(key) = current.output_ref {
-        engine
-            .storage
-            .get_externalized_state(id, &key)
-            .await
-            .unwrap()
-            .unwrap()
+        async {
+            engine
+                .storage
+                .resources()?
+                .get_externalized_state(id, &key)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap()
     } else {
         current.output
     };
     assert_eq!(value, json!({"owner":"replacement"}));
     if cache {
         assert_eq!(
-            engine
-                .storage
-                .get_instance_kv(id, "_cache:result")
-                .await
-                .unwrap(),
+            async {
+                engine
+                    .storage
+                    .resources()?
+                    .get_instance_kv(id, "_cache:result")
+                    .await
+            }
+            .await
+            .unwrap(),
             Some(json!({"owner":"replacement"}))
         );
     }
@@ -434,8 +442,9 @@ async fn preserves_builtin_value(handler_name: &'static str) {
     engine.advance(Duration::from_secs(1));
     engine.tick().await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let resources = engine.storage.resources().unwrap();
     assert_eq!(
-        engine.storage.get_instance_kv(id, "owner").await.unwrap(),
+        resources.get_instance_kv(id, "owner").await.unwrap(),
         Some(json!("replacement"))
     );
     release.notify_one();
@@ -455,7 +464,7 @@ async fn preserves_builtin_value(handler_name: &'static str) {
         InstanceState::Completed
     );
     assert_eq!(
-        engine.storage.get_instance_kv(id, "owner").await.unwrap(),
+        resources.get_instance_kv(id, "owner").await.unwrap(),
         Some(json!("replacement")),
         "a late builtin must not overwrite a replacement execution's state"
     );

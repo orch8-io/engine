@@ -140,11 +140,15 @@ pub(crate) async fn collect_unused_modules(
         &TenantId::unchecked(query.tenant_id.unwrap_or_default()),
     )?;
     let cutoff = chrono::Utc::now() - chrono::Duration::seconds(i64::from(request.grace_seconds));
-    let digests = state
-        .storage
-        .collect_unused_wasm_modules(&tenant, cutoff, request.limit, request.apply)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "WASM module collection"))?;
+    let digests = async {
+        state
+            .storage
+            .resources()?
+            .collect_unused_wasm_modules(&tenant, cutoff, request.limit, request.apply)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "WASM module collection"))?;
     Ok(Json(
         serde_json::json!({"applied":request.apply,"sha256":digests}),
     ))
@@ -176,11 +180,15 @@ pub(crate) async fn upload_module(
         &tenant_ctx,
         &TenantId::unchecked(query.tenant_id.unwrap_or_default()),
     )?;
-    state
-        .storage
-        .put_shared_wasm_module(tenant.as_str(), &digest, bytes)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "WASM module"))?;
+    async {
+        state
+            .storage
+            .resources()?
+            .put_shared_wasm_module(tenant.as_str(), &digest, bytes)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "WASM module"))?;
     Ok(Json(serde_json::json!({
         "sha256": digest.as_str(),
         "source": format!("{WASM_ARTIFACT_SOURCE_PREFIX}{}", digest.as_str()),

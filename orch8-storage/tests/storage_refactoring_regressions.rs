@@ -31,13 +31,12 @@
 //! ```
 
 use chrono::Utc;
+use orch8_storage::OptionalCapabilities as _;
 use serde_json::json;
 use uuid::Uuid;
 
 use orch8_storage::sqlite::SqliteStorage;
-use orch8_storage::{
-    AdminStore, InstanceStore, ResourceStore, SignalStore, TelemetryStore, WorkerStore,
-};
+use orch8_storage::{AdminStore, InstanceStore, SignalStore, TelemetryStore, WorkerStore};
 use orch8_types::context::ExecutionContext;
 use orch8_types::ids::{BlockId, InstanceId, Namespace, SequenceId, TenantId};
 use orch8_types::instance::{InstanceState, Priority, TaskInstance};
@@ -307,9 +306,13 @@ async fn save_externalized_state_preserves_created_at_on_resave() {
     s.create_instance(&inst).await.unwrap();
 
     let ref_key = format!("ctx-{}", Uuid::now_v7());
-    s.save_externalized_state(inst.id, &ref_key, &json!({"v": 1}))
-        .await
-        .unwrap();
+    async {
+        s.resources()?
+            .save_externalized_state(inst.id, &ref_key, &json!({"v": 1}))
+            .await
+    }
+    .await
+    .unwrap();
 
     let created_at_1: String =
         sqlx::query_scalar("SELECT created_at FROM externalized_state WHERE ref_key = ?1")
@@ -319,9 +322,13 @@ async fn save_externalized_state_preserves_created_at_on_resave() {
             .unwrap();
 
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    s.save_externalized_state(inst.id, &ref_key, &json!({"v": 2}))
-        .await
-        .unwrap();
+    async {
+        s.resources()?
+            .save_externalized_state(inst.id, &ref_key, &json!({"v": 2}))
+            .await
+    }
+    .await
+    .unwrap();
 
     let created_at_2: String =
         sqlx::query_scalar("SELECT created_at FROM externalized_state WHERE ref_key = ?1")
@@ -336,11 +343,14 @@ async fn save_externalized_state_preserves_created_at_on_resave() {
     );
 
     // The payload itself must still update.
-    let payload = s
-        .get_externalized_state(inst.id, &ref_key)
-        .await
-        .unwrap()
-        .unwrap();
+    let payload = async {
+        s.resources()?
+            .get_externalized_state(inst.id, &ref_key)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(payload, json!({"v": 2}));
 }
 
@@ -353,9 +363,13 @@ async fn save_externalized_state_preserves_created_at_on_resave_large_payload() 
     let ref_key = format!("ctx-large-{}", Uuid::now_v7());
     // Large enough to cross COMPRESSION_THRESHOLD_BYTES and take the zstd branch.
     let big = json!({"blob": "x".repeat(10_000)});
-    s.save_externalized_state(inst.id, &ref_key, &big)
-        .await
-        .unwrap();
+    async {
+        s.resources()?
+            .save_externalized_state(inst.id, &ref_key, &big)
+            .await
+    }
+    .await
+    .unwrap();
 
     let created_at_1: String =
         sqlx::query_scalar("SELECT created_at FROM externalized_state WHERE ref_key = ?1")
@@ -366,9 +380,13 @@ async fn save_externalized_state_preserves_created_at_on_resave_large_payload() 
 
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let big2 = json!({"blob": "y".repeat(10_000)});
-    s.save_externalized_state(inst.id, &ref_key, &big2)
-        .await
-        .unwrap();
+    async {
+        s.resources()?
+            .save_externalized_state(inst.id, &ref_key, &big2)
+            .await
+    }
+    .await
+    .unwrap();
 
     let created_at_2: String =
         sqlx::query_scalar("SELECT created_at FROM externalized_state WHERE ref_key = ?1")
@@ -382,11 +400,14 @@ async fn save_externalized_state_preserves_created_at_on_resave_large_payload() 
         "re-saving a compressed externalized_state row must preserve the original created_at"
     );
 
-    let payload = s
-        .get_externalized_state(inst.id, &ref_key)
-        .await
-        .unwrap()
-        .unwrap();
+    let payload = async {
+        s.resources()?
+            .get_externalized_state(inst.id, &ref_key)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(payload, big2);
 }
 
@@ -453,7 +474,9 @@ async fn delete_terminal_instances_removes_old_terminal_rows_and_history() {
     // Cutoff between `old`'s backdated timestamp and `fresh`/`running`'s
     // (created at "now" a moment ago) -- only `old` should be swept.
     let cutoff = Utc::now() - chrono::Duration::hours(1);
-    let deleted = s.delete_terminal_instances(cutoff, 100).await.unwrap();
+    let deleted = async { s.resources()?.delete_terminal_instances(cutoff, 100).await }
+        .await
+        .unwrap();
     assert_eq!(deleted, 1, "only the old terminal instance should be swept");
 
     assert!(
@@ -485,7 +508,9 @@ async fn delete_terminal_instances_removes_old_terminal_rows_and_history() {
     );
 
     // Re-running with the same cutoff must be a no-op (idempotent).
-    let deleted_again = s.delete_terminal_instances(cutoff, 100).await.unwrap();
+    let deleted_again = async { s.resources()?.delete_terminal_instances(cutoff, 100).await }
+        .await
+        .unwrap();
     assert_eq!(deleted_again, 0);
 }
 
@@ -638,9 +663,13 @@ async fn delete_sequence_and_purge_leave_no_orphans() {
         .await
         .unwrap();
     assert_eq!(
-        s.delete_terminal_instances(Utc::now() - chrono::Duration::hours(1), 10)
-            .await
-            .unwrap(),
+        async {
+            s.resources()?
+                .delete_terminal_instances(Utc::now() - chrono::Duration::hours(1), 10)
+                .await
+        }
+        .await
+        .unwrap(),
         1
     );
     let dedupe: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM emit_event_dedupe")

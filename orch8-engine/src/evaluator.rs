@@ -8,7 +8,7 @@ use orch8_storage::StorageBackend;
 use orch8_types::execution::{BlockType, ExecutionNode, NodeState};
 use orch8_types::ids::{BlockId, ExecutionNodeId, InstanceId};
 use orch8_types::instance::{InstanceState, TaskInstance};
-use orch8_types::sequence::{BlockDefinition, SequenceDefinition};
+use orch8_types::sequence::{BlockDefinition, SequenceDefinition, for_each_child_slice};
 
 mod dispatch;
 mod sla;
@@ -298,62 +298,6 @@ fn nodes_under_iteration(nodes: &[ExecutionNode]) -> std::collections::HashSet<E
     iterating
 }
 
-/// Invoke `f` for each child block slice of a composite, in the order
-/// `build_nodes` assigns branch indices. The first argument is the branch
-/// index recorded on child nodes: `Some(i)` for branching composites,
-/// `None` for single-body composites (Loop/ForEach/CancellationScope) whose
-/// children carry no branch index. `Step` and `SubSequence` are leaves — a
-/// `SubSequence`'s blocks live in the invoked sequence, not inline.
-fn for_each_child_slice<'a>(
-    block: &'a BlockDefinition,
-    f: &mut impl FnMut(Option<usize>, &'a [BlockDefinition]),
-) {
-    match block {
-        BlockDefinition::Step(_) | BlockDefinition::SubSequence(_) => {}
-        BlockDefinition::Parallel(p) => {
-            for (i, branch) in p.branches.iter().enumerate() {
-                f(Some(i), branch);
-            }
-        }
-        BlockDefinition::Race(r) => {
-            for (i, branch) in r.branches.iter().enumerate() {
-                f(Some(i), branch);
-            }
-        }
-        BlockDefinition::Loop(l) => f(None, &l.body),
-        BlockDefinition::ForEach(fe) => f(None, &fe.body),
-        BlockDefinition::Router(r) => {
-            for (i, route) in r.routes.iter().enumerate() {
-                f(Some(i), &route.blocks);
-            }
-            if let Some(default) = &r.default {
-                f(Some(r.routes.len()), default);
-            }
-        }
-        BlockDefinition::TryCatch(tc) => {
-            f(Some(0), &tc.try_block);
-            f(Some(1), &tc.catch_block);
-            if let Some(finally) = &tc.finally_block {
-                f(Some(2), finally);
-            }
-        }
-        BlockDefinition::ABSplit(ab) => {
-            for (i, variant) in ab.variants.iter().enumerate() {
-                f(Some(i), &variant.blocks);
-            }
-        }
-        BlockDefinition::CancellationScope(cs) => f(None, &cs.blocks),
-        BlockDefinition::Saga(sg) => {
-            for (i, step) in sg.steps.iter().enumerate() {
-                f(Some(i * 2), std::slice::from_ref(&*step.action));
-                if let Some(comp) = &step.compensation {
-                    f(Some(i * 2 + 1), std::slice::from_ref(&**comp));
-                }
-            }
-        }
-    }
-}
-
 /// Recursively build execution nodes from block definitions.
 fn build_nodes(
     instance_id: InstanceId,
@@ -611,6 +555,32 @@ pub async fn evaluate_with_claim_token(
     claim_token: chrono::DateTime<chrono::Utc>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<EvalOutcome, EngineError> {
+    evaluate_preloaded_with_claim_token(
+        storage,
+        handlers,
+        instance,
+        sequence,
+        clock,
+        claim_token,
+        stop,
+        None,
+    )
+    .await
+}
+
+/// Scheduler-only preload: scoped to this captured claim and evaluation.
+/// Public callers continue to load injected blocks through the normal entry.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) async fn evaluate_preloaded_with_claim_token(
+    storage: &Arc<dyn StorageBackend>,
+    handlers: &HandlerRegistry,
+    instance: &TaskInstance,
+    sequence: &SequenceDefinition,
+    clock: &orch8_types::clock::SharedClock,
+    claim_token: chrono::DateTime<chrono::Utc>,
+    stop: &std::sync::atomic::AtomicBool,
+    preloaded_blocks: Option<&[BlockDefinition]>,
+) -> Result<EvalOutcome, EngineError> {
     // Public/direct evaluators also dispatch remote work. Persist the same
     // first-writer run identity as the scheduler before any callback can run;
     // initial_instance below reloads the actual winner of concurrent starts.
@@ -637,7 +607,10 @@ pub async fn evaluate_with_claim_token(
     }
 
     // Merge sequence blocks with any dynamically injected blocks.
-    let blocks = merged_blocks(storage.as_ref(), instance.id, sequence).await?;
+    let blocks = match preloaded_blocks {
+        Some(blocks) => Cow::Borrowed(blocks),
+        None => merged_blocks(storage.as_ref(), instance.id, sequence).await?,
+    };
 
     // Build a flat block map once per evaluation — avoids O(n) recursive scans
     // in find_block on the hot path.
@@ -651,10 +624,13 @@ pub async fn evaluate_with_claim_token(
     // The context tracks staleness: after a storage write that may have mutated
     // tree or instance state, the relevant flag is set so the next iteration
     // re-reads only what changed.
-    let initial_instance = storage
+    let mut initial_instance = storage
         .get_instance(instance.id)
         .await?
         .ok_or_else(|| EngineError::NotFound(format!("instance {}", instance.id)))?;
+    if preloaded_blocks.is_some() {
+        reuse_hydrated_context(instance, &mut initial_instance, claim_token);
+    }
 
     let mut ctx = EvalContext {
         tree: initial_tree,
@@ -2124,10 +2100,14 @@ async fn retire_composite_retry_effects(
     let claim = storage
         .execution_claim()
         .ok_or(EngineError::ClaimLost { instance_id })?;
-    match storage
-        .backend()
-        .retire_composite_retry_effects(tenant_id, instance_id, step_block_ids, claim.token)
-        .await?
+    match async {
+        storage
+            .backend()
+            .continuity()?
+            .retire_composite_retry_effects(tenant_id, instance_id, step_block_ids, claim.token)
+            .await
+    }
+    .await?
     {
         orch8_storage::ClaimedRead::Lost => Err(EngineError::ClaimLost { instance_id }),
         orch8_storage::ClaimedRead::Value(Some(receipt)) => Err(EngineError::EffectBlocked {
@@ -2425,3 +2405,27 @@ pub async fn settle_composite(
 
 #[cfg(test)]
 mod coverage_tests;
+
+/// A preload is only a read optimization. Fresh state and mutation/claim
+/// timestamps must match before using data inflated from the scheduler row.
+fn reuse_hydrated_context(
+    captured: &TaskInstance,
+    durable: &mut TaskInstance,
+    claim_token: chrono::DateTime<chrono::Utc>,
+) {
+    if durable.id == captured.id
+        && durable.sequence_id == captured.sequence_id
+        && durable.tenant_id == captured.tenant_id
+        && durable.state == InstanceState::Running
+        && captured.state == InstanceState::Running
+        && durable.updated_at == captured.updated_at
+        && durable.claimed_at.unwrap_or(durable.updated_at) == claim_token
+        && captured.claimed_at.unwrap_or(captured.updated_at) == claim_token
+    {
+        durable.context.data = captured.context.data.clone();
+    }
+}
+
+#[cfg(test)]
+#[path = "evaluator/preload_tests.rs"]
+mod preload_tests;

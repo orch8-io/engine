@@ -274,14 +274,17 @@ pub(super) async fn dispatch_block(
             }
             // Bump the per-instance step counter so max_steps_per_instance
             // enforcement (checked at the scheduler level) sees accurate counts.
-            // `increment_total_steps` touches only the counter path atomically,
+            // The claimed increment touches only the counter path atomically,
             // so concurrent context mutations made during step execution (e.g.
             // check_human_input's merge_context_data) are not clobbered, and
             // two steps completing in the same tick can't lose an increment.
-            if matches!(result, Ok(true))
-                && let Err(e) = storage.increment_total_steps(instance.id).await
-            {
-                tracing::warn!(instance_id = %instance.id, error = %e, "failed to update step counter");
+            if matches!(result, Ok(true)) {
+                storage
+                    .increment_total_steps_claimed(&instance.tenant_id, instance.id, claim_token)
+                    .await?
+                    .ok_or(EngineError::ClaimLost {
+                        instance_id: instance.id,
+                    })?;
             }
             result
         }

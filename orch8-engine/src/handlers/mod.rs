@@ -135,20 +135,27 @@ impl StepContext {
     /// Read this instance's KV state under its original claim when supplied.
     pub async fn get_state(&self, key: &str) -> Result<Option<serde_json::Value>, StepError> {
         if let Some(token) = self.claim_token {
-            match self
-                .storage
-                .get_instance_kv_claimed(self.instance_id, &self.tenant_id, key, token)
-                .await
-                .map_err(|error| state_storage_error(&error))?
+            match async {
+                self.storage
+                    .resources()?
+                    .get_instance_kv_claimed(self.instance_id, &self.tenant_id, key, token)
+                    .await
+            }
+            .await
+            .map_err(|error| state_storage_error(&error))?
             {
                 orch8_storage::ClaimedRead::Lost => Err(StepError::ClaimLost),
                 orch8_storage::ClaimedRead::Value(value) => Ok(value),
             }
         } else {
-            self.storage
-                .get_instance_kv(self.instance_id, key)
-                .await
-                .map_err(|error| state_storage_error(&error))
+            async {
+                self.storage
+                    .resources()?
+                    .get_instance_kv(self.instance_id, key)
+                    .await
+            }
+            .await
+            .map_err(|error| state_storage_error(&error))
         }
     }
 
@@ -169,19 +176,26 @@ impl StepContext {
             crate::input_schema::validate_state_write(schema, key, value)?;
         }
         if let Some(token) = self.claim_token {
-            if !self
-                .storage
-                .set_instance_kv_claimed(self.instance_id, key, value, token)
-                .await
-                .map_err(|error| state_storage_error(&error))?
+            if !async {
+                self.storage
+                    .resources()?
+                    .set_instance_kv_claimed(self.instance_id, key, value, token)
+                    .await
+            }
+            .await
+            .map_err(|error| state_storage_error(&error))?
             {
                 return Err(StepError::ClaimLost);
             }
         } else {
-            self.storage
-                .set_instance_kv(self.instance_id, key, value)
-                .await
-                .map_err(|error| state_storage_error(&error))?;
+            async {
+                self.storage
+                    .resources()?
+                    .set_instance_kv(self.instance_id, key, value)
+                    .await
+            }
+            .await
+            .map_err(|error| state_storage_error(&error))?;
         }
         Ok(())
     }
@@ -189,19 +203,26 @@ impl StepContext {
     /// Delete this instance's KV state under the original execution claim.
     pub async fn delete_state(&self, key: &str) -> Result<(), StepError> {
         if let Some(token) = self.claim_token {
-            if !self
-                .storage
-                .delete_instance_kv_claimed(self.instance_id, key, token)
-                .await
-                .map_err(|error| state_storage_error(&error))?
+            if !async {
+                self.storage
+                    .resources()?
+                    .delete_instance_kv_claimed(self.instance_id, key, token)
+                    .await
+            }
+            .await
+            .map_err(|error| state_storage_error(&error))?
             {
                 return Err(StepError::ClaimLost);
             }
         } else {
-            self.storage
-                .delete_instance_kv(self.instance_id, key)
-                .await
-                .map_err(|error| state_storage_error(&error))?;
+            async {
+                self.storage
+                    .resources()?
+                    .delete_instance_kv(self.instance_id, key)
+                    .await
+            }
+            .await
+            .map_err(|error| state_storage_error(&error))?;
         }
         Ok(())
     }
@@ -252,6 +273,7 @@ type StepPreparation = Box<
 /// name, it takes precedence over the real handler.
 pub struct HandlerRegistry {
     handlers: HashMap<Arc<str>, StepHandler>,
+    storage_free_builtins: HashSet<Arc<str>>,
     deferred_effect_handlers: HashSet<Arc<str>>,
     prepared_handlers: HashMap<Arc<str>, StepPreparation>,
     resolver: Option<Arc<dyn HandlerResolver>>,
@@ -264,6 +286,7 @@ pub struct HandlerRegistry {
     /// reliability behaviour so the breaker doesn't interfere with other
     /// assertions.
     circuit_breakers: Option<Arc<CircuitBreakerRegistry>>,
+    provenance_key: Option<Arc<(String, ed25519_dalek::SigningKey)>>,
     /// Handler allowlist for sub-tenant-owned sequences (see
     /// [`crate::embed_sandbox`]). Defaults to the conservative built-in set.
     embed_sandbox: Arc<crate::embed_sandbox::SandboxPolicy>,
@@ -273,13 +296,34 @@ impl HandlerRegistry {
     pub fn new() -> Self {
         Self {
             handlers: HashMap::new(),
+            storage_free_builtins: HashSet::new(),
             deferred_effect_handlers: HashSet::new(),
             prepared_handlers: HashMap::new(),
             resolver: None,
             mocks: HashMap::new(),
             circuit_breakers: None,
+            provenance_key: None,
             embed_sandbox: Arc::new(crate::embed_sandbox::SandboxPolicy::default()),
         }
+    }
+
+    /// Install the server's provenance signer for durable worker-report recovery.
+    #[must_use]
+    pub fn with_provenance_signer(
+        mut self,
+        key_id: String,
+        key: ed25519_dalek::SigningKey,
+    ) -> Self {
+        self.provenance_key = Some(Arc::new((key_id, key)));
+        self
+    }
+    pub fn provenance_signer(&self) -> Option<crate::provenance::ProvenanceSigner<'_>> {
+        self.provenance_key
+            .as_ref()
+            .map(|key| crate::provenance::ProvenanceSigner {
+                key_id: &key.0,
+                signing_key: &key.1,
+            })
     }
 
     /// Install the sub-tenant sandbox policy (`[embed] sandbox_handlers`).
@@ -315,10 +359,30 @@ impl HandlerRegistry {
         F: Fn(StepContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<serde_json::Value, StepError>> + Send + 'static,
     {
+        self.storage_free_builtins.remove(name);
         self.deferred_effect_handlers.remove(name);
         self.prepared_handlers.remove(name);
         self.handlers
             .insert(Arc::from(name), Box::new(move |ctx| Box::pin(handler(ctx))));
+    }
+
+    // Only the built-in module may certify a closure as storage-free. Ordinary
+    // registration revokes the certificate, even when overriding a builtin name.
+    pub(crate) fn register_storage_free_builtin<F, Fut>(&mut self, name: &str, handler: F)
+    where
+        F: Fn(StepContext) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<serde_json::Value, StepError>> + Send + 'static,
+    {
+        self.register(name, handler);
+        self.storage_free_builtins.insert(Arc::from(name));
+    }
+
+    pub(crate) fn storage_free_builtin(&self, name: &str) -> Option<&StepHandler> {
+        (self.resolver.is_none()
+            && !self.mocks.contains_key(name)
+            && self.storage_free_builtins.contains(name))
+        .then(|| self.handlers.get(name))
+        .flatten()
     }
 
     /// Register a native handler that admits its opaque effect token immediately

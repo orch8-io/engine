@@ -185,16 +185,20 @@ pub(super) async fn capture(
     execution: &ContinuityExecution,
     expected_instance_updated_at: DateTime<Utc>,
 ) -> Result<LocalMigrationSnapshot, ApiError> {
-    let captured = state
-        .storage
-        .prepare_local_migration_snapshot(&LocalMigrationSnapshotRequest {
-            execution: execution.clone(),
-            migration_id: record.plan.id,
-            expected_instance_updated_at,
-            mobile_access: None,
-        })
-        .await
-        .map_err(|e| ApiError::from_storage(e, "local migration snapshot"))?;
+    let captured = async {
+        state
+            .storage
+            .continuity()?
+            .prepare_local_migration_snapshot(&LocalMigrationSnapshotRequest {
+                execution: execution.clone(),
+                migration_id: record.plan.id,
+                expected_instance_updated_at,
+                mobile_access: None,
+            })
+            .await
+    }
+    .await
+    .map_err(|e| ApiError::from_storage(e, "local migration snapshot"))?;
     let LocalMigrationSnapshotCapture::Ready(snapshot) = captured else {
         return Err(ApiError::Conflict(
             "migration source is no longer at a safe unchanged local boundary".into(),
@@ -237,8 +241,8 @@ pub(super) async fn prepare(
         ));
     }
     let source_sha = hex_sha256(&plain);
-    if let Some(bytes) = state
-        .storage
+    let resources = state.resource_store("local recovery retry")?;
+    if let Some(bytes) = resources
         .get_artifact(&snapshot.artifact_key)
         .await
         .map_err(|e| ApiError::from_storage(e, "local recovery retry"))?
@@ -272,8 +276,7 @@ pub(super) async fn prepare(
             "local recovery envelope exceeds 96 MiB".into(),
         ));
     }
-    let result = state
-        .storage
+    let result = resources
         .put_artifact_with_id(
             snapshot.source.instance.id,
             record.plan.id.into_uuid(),
@@ -291,7 +294,7 @@ pub(super) async fn prepare(
         Err(error) => {
             // A Create conflict or lost upload acknowledgement can recover the
             // prior signed bytes. Never overwrite the original plan's artifact.
-            match state.storage.get_artifact(&snapshot.artifact_key).await {
+            match resources.get_artifact(&snapshot.artifact_key).await {
                 Ok(Some(existing)) => existing,
                 _ => return Err(ApiError::from_storage(error, "local recovery artifact")),
             }
@@ -333,12 +336,16 @@ pub(super) async fn load(
     let rollback_capsule = record.rollback_capsule.as_ref().ok_or_else(|| {
         ApiError::Conflict("migration has no retained pre-migration capsule".into())
     })?;
-    let capsule_payload = state
-        .storage
-        .get_artifact(&rollback_capsule.payload_artifact.key)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "rollback capsule"))?
-        .ok_or_else(|| ApiError::Conflict("rollback capsule artifact is unavailable".into()))?;
+    let capsule_payload = async {
+        state
+            .storage
+            .resources()?
+            .get_artifact(&rollback_capsule.payload_artifact.key)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "rollback capsule"))?
+    .ok_or_else(|| ApiError::Conflict("rollback capsule artifact is unavailable".into()))?;
     if capsule_payload.len() as u64 != rollback_capsule.payload_artifact.bytes
         || hex_sha256(&capsule_payload) != rollback_capsule.payload_artifact.sha256
     {

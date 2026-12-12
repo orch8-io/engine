@@ -75,11 +75,15 @@ pub(super) async fn claim_delegation(
         authority_expires_at: binding.as_ref().map(|binding| binding.0.expires_at),
     };
     request.validate().map_err(storage_error)?;
-    if let Some(receipt) = state
-        .storage
-        .get_delegation_publication(&tenant, request.delegation.id.into_uuid())
-        .await
-        .map_err(storage_error)?
+    if let Some(receipt) = async {
+        state
+            .storage
+            .continuity()?
+            .get_delegation_publication(&tenant, request.delegation.id.into_uuid())
+            .await
+    }
+    .await
+    .map_err(storage_error)?
     {
         return if receipt.matches(&request).map_err(storage_error)? {
             Ok(response(receipt))
@@ -109,11 +113,15 @@ pub(super) async fn claim_delegation(
     let entry = entry(&state, &execution, &payload).await?;
     let mut intent = prepare(&state, request, execution.clone(), sequence, entry).await?;
     for _ in 0..8 {
-        match state
-            .storage
-            .publish_delegation(&intent)
-            .await
-            .map_err(storage_error)?
+        match async {
+            state
+                .storage
+                .continuity()?
+                .publish_delegation(&intent)
+                .await
+        }
+        .await
+        .map_err(storage_error)?
         {
             DelegationPublishResult::Published(receipt) => return Ok(response(*receipt)),
             DelegationPublishResult::ProvenanceChanged => {
@@ -179,24 +187,32 @@ async fn execution(
     request: &DelegationRequest,
 ) -> Result<ContinuityExecution, ApiError> {
     let d = &request.delegation;
-    state
-        .storage
-        .get_continuity_execution(&d.tenant_id, d.parent_continuity_id)
-        .await
-        .map_err(storage_error)?
-        .ok_or_else(|| ApiError::NotFound("delegation execution".into()))
+    async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&d.tenant_id, d.parent_continuity_id)
+            .await
+    }
+    .await
+    .map_err(storage_error)?
+    .ok_or_else(|| ApiError::NotFound("delegation execution".into()))
 }
 async fn entry(
     state: &AppState,
     execution: &ContinuityExecution,
     payload: &str,
 ) -> Result<orch8_types::continuity::ProvenanceEntry, ApiError> {
-    let previous = state
-        .storage
-        .get_provenance_head(&execution.tenant_id, execution.continuity_id)
-        .await
-        .map_err(storage_error)?
-        .map(|entry| entry.entry_sha256);
+    let previous = async {
+        state
+            .storage
+            .continuity()?
+            .get_provenance_head(&execution.tenant_id, execution.continuity_id)
+            .await
+    }
+    .await
+    .map_err(storage_error)?
+    .map(|entry| entry.entry_sha256);
     let mut entry = orch8_engine::continuity::build_provenance_entry_with_summary(
         execution,
         "device_delegation",

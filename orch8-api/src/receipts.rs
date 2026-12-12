@@ -123,11 +123,15 @@ pub async fn export_instance_receipts(
 ) -> Result<Response, ApiError> {
     let crypto = crypto(&state)?;
     let tenant_id = receipt_instance_tenant(&state, &tenant_ctx, id, query).await?;
-    let receipts = state
-        .storage
-        .list_instance_effect_receipts(&tenant_id, id, RECEIPTS_PER_INSTANCE)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "effect receipts"))?;
+    let receipts = async {
+        state
+            .storage
+            .continuity()?
+            .list_instance_effect_receipts(&tenant_id, id, RECEIPTS_PER_INSTANCE)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "effect receipts"))?;
     let body = build_bundle(
         tenant_id.as_str(),
         BundleScope::Instance {
@@ -187,13 +191,17 @@ pub async fn export_exact_receipt(
 ) -> Result<Response, ApiError> {
     let crypto = crypto(&state)?;
     let tenant_id = receipt_instance_tenant(&state, &tenant_ctx, id, query).await?;
-    let receipt = state
-        .storage
-        .get_effect_receipt(&tenant_id, receipt_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "effect receipt"))?
-        .filter(|row| row.tenant_id == tenant_id && row.instance_id == id && row.id == receipt_id)
-        .ok_or_else(|| ApiError::NotFound("effect receipt".into()))?;
+    let receipt = async {
+        state
+            .storage
+            .continuity()?
+            .get_effect_receipt(&tenant_id, receipt_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "effect receipt"))?
+    .filter(|row| row.tenant_id == tenant_id && row.instance_id == id && row.id == receipt_id)
+    .ok_or_else(|| ApiError::NotFound("effect receipt".into()))?;
     let body = build_bundle(
         tenant_id.as_str(),
         BundleScope::Receipt {
@@ -301,11 +309,15 @@ async fn receipts_in_window(
                 return Ok((receipts, true));
             }
             scanned += 1;
-            let ledger = state
-                .storage
-                .list_instance_effect_receipts(tenant_id, instance.id, RECEIPTS_PER_INSTANCE)
-                .await
-                .map_err(|error| ApiError::from_storage(error, "effect receipts"))?;
+            let ledger = async {
+                state
+                    .storage
+                    .continuity()?
+                    .list_instance_effect_receipts(tenant_id, instance.id, RECEIPTS_PER_INSTANCE)
+                    .await
+            }
+            .await
+            .map_err(|error| ApiError::from_storage(error, "effect receipts"))?;
             receipts.extend(
                 ledger
                     .into_iter()

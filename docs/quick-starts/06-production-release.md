@@ -41,10 +41,10 @@ Wait until the service is healthy before migrating.
 orch8 migrate --database-url "$ORCH8_DATABASE_URL"
 ```
 
-For a single developer process, automatic migrations are convenient. In a
-rolling production deployment, run migrations from CI or an init job before
-starting the new server fleet. This prevents every replica from racing to own a
-schema change.
+For a single developer process, automatic migrations are convenient. In
+production, run migrations from CI or an init job before starting the new
+fleet so only one process owns the schema change. Upgrades to 0.8.0 also
+require a [PostgreSQL writer cutover](../DEPLOYMENT.md#postgresql-release-qualification).
 
 ## 3. Start an authenticated PostgreSQL server
 

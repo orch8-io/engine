@@ -1,6 +1,7 @@
 use super::*;
 use crate::{MobileEngineConfig, storage::scopes::CatalogScope};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use orch8_storage::OptionalCapabilities as _;
 use std::{
     collections::HashSet,
     sync::Mutex,
@@ -87,6 +88,28 @@ impl MobileCatalogStepHandler for Echo {
         Ok(r#"{"ok":true}"#.into())
     }
 }
+// Public SDK engines share the process-wide physical admission budget even
+// across parallel tests. Capacity refusal is retryable; ownership/auth failures
+// are not. Keep the real budget instead of isolating or enlarging it here.
+fn start_when_admitted(run: &MobileCatalogRun) {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        match run.start() {
+            Ok(()) => return,
+            Err(MobileError::ResourceLimit { detail })
+                if detail == "catalog materialization capacity is occupied" =>
+            {
+                assert!(
+                    Instant::now() < until,
+                    "materialization admission did not become available"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("scoped run start failed: {error}"),
+        }
+    }
+}
+
 fn advance(
     engine: &MobileEngine,
     run: &MobileCatalogRun,
@@ -133,7 +156,7 @@ fn public_four_scope_dispatch_uses_contextual_callbacks_and_never_exposes_foreig
             let mut changed = request("same-key");
             changed.input_json = "{}".into();
             assert!(catalog.prepare_run(changed).is_err());
-            run.start().unwrap();
+            start_when_admitted(&run);
             let completed = advance(&engine, &run, InstanceStateKind::Completed);
             assert_eq!(completed.account_id, account.account_id());
             assert_eq!(completed.catalog_id, catalog.catalog_id());
@@ -188,7 +211,7 @@ fn public_parallel_approvals_have_real_pending_steps_and_reject_stale_versions_i
                 )
                 .unwrap();
             let run = catalog.prepare_run(request("answers")).unwrap();
-            run.start().unwrap();
+            start_when_admitted(&run);
             let waiting = advance(&engine, &run, InstanceStateKind::Waiting);
             assert_eq!(waiting.pending_steps, ["left", "right"]);
             assert!(
@@ -486,9 +509,7 @@ fn export_scoped_sdk_fixture_for_wrappers() {
 
 fn export_capsule_signing_fixture(destination: &std::path::Path) -> serde_json::Value {
     use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder};
-    use orch8_storage::{
-        ContinuityStore as _, InstanceStore as _, ResourceStore as _, SequenceStore as _,
-    };
+    use orch8_storage::{InstanceStore as _, SequenceStore as _};
     use orch8_types::continuity::{
         ContinuityExecution, ContinuityId, ExecutionEpoch, OwnershipState, RuntimeId,
     };
@@ -515,29 +536,37 @@ fn export_capsule_signing_fixture(destination: &std::path::Path) -> serde_json::
     engine.runtime.block_on(async {
         engine.sqlite.create_sequence(&sequence).await.unwrap();
         engine.sqlite.create_instance(&instance).await.unwrap();
-        engine
-            .sqlite
-            .save_checkpoint(&orch8_types::checkpoint::Checkpoint {
-                id: uuid::Uuid::now_v7(),
-                instance_id: instance.id,
-                checkpoint_data: serde_json::json!({"safe_boundary":"offline"}),
-                created_at: chrono::Utc::now(),
-            })
-            .await
-            .unwrap();
-        engine
-            .sqlite
-            .create_continuity_execution(&ContinuityExecution {
-                continuity_id,
-                tenant_id: instance.tenant_id.clone(),
-                current_instance_id: instance.id,
-                owner_runtime_id: RuntimeId::new(),
-                epoch: ExecutionEpoch::initial(),
-                state: OwnershipState::Owned,
-                updated_at: chrono::Utc::now(),
-            })
-            .await
-            .unwrap();
+        async {
+            engine
+                .sqlite
+                .resources()?
+                .save_checkpoint(&orch8_types::checkpoint::Checkpoint {
+                    id: uuid::Uuid::now_v7(),
+                    instance_id: instance.id,
+                    checkpoint_data: serde_json::json!({"safe_boundary":"offline"}),
+                    created_at: chrono::Utc::now(),
+                })
+                .await
+        }
+        .await
+        .unwrap();
+        async {
+            engine
+                .sqlite
+                .continuity()?
+                .create_continuity_execution(&ContinuityExecution {
+                    continuity_id,
+                    tenant_id: instance.tenant_id.clone(),
+                    current_instance_id: instance.id,
+                    owner_runtime_id: RuntimeId::new(),
+                    epoch: ExecutionEpoch::initial(),
+                    state: OwnershipState::Owned,
+                    updated_at: chrono::Utc::now(),
+                })
+                .await
+        }
+        .await
+        .unwrap();
     });
     checkpoint_and_close(&engine);
     serde_json::json!({"sourceInstance":instance.id,"continuityId":continuity_id,"sequence":sequence})

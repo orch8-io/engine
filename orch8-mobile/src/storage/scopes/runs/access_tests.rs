@@ -542,9 +542,17 @@ async fn legacy_listener_callbacks_do_not_deliver_catalog_run_data_or_pending_st
             .await
             .unwrap();
         let corrupt = scoped_run(&mobile, "corrupt", "one").await;
-        sqlx::query("UPDATE task_instances SET context='invalid-json',state=?2 WHERE id=?1")
+        sqlite
+            .update_instance_state(corrupt, state, None)
+            .await
+            .unwrap();
+        // Corruption injection must also bypass the new JSON-consuming
+        // mutation guards in this isolated fixture. Production guards remain
+        // intact; this test exercises privacy after on-disk corruption.
+        sqlx::raw_sql("DROP TRIGGER cancel_inactive_instance_awaits; DROP TRIGGER terminal_active_dispatch_fence;")
+            .execute(mobile.pool()).await.unwrap();
+        sqlx::query("UPDATE task_instances SET context='invalid-json' WHERE id=?1")
             .bind(corrupt.to_string())
-            .bind(state.to_string())
             .execute(mobile.pool())
             .await
             .unwrap();

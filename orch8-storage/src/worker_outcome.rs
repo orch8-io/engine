@@ -16,6 +16,7 @@ use uuid::Uuid;
 /// Private fields prevent changing the result after deriving its receipt identity.
 #[derive(Clone)]
 pub struct WorkerCompletion {
+    pub(crate) report: Option<crate::worker_report::WorkerReportSubmission>,
     pub(crate) output: Value,
     pub(crate) logical_sha256: String,
     pub(crate) stored_sha256: String,
@@ -64,6 +65,7 @@ impl WorkerCompletion {
             .filter(|id| id.len() <= 256)
             .map(str::to_owned);
         Self {
+            report: None,
             output,
             stored_sha256: logical_sha256.clone(),
             logical_sha256,
@@ -73,6 +75,11 @@ impl WorkerCompletion {
             reconciliation: None,
             callback: None,
         }
+    }
+    #[must_use]
+    pub fn with_report(mut self, report: crate::worker_report::WorkerReportSubmission) -> Self {
+        self.report = Some(report);
+        self
     }
     /// Accept a result only if this exact issued callback is still live at commit.
     #[must_use]
@@ -108,6 +115,7 @@ impl WorkerCompletion {
     }
     pub(crate) fn with_stored_output(&self, output: Value) -> Self {
         Self {
+            report: self.report.clone(),
             stored_sha256: digest(&output),
             output,
             logical_sha256: self.logical_sha256.clone(),
@@ -510,7 +518,14 @@ pub async fn integrate_worker_outcome(
             return Ok(ReconciliationRequired);
         };
         let mailbox = if let Some(id) = crate::delegation_publication::mailbox_id(invocation)? {
-            let Some(publication) = storage.get_delegation_publication(tenant, id).await? else {
+            let Some(publication) = async {
+                storage
+                    .continuity()?
+                    .get_delegation_publication(tenant, id)
+                    .await
+            }
+            .await?
+            else {
                 return Ok(ReconciliationRequired);
             };
             if !publication.matches_outcome(&accepted)? {
@@ -628,10 +643,14 @@ pub async fn project_worker_completion_context(
     if let Some(invocation) = &invocation
         && let Some(id) = crate::delegation_publication::mailbox_id(invocation)?
     {
-        let publication = storage
-            .get_delegation_publication(&instance.tenant_id, id)
-            .await?
-            .ok_or_else(invalid)?;
+        let publication = async {
+            storage
+                .continuity()?
+                .get_delegation_publication(&instance.tenant_id, id)
+                .await
+        }
+        .await?
+        .ok_or_else(invalid)?;
         if invocation.task_id != task.id
             || invocation.instance_id != instance.id
             || invocation.tenant_id != instance.tenant_id

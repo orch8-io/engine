@@ -298,6 +298,26 @@ pub fn routes() -> Router<AppState> {
         .route("/continuity/delegations/{id}", get(get_delegation))
 }
 
+// Adapt optional capability lookup with the same operation context used by
+// its asynchronous storage error. This keeps authorization and validation
+// ahead of capability access without wrapping each operation in a future.
+impl AppState {
+    fn continuity_store(
+        &self,
+        context: &str,
+    ) -> Result<&dyn orch8_storage::ContinuityStore, ApiError> {
+        self.storage
+            .continuity()
+            .map_err(|error| ApiError::from_storage(error, context))
+    }
+
+    fn resource_store(&self, context: &str) -> Result<&dyn orch8_storage::ResourceStore, ApiError> {
+        self.storage
+            .resources()
+            .map_err(|error| ApiError::from_storage(error, context))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct TenantQuery {
     tenant_id: String,
@@ -416,7 +436,7 @@ async fn issue_continuation_grant(
         )
     })?;
     let execution = state
-        .storage
+        .continuity_store("continuity execution")?
         .get_continuity_execution(&tenant_id, body.continuity_id)
         .await
         .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
@@ -428,7 +448,7 @@ async fn issue_continuation_grant(
     }
     let now = Utc::now();
     let destination_is_known = state
-        .storage
+        .continuity_store("runtime capabilities")?
         .get_runtime_capability(&tenant_id, body.destination_runtime_id, now)
         .await
         .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?
@@ -458,7 +478,7 @@ async fn issue_continuation_grant(
     let signed_grant = sign_continuation_grant(grant.clone(), &crypto.signing_key)
         .map_err(|error| ApiError::Internal(error.to_string()))?;
     state
-        .storage
+        .continuity_store("continuation grant")?
         .create_continuation_grant(&grant)
         .await
         .map_err(|error| ApiError::from_storage(error, "continuation grant"))?;
@@ -513,11 +533,15 @@ async fn consume_continuation_grant(
         ));
     }
     let now = Utc::now();
-    let consumed = state
-        .storage
-        .consume_continuation_grant(&tenant_id, grant.id, &hex_sha256(&token), now)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuation grant"))?;
+    let consumed = async {
+        state
+            .storage
+            .continuity()?
+            .consume_continuation_grant(&tenant_id, grant.id, &hex_sha256(&token), now)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuation grant"))?;
     if !consumed {
         return Err(ApiError::Conflict(
             "continuation grant is expired, revoked, invalid, or already consumed".into(),
@@ -573,7 +597,7 @@ async fn create_execution(
             ));
         }
         let registered = state
-            .storage
+            .continuity_store("runtime capabilities")?
             .get_runtime_capability(&tenant_id, body.runtime_id, Utc::now())
             .await
             .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?
@@ -592,7 +616,7 @@ async fn create_execution(
         }
     }
     if let Some(existing) = state
-        .storage
+        .continuity_store("continuity execution")?
         .get_continuity_execution_by_instance(&tenant_id, body.instance_id)
         .await
         .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
@@ -620,7 +644,7 @@ async fn create_execution(
         updated_at: Utc::now(),
     };
     state
-        .storage
+        .continuity_store("continuity execution")?
         .create_continuity_execution(&execution)
         .await
         .map_err(|error| ApiError::from_storage(error, "continuity execution"))?;
@@ -650,12 +674,16 @@ async fn get_execution(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<ContinuityExecution>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound(format!("continuity execution {id}")))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound(format!("continuity execution {id}")))?;
     Ok(Json(execution))
 }
 
@@ -666,18 +694,26 @@ async fn list_locations(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<Vec<orch8_types::continuity::ContinuityLocation>>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    let locations = state
-        .storage
-        .list_continuity_locations(&tenant_id, id, 10_000)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity locations"))?;
-    if locations.is_empty() {
-        let exists = state
+    let locations = async {
+        state
             .storage
-            .get_continuity_execution(&tenant_id, id)
+            .continuity()?
+            .list_continuity_locations(&tenant_id, id, 10_000)
             .await
-            .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-            .is_some();
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity locations"))?;
+    if locations.is_empty() {
+        let exists = async {
+            state
+                .storage
+                .continuity()?
+                .get_continuity_execution(&tenant_id, id)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+        .is_some();
         if !exists {
             return Err(ApiError::NotFound(format!("continuity execution {id}")));
         }
@@ -791,11 +827,15 @@ async fn register_runtime(
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
     let now = Utc::now();
     validate_runtime_registration(&body.capabilities, now)?;
-    state
-        .storage
-        .upsert_runtime_capabilities(&tenant_id, &body.capabilities)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .upsert_runtime_capabilities(&tenant_id, &body.capabilities)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
     Ok((StatusCode::CREATED, Json(body.capabilities)))
 }
 
@@ -835,11 +875,15 @@ pub(crate) async fn list_runtimes(
                 "Device sessions can list eligible delegation destinations".into(),
             ));
         }
-        let exact = state
-            .storage
-            .get_runtime_capability(&tenant_id, id, now)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
+        let exact = async {
+            state
+                .storage
+                .continuity()?
+                .get_runtime_capability(&tenant_id, id, now)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
         let id_header = HeaderValue::from_str(&id.into_uuid().to_string())
             .expect("a runtime UUID is a valid header");
         return Ok((
@@ -857,11 +901,15 @@ pub(crate) async fn list_runtimes(
         )
             .into_response());
     }
-    let runtimes = state
-        .storage
-        .list_runtime_capabilities(&tenant_id, now, 1_000)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
+    let runtimes = async {
+        state
+            .storage
+            .continuity()?
+            .list_runtime_capabilities(&tenant_id, now, 1_000)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
     // A device session gets only live delegation destinations, reduced to
     // the facts it matches on — never the tenant's runtime inventory.
     if let Some(binding) = crate::browser_sessions::device_binding(&binding) {
@@ -933,13 +981,13 @@ async fn build_handoff_preview(
             .map_err(|error| ApiError::InvalidArgument(error.to_string()))?;
     }
     let execution = state
-        .storage
+        .continuity_store("continuity execution")?
         .get_continuity_execution(tenant_id, continuity_id)
         .await
         .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
         .ok_or_else(|| ApiError::NotFound(format!("continuity execution {continuity_id}")))?;
     let destination = state
-        .storage
+        .continuity_store("runtime capabilities")?
         .get_runtime_capability(tenant_id, destination_runtime_id, Utc::now())
         .await
         .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?
@@ -967,7 +1015,7 @@ async fn build_handoff_preview(
         Utc::now(),
     );
     let effect_status = state
-        .storage
+        .continuity_store("effect ledger status")?
         .summarize_effect_receipts(tenant_id, continuity_id)
         .await
         .map_err(|error| ApiError::from_storage(error, "effect ledger status"))?;
@@ -1041,11 +1089,15 @@ async fn handoff_preview(
         body.classification,
     )
     .await?;
-    state
-        .storage
-        .save_placement_decision(&preview.placement_decision)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "placement decision"))?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .save_placement_decision(&preview.placement_decision)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "placement decision"))?;
     Ok(Json(preview))
 }
 
@@ -1079,12 +1131,16 @@ async fn create_handoff(
             "preview_sha256 must be a 64-character hexadecimal digest".into(),
         ));
     }
-    let authorized = state
-        .storage
-        .get_placement_decision(&tenant_id, body.placement_decision_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "placement decision"))?
-        .ok_or_else(|| ApiError::NotFound("placement decision".into()))?;
+    let authorized = async {
+        state
+            .storage
+            .continuity()?
+            .get_placement_decision(&tenant_id, body.placement_decision_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "placement decision"))?
+    .ok_or_else(|| ApiError::NotFound("placement decision".into()))?;
     let preview = build_handoff_preview(
         &state,
         &tenant_id,
@@ -1123,12 +1179,16 @@ async fn create_handoff(
             "placement decision is stale or does not authorize this handoff".into(),
         ));
     }
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, body.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, body.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     let now = Utc::now();
     let handoff = ExecutionHandoff {
         id: HandoffId::new(),
@@ -1146,9 +1206,7 @@ async fn create_handoff(
         created_at: now,
         updated_at: now,
     };
-    state
-        .storage
-        .create_handoff(&handoff)
+    async { state.storage.continuity()?.create_handoff(&handoff).await }
         .await
         .map_err(|error| ApiError::from_storage(error, "handoff"))?;
     Ok((StatusCode::CREATED, Json(handoff)))
@@ -1192,27 +1250,39 @@ pub(crate) async fn list_handoffs(
     Query(query): Query<HandoffListQuery>,
 ) -> Result<Json<HandoffPage>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    state
-        .storage
-        .get_continuity_execution(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
-    if let Some(before) = query.before {
+    async {
         state
             .storage
-            .get_handoff(&tenant_id, before)
+            .continuity()?
+            .get_continuity_execution(&tenant_id, id)
             .await
-            .map_err(|error| ApiError::from_storage(error, "handoff cursor"))?
-            .filter(|handoff| handoff.continuity_id == id)
-            .ok_or_else(|| ApiError::NotFound("handoff cursor".into()))?;
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    if let Some(before) = query.before {
+        async {
+            state
+                .storage
+                .continuity()?
+                .get_handoff(&tenant_id, before)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "handoff cursor"))?
+        .filter(|handoff| handoff.continuity_id == id)
+        .ok_or_else(|| ApiError::NotFound("handoff cursor".into()))?;
     }
     let limit = query.limit.unwrap_or(25).clamp(1, 50);
-    let mut handoffs = state
-        .storage
-        .list_handoffs(&tenant_id, id, query.before, limit + 1)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "handoffs"))?;
+    let mut handoffs = async {
+        state
+            .storage
+            .continuity()?
+            .list_handoffs(&tenant_id, id, query.before, limit + 1)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "handoffs"))?;
     let next_before = if handoffs.len() > limit as usize {
         handoffs.truncate(limit as usize);
         handoffs.last().map(|handoff| handoff.id)
@@ -1260,12 +1330,16 @@ async fn authorized_handoff_placement(
     let placement_id = handoff.placement_decision_id.ok_or_else(|| {
         ApiError::Conflict("handoff is missing dispatch placement evidence".into())
     })?;
-    let placement = state
-        .storage
-        .get_placement_decision(tenant_id, placement_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "placement decision"))?
-        .ok_or_else(|| ApiError::Conflict("handoff placement evidence no longer exists".into()))?;
+    let placement = async {
+        state
+            .storage
+            .continuity()?
+            .get_placement_decision(tenant_id, placement_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "placement decision"))?
+    .ok_or_else(|| ApiError::Conflict("handoff placement evidence no longer exists".into()))?;
     if placement.id != placement_id
         || placement.tenant_id != *tenant_id
         || placement.continuity_id != handoff.continuity_id
@@ -1296,19 +1370,29 @@ async fn read_stored_export_bundle(
         .filter(|_| handoff.state == HandoffState::Exported)
         .ok_or_else(unavailable)?;
     let crypto = state.continuity_crypto.as_ref().ok_or_else(unavailable)?;
-    let publishable = || state.storage.capsule_cut_publishable(tenant_id, capsule_id);
+    let publishable = || async {
+        state
+            .storage
+            .continuity()?
+            .capsule_cut_publishable(tenant_id, capsule_id)
+            .await
+    };
     if !publishable()
         .await
         .map_err(|error| ApiError::from_storage(error, "capsule cut"))?
     {
         return Err(unavailable());
     }
-    let manifest = state
-        .storage
-        .get_capsule_manifest(tenant_id, capsule_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "capsule manifest"))?
-        .ok_or_else(unavailable)?;
+    let manifest = async {
+        state
+            .storage
+            .continuity()?
+            .get_capsule_manifest(tenant_id, capsule_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "capsule manifest"))?
+    .ok_or_else(unavailable)?;
     if manifest.capsule_id != capsule_id
         || manifest.tenant_id != *tenant_id
         || manifest.continuity_id != handoff.continuity_id
@@ -1320,17 +1404,25 @@ async fn read_stored_export_bundle(
     {
         return Err(unavailable());
     }
-    let payload = state
-        .storage
-        .get_artifact(&manifest.payload_artifact.key)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "capsule payload"))?
-        .ok_or_else(unavailable)?;
-    let current = state
-        .storage
-        .get_handoff(tenant_id, handoff.id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "handoff"))?;
+    let payload = async {
+        state
+            .storage
+            .resources()?
+            .get_artifact(&manifest.payload_artifact.key)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "capsule payload"))?
+    .ok_or_else(unavailable)?;
+    let current = async {
+        state
+            .storage
+            .continuity()?
+            .get_handoff(tenant_id, handoff.id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "handoff"))?;
     if current.as_ref() != Some(handoff)
         || manifest.expires_at <= Utc::now()
         || payload.len() as u64 != manifest.payload_artifact.bytes
@@ -1362,12 +1454,16 @@ async fn get_handoff(
             "choose one handoff projection".into(),
         ));
     }
-    let handoff = state
-        .storage
-        .get_handoff(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "handoff"))?
-        .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
+    let handoff = async {
+        state
+            .storage
+            .continuity()?
+            .get_handoff(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "handoff"))?
+    .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
     let export_requirements = if query.include_export_requirements {
         let placement = authorized_handoff_placement(&state, &tenant_id, &handoff).await?;
         Some(StoredExportRequirements {
@@ -1458,16 +1554,20 @@ async fn mark_capsule_export_failed(
     failed.failure_code = Some("CAPSULE_EXPORT_FAILED".into());
     failed.version = quiescing.version.saturating_add(1);
     failed.updated_at = Utc::now();
-    let _ = state
-        .storage
-        .cas_handoff(
-            tenant_id,
-            quiescing.id,
-            HandoffState::Quiescing,
-            quiescing.version,
-            &failed,
-        )
-        .await;
+    let _ = async {
+        state
+            .storage
+            .continuity()?
+            .cas_handoff(
+                tenant_id,
+                quiescing.id,
+                HandoffState::Quiescing,
+                quiescing.version,
+                &failed,
+            )
+            .await
+    }
+    .await;
     ApiError::Conflict(message)
 }
 
@@ -1499,12 +1599,16 @@ async fn export_handoff(
         || (&crypto.payload_encryptor, crypto.encryption_key_id.clone()),
         |(encryptor, key_id)| (encryptor, key_id.clone()),
     );
-    let handoff = state
-        .storage
-        .get_handoff(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "handoff"))?
-        .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
+    let handoff = async {
+        state
+            .storage
+            .continuity()?
+            .get_handoff(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "handoff"))?
+    .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
     if !matches!(
         handoff.state,
         HandoffState::Requested | HandoffState::Quiescing | HandoffState::Exported
@@ -1513,12 +1617,16 @@ async fn export_handoff(
             "handoff cannot export in its current state".into(),
         ));
     }
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, handoff.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, handoff.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     if execution.owner_runtime_id != handoff.source_runtime_id
         || execution.epoch != handoff.expected_epoch
         || !matches!(
@@ -1600,17 +1708,21 @@ async fn export_handoff(
             .checked_add(1)
             .ok_or_else(|| ApiError::Conflict("handoff version exhausted".into()))?;
         quiescing.updated_at = now;
-        if !state
-            .storage
-            .cas_handoff(
-                &tenant_id,
-                id,
-                HandoffState::Requested,
-                handoff.version,
-                &quiescing,
-            )
-            .await
-            .map_err(|error| ApiError::from_storage(error, "handoff"))?
+        if !async {
+            state
+                .storage
+                .continuity()?
+                .cas_handoff(
+                    &tenant_id,
+                    id,
+                    HandoffState::Requested,
+                    handoff.version,
+                    &quiescing,
+                )
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "handoff"))?
         {
             return Err(ApiError::Conflict("handoff changed concurrently".into()));
         }
@@ -1632,12 +1744,16 @@ async fn export_handoff(
     // Publication and read errors may follow a committed source fence. Keep the
     // handoff retryable; only the durable cut decides whether ownership can move.
     let capsule = capsule_result.map_err(|error| ApiError::Conflict(error.to_string()))?;
-    let payload = state
-        .storage
-        .get_artifact(&capsule.manifest.payload_artifact.key)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "capsule payload"))?
-        .ok_or_else(|| ApiError::Conflict("exported capsule payload is unavailable".into()))?;
+    let payload = async {
+        state
+            .storage
+            .resources()?
+            .get_artifact(&capsule.manifest.payload_artifact.key)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "capsule payload"))?
+    .ok_or_else(|| ApiError::Conflict("exported capsule payload is unavailable".into()))?;
     if payload.len() as u64 != capsule.manifest.payload_artifact.bytes
         || hex_sha256(&payload) != capsule.manifest.payload_artifact.sha256
     {
@@ -1818,12 +1934,16 @@ pub(crate) async fn inspect_device_capsule_attachment(
 ) -> Result<Json<AttachDeviceCapsuleResponse>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
     let missing = || ApiError::NotFound("device capsule attachment".into());
-    let handoff = state
-        .storage
-        .get_handoff(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "handoff"))?
-        .ok_or_else(missing)?;
+    let handoff = async {
+        state
+            .storage
+            .continuity()?
+            .get_handoff(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "handoff"))?
+    .ok_or_else(missing)?;
     if !matches!(
         handoff.state,
         HandoffState::Exported
@@ -1833,16 +1953,20 @@ pub(crate) async fn inspect_device_capsule_attachment(
             | HandoffState::Expired
             | HandoffState::Revoked
     ) || handoff.capsule_id != Some(query.capsule_id)
-        || !state
-            .storage
-            .is_capsule_import_instance(
-                &tenant_id,
-                query.capsule_id,
-                handoff.destination_runtime_id,
-                query.destination_instance_id,
-            )
-            .await
-            .map_err(|error| ApiError::from_storage(error, "capsule import"))?
+        || !async {
+            state
+                .storage
+                .continuity()?
+                .is_capsule_import_instance(
+                    &tenant_id,
+                    query.capsule_id,
+                    handoff.destination_runtime_id,
+                    query.destination_instance_id,
+                )
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "capsule import"))?
     {
         return Err(missing());
     }
@@ -1860,24 +1984,32 @@ async fn attach_device_capsule(
     Json(body): Json<AttachDeviceCapsuleRequest>,
 ) -> Result<Json<AttachDeviceCapsuleResponse>, ApiError> {
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
-    let handoff = state
-        .storage
-        .get_handoff(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "handoff"))?
-        .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
+    let handoff = async {
+        state
+            .storage
+            .continuity()?
+            .get_handoff(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "handoff"))?
+    .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
     if handoff.state == HandoffState::Exported
         && handoff.capsule_id == Some(body.capsule.manifest.capsule_id)
-        && state
-            .storage
-            .is_capsule_import_instance(
-                &tenant_id,
-                body.capsule.manifest.capsule_id,
-                handoff.destination_runtime_id,
-                body.destination_instance_id,
-            )
-            .await
-            .map_err(|error| ApiError::from_storage(error, "capsule import"))?
+        && async {
+            state
+                .storage
+                .continuity()?
+                .is_capsule_import_instance(
+                    &tenant_id,
+                    body.capsule.manifest.capsule_id,
+                    handoff.destination_runtime_id,
+                    body.destination_instance_id,
+                )
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "capsule import"))?
     {
         return Ok(Json(AttachDeviceCapsuleResponse {
             handoff,
@@ -1913,12 +2045,16 @@ async fn attach_device_capsule(
             "recovering handoff is bound to another device capsule".into(),
         ));
     }
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, handoff.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, handoff.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     if execution.state != OwnershipState::Owned
         || execution.owner_runtime_id != handoff.source_runtime_id
         || execution.epoch != handoff.expected_epoch
@@ -1928,15 +2064,19 @@ async fn attach_device_capsule(
         ));
     }
     let now = Utc::now();
-    let source_key = state
-        .storage
-        .get_runtime_capability(&tenant_id, handoff.source_runtime_id, now)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?
-        .and_then(|runtime| runtime.capsule_signing_public_key)
-        .ok_or_else(|| {
-            ApiError::Conflict("source runtime has no live registered capsule signing key".into())
-        })?;
+    let source_key = async {
+        state
+            .storage
+            .continuity()?
+            .get_runtime_capability(&tenant_id, handoff.source_runtime_id, now)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?
+    .and_then(|runtime| runtime.capsule_signing_public_key)
+    .ok_or_else(|| {
+        ApiError::Conflict("source runtime has no live registered capsule signing key".into())
+    })?;
     if body.capsule.public_key != source_key
         || body.capsule.manifest.continuity_id != handoff.continuity_id
         || body.capsule.manifest.source_runtime_id != handoff.source_runtime_id
@@ -1969,17 +2109,21 @@ async fn attach_device_capsule(
         next.capsule_id = Some(body.capsule.manifest.capsule_id);
         next.version = handoff.version.saturating_add(1);
         next.updated_at = now;
-        if !state
-            .storage
-            .cas_handoff(
-                &tenant_id,
-                id,
-                HandoffState::Requested,
-                handoff.version,
-                &next,
-            )
-            .await
-            .map_err(|error| ApiError::from_storage(error, "handoff"))?
+        if !async {
+            state
+                .storage
+                .continuity()?
+                .cas_handoff(
+                    &tenant_id,
+                    id,
+                    HandoffState::Requested,
+                    handoff.version,
+                    &next,
+                )
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "handoff"))?
         {
             return Err(ApiError::Conflict("handoff changed concurrently".into()));
         }
@@ -2119,12 +2263,16 @@ async fn authorize_external_accept(
             "grant token does not match signed grant".into(),
         ));
     }
-    let stored = state
-        .storage
-        .get_continuation_grant(tenant_id, grant.id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuation grant"))?
-        .ok_or_else(|| ApiError::NotFound("continuation grant".into()))?;
+    let stored = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuation_grant(tenant_id, grant.id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuation grant"))?
+    .ok_or_else(|| ApiError::NotFound("continuation grant".into()))?;
     if !same_grant_claim(&stored, grant) {
         return Err(ApiError::Conflict(
             "presented grant does not match the retained authorization".into(),
@@ -2132,11 +2280,15 @@ async fn authorize_external_accept(
     }
     match stored.state {
         ContinuationGrantState::Active => {
-            let consumed = state
-                .storage
-                .consume_continuation_grant(tenant_id, grant.id, &nonce_sha256, now)
-                .await
-                .map_err(|error| ApiError::from_storage(error, "continuation grant"))?;
+            let consumed = async {
+                state
+                    .storage
+                    .continuity()?
+                    .consume_continuation_grant(tenant_id, grant.id, &nonce_sha256, now)
+                    .await
+            }
+            .await
+            .map_err(|error| ApiError::from_storage(error, "continuation grant"))?;
             if !consumed {
                 return Err(ApiError::Conflict(
                     "continuation grant changed concurrently".into(),
@@ -2162,16 +2314,20 @@ async fn replay_external_accept(
     capsule_id: CapsuleId,
     destination_instance_id: InstanceId,
 ) -> Result<Json<AcceptHandoffResponse>, ApiError> {
-    let import_matches = state
-        .storage
-        .is_capsule_import_instance(
-            tenant_id,
-            capsule_id,
-            handoff.destination_runtime_id,
-            destination_instance_id,
-        )
-        .await
-        .map_err(|error| ApiError::from_storage(error, "external capsule import"))?;
+    let import_matches = async {
+        state
+            .storage
+            .continuity()?
+            .is_capsule_import_instance(
+                tenant_id,
+                capsule_id,
+                handoff.destination_runtime_id,
+                destination_instance_id,
+            )
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "external capsule import"))?;
     if execution.owner_runtime_id == handoff.destination_runtime_id
         && execution.current_instance_id == destination_instance_id
         && import_matches
@@ -2190,12 +2346,16 @@ async fn validate_external_capsule(
     capsule_id: CapsuleId,
     now: chrono::DateTime<Utc>,
 ) -> Result<(), ApiError> {
-    let manifest = state
-        .storage
-        .get_capsule_manifest(tenant_id, capsule_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "capsule manifest"))?
-        .ok_or_else(|| ApiError::NotFound("capsule manifest".into()))?;
+    let manifest = async {
+        state
+            .storage
+            .continuity()?
+            .get_capsule_manifest(tenant_id, capsule_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "capsule manifest"))?
+    .ok_or_else(|| ApiError::NotFound("capsule manifest".into()))?;
     if manifest.expires_at <= now
         || manifest.continuity_id != handoff.continuity_id
         || manifest.allowed_destination_runtime_id != Some(handoff.destination_runtime_id)
@@ -2215,13 +2375,13 @@ async fn accept_external_handoff(
 ) -> Result<Json<AcceptHandoffResponse>, ApiError> {
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
     let handoff = state
-        .storage
+        .continuity_store("handoff")?
         .get_handoff(&tenant_id, id)
         .await
         .map_err(|error| ApiError::from_storage(error, "handoff"))?
         .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
     let execution = state
-        .storage
+        .continuity_store("continuity execution")?
         .get_continuity_execution(&tenant_id, handoff.continuity_id)
         .await
         .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
@@ -2263,7 +2423,7 @@ async fn accept_external_handoff(
     )
     .await?;
     let bound_instance = state
-        .storage
+        .continuity_store("external capsule import")?
         .record_external_capsule_import(
             &tenant_id,
             body.capsule_id,
@@ -2322,12 +2482,16 @@ async fn accept_handoff(
     Json(body): Json<AcceptHandoffRequest>,
 ) -> Result<Json<AcceptHandoffResponse>, ApiError> {
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
-    let handoff = state
-        .storage
-        .get_handoff(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "handoff"))?
-        .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
+    let handoff = async {
+        state
+            .storage
+            .continuity()?
+            .get_handoff(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "handoff"))?
+    .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
     let destination = state
         .storage
         .get_instance(body.destination_instance_id)
@@ -2341,12 +2505,16 @@ async fn accept_handoff(
             "destination instance must be tenant-owned and paused".into(),
         ));
     }
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, handoff.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, handoff.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     let mut accepted_handoff = handoff.clone();
     accepted_handoff.state = HandoffState::Accepted;
     accepted_handoff.version = handoff.version.saturating_add(1);
@@ -2390,9 +2558,7 @@ async fn transition_handoff_action(
     expected: HandoffState,
     next: HandoffState,
 ) -> Result<ExecutionHandoff, ApiError> {
-    let current = state
-        .storage
-        .get_handoff(tenant_id, id)
+    let current = async { state.storage.continuity()?.get_handoff(tenant_id, id).await }
         .await
         .map_err(|error| ApiError::from_storage(error, "handoff"))?
         .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
@@ -2405,11 +2571,15 @@ async fn transition_handoff_action(
     updated.state = next;
     updated.version = current.version.saturating_add(1);
     updated.updated_at = Utc::now();
-    if !state
-        .storage
-        .cas_handoff(tenant_id, id, expected, current.version, &updated)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "handoff"))?
+    if !async {
+        state
+            .storage
+            .continuity()?
+            .cas_handoff(tenant_id, id, expected, current.version, &updated)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "handoff"))?
     {
         return Err(ApiError::Conflict("handoff changed concurrently".into()));
     }
@@ -2459,23 +2629,31 @@ async fn resume_handoff(
     Json(body): Json<HandoffActionRequest>,
 ) -> Result<Json<ExecutionHandoff>, ApiError> {
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
-    let handoff = state
-        .storage
-        .get_handoff(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "handoff"))?
-        .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
+    let handoff = async {
+        state
+            .storage
+            .continuity()?
+            .get_handoff(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "handoff"))?
+    .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
     if handoff.state != HandoffState::Accepted {
         return Err(ApiError::Conflict(
             "handoff must be accepted before resume".into(),
         ));
     }
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, handoff.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, handoff.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     if execution.owner_runtime_id != handoff.destination_runtime_id {
         return Err(ApiError::Conflict(
             "destination runtime does not own the accepted epoch".into(),
@@ -2517,31 +2695,43 @@ async fn resume_external_handoff(
     Json(body): Json<ResumeExternalHandoffRequest>,
 ) -> Result<Json<ExecutionHandoff>, ApiError> {
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
-    let handoff = state
-        .storage
-        .get_handoff(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "handoff"))?
-        .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, handoff.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let handoff = async {
+        state
+            .storage
+            .continuity()?
+            .get_handoff(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "handoff"))?
+    .ok_or_else(|| ApiError::NotFound(format!("handoff {id}")))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, handoff.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     let capsule_id = handoff
         .capsule_id
         .ok_or_else(|| ApiError::Conflict("handoff has no capsule".into()))?;
-    let import_matches = state
-        .storage
-        .is_capsule_import_instance(
-            &tenant_id,
-            capsule_id,
-            handoff.destination_runtime_id,
-            body.destination_instance_id,
-        )
-        .await
-        .map_err(|error| ApiError::from_storage(error, "external capsule import"))?;
+    let import_matches = async {
+        state
+            .storage
+            .continuity()?
+            .is_capsule_import_instance(
+                &tenant_id,
+                capsule_id,
+                handoff.destination_runtime_id,
+                body.destination_instance_id,
+            )
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "external capsule import"))?;
     if execution.owner_runtime_id != handoff.destination_runtime_id
         || execution.current_instance_id != body.destination_instance_id
         || !import_matches
@@ -2562,17 +2752,21 @@ async fn resume_external_handoff(
     resumed.state = HandoffState::Resumed;
     resumed.version = handoff.version.saturating_add(1);
     resumed.updated_at = Utc::now();
-    if !state
-        .storage
-        .cas_handoff(
-            &tenant_id,
-            id,
-            HandoffState::Accepted,
-            handoff.version,
-            &resumed,
-        )
-        .await
-        .map_err(|error| ApiError::from_storage(error, "handoff"))?
+    if !async {
+        state
+            .storage
+            .continuity()?
+            .cas_handoff(
+                &tenant_id,
+                id,
+                HandoffState::Accepted,
+                handoff.version,
+                &resumed,
+            )
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "handoff"))?
     {
         return Err(ApiError::Conflict("handoff changed concurrently".into()));
     }
@@ -2594,11 +2788,15 @@ async fn list_effects(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<Vec<EffectReceipt>>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    let receipts = state
-        .storage
-        .list_effect_receipts(&tenant_id, id, 10_000)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "effect receipts"))?;
+    let receipts = async {
+        state
+            .storage
+            .continuity()?
+            .list_effect_receipts(&tenant_id, id, 10_000)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "effect receipts"))?;
     Ok(Json(receipts))
 }
 
@@ -2630,12 +2828,16 @@ pub(crate) async fn get_execution_effect(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<ExecutionEffectLookup>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    let effect = state
-        .storage
-        .get_effect_receipt(&tenant_id, effect_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "effect receipt"))?
-        .filter(|row| row.tenant_id == tenant_id && row.continuity_id == id && row.id == effect_id);
+    let effect = async {
+        state
+            .storage
+            .continuity()?
+            .get_effect_receipt(&tenant_id, effect_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "effect receipt"))?
+    .filter(|row| row.tenant_id == tenant_id && row.continuity_id == id && row.id == effect_id);
     Ok(Json(ExecutionEffectLookup {
         tenant_id,
         continuity_id: id,
@@ -2661,11 +2863,15 @@ async fn list_instance_effects(
     if instance.tenant_id != tenant_id {
         return Err(ApiError::NotFound("instance".into()));
     }
-    let receipts = state
-        .storage
-        .list_instance_effect_receipts(&tenant_id, id, 10_000)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "effect receipts"))?;
+    let receipts = async {
+        state
+            .storage
+            .continuity()?
+            .list_instance_effect_receipts(&tenant_id, id, 10_000)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "effect receipts"))?;
     Ok(Json(receipts))
 }
 
@@ -2676,11 +2882,15 @@ async fn list_provenance(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<Vec<orch8_types::continuity::ProvenanceEntry>>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    let entries = state
-        .storage
-        .list_provenance(&tenant_id, id, 10_000)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "provenance"))?;
+    let entries = async {
+        state
+            .storage
+            .continuity()?
+            .list_provenance(&tenant_id, id, 10_000)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "provenance"))?;
     Ok(Json(entries))
 }
 
@@ -2708,11 +2918,15 @@ pub(crate) async fn get_provenance_entry(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<ProvenanceEntryLookup>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    let entry = state
-        .storage
-        .get_provenance_entry(&tenant_id, id, entry_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "provenance entry"))?;
+    let entry = async {
+        state
+            .storage
+            .continuity()?
+            .get_provenance_entry(&tenant_id, id, entry_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "provenance entry"))?;
     if entry.as_ref().is_some_and(|entry| {
         entry.tenant_id != tenant_id || entry.continuity_id != id || entry.id != entry_id
     }) {
@@ -2746,17 +2960,25 @@ async fn exact_provenance_baseline(
     tenant: &TenantId,
     id: ContinuityId,
 ) -> Result<ExactProvenanceBaseline, ApiError> {
-    let ownership = state
-        .storage
-        .get_continuity_execution(tenant, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
-    let current_head = state
-        .storage
-        .get_provenance_head(tenant, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "provenance head"))?;
+    let ownership = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(tenant, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let current_head = async {
+        state
+            .storage
+            .continuity()?
+            .get_provenance_head(tenant, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "provenance head"))?;
     Ok(ExactProvenanceBaseline {
         ownership,
         current_head,
@@ -2847,9 +3069,7 @@ pub(crate) async fn append_exact_provenance_boundary(
             signer.signing_key,
         );
     }
-    state
-        .storage
-        .append_provenance(&entry)
+    async { state.storage.continuity()?.append_provenance(&entry).await }
         .await
         .map_err(|error| ApiError::from_storage(error, "provenance append"))?;
     Ok((StatusCode::CREATED, Json(entry)))
@@ -2875,12 +3095,16 @@ async fn record_provenance_boundary(
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
     validate_sha256(&body.payload_sha256, "payload_sha256")?;
     let summary = provenance_boundary_summary(&body.kind)?;
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     append_provenance_digest(
         &state,
         &execution,
@@ -2889,12 +3113,16 @@ async fn record_provenance_boundary(
         &body.payload_sha256,
     )
     .await?;
-    let head = state
-        .storage
-        .get_provenance_head(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "provenance head"))?
-        .ok_or_else(|| ApiError::Internal("provenance append produced no head".into()))?;
+    let head = async {
+        state
+            .storage
+            .continuity()?
+            .get_provenance_head(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "provenance head"))?
+    .ok_or_else(|| ApiError::Internal("provenance append produced no head".into()))?;
     Ok((StatusCode::CREATED, Json(head)))
 }
 
@@ -2911,11 +3139,15 @@ async fn verify_provenance(
     Query(query): Query<VerifyProvenanceQuery>,
 ) -> Result<Json<orch8_engine::continuity::ProvenanceVerification>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    let entries = state
-        .storage
-        .list_provenance(&tenant_id, id, 10_000)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "provenance"))?;
+    let entries = async {
+        state
+            .storage
+            .continuity()?
+            .list_provenance(&tenant_id, id, 10_000)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "provenance"))?;
     Ok(Json(
         orch8_engine::continuity::verify_provenance_chain_with_keys(
             &entries,
@@ -2952,12 +3184,16 @@ async fn choose_placement(
         orch8_engine::placement::validate_policy(policy)
             .map_err(|error| ApiError::InvalidArgument(error.to_string()))?;
     }
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound(format!("continuity execution {id}")))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound(format!("continuity execution {id}")))?;
     let now = Utc::now();
     let candidates = orch8_engine::placement::candidate_runtimes(
         state.storage.as_ref(),
@@ -2979,11 +3215,15 @@ async fn choose_placement(
         Some(execution.owner_runtime_id),
         now,
     );
-    state
-        .storage
-        .save_placement_decision(&decision)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "placement decision"))?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .save_placement_decision(&decision)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "placement decision"))?;
     Ok(Json(decision))
 }
 
@@ -3005,12 +3245,16 @@ async fn create_stream(
             "stream ttl_seconds must be between 1 and 86400".into(),
         ));
     }
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, body.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, body.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     let now = Utc::now();
     let stream = ContinuityStream {
         stream_id: StreamId::new(),
@@ -3020,11 +3264,15 @@ async fn create_stream(
         created_at: now,
         expires_at: now + Duration::seconds(i64::from(body.ttl_seconds)),
     };
-    state
-        .storage
-        .create_continuity_stream(&stream)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity stream"))?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .create_continuity_stream(&stream)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity stream"))?;
     Ok((StatusCode::CREATED, Json(stream)))
 }
 
@@ -3060,22 +3308,30 @@ async fn append_stream_frame(
             "stream frame payload exceeds 64 KiB".into(),
         ));
     }
-    let stream = state
-        .storage
-        .get_continuity_stream(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity stream"))?
-        .ok_or_else(|| ApiError::NotFound(format!("continuity stream {id}")))?;
+    let stream = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_stream(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity stream"))?
+    .ok_or_else(|| ApiError::NotFound(format!("continuity stream {id}")))?;
     let now = Utc::now();
     if stream.expires_at <= now {
         return Err(ApiError::Conflict("continuity stream has expired".into()));
     }
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, stream.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, stream.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     if execution.epoch != stream.epoch {
         return Err(ApiError::Conflict(
             "stream belongs to a stale execution epoch".into(),
@@ -3093,11 +3349,15 @@ async fn append_stream_frame(
         created_at: now,
         expires_at: stream.expires_at,
     };
-    let appended = state
-        .storage
-        .append_stream_frame(&frame)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "stream frame"))?;
+    let appended = async {
+        state
+            .storage
+            .continuity()?
+            .append_stream_frame(&frame)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "stream frame"))?;
     if !appended {
         return Err(ApiError::Conflict(
             "stream frame epoch, expiry, or sequence is stale".into(),
@@ -3120,26 +3380,34 @@ async fn list_stream_frames(
     Query(query): Query<StreamFramesQuery>,
 ) -> Result<Json<Vec<StreamFrame>>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    if state
-        .storage
-        .get_continuity_stream(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity stream"))?
-        .is_none()
+    if async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_stream(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity stream"))?
+    .is_none()
     {
         return Err(ApiError::NotFound(format!("continuity stream {id}")));
     }
-    let frames = state
-        .storage
-        .list_stream_frames(
-            &tenant_id,
-            id,
-            query.after_sequence,
-            Utc::now(),
-            query.limit.unwrap_or(1_000).min(10_000),
-        )
-        .await
-        .map_err(|error| ApiError::from_storage(error, "stream frames"))?;
+    let frames = async {
+        state
+            .storage
+            .continuity()?
+            .list_stream_frames(
+                &tenant_id,
+                id,
+                query.after_sequence,
+                Utc::now(),
+                query.limit.unwrap_or(1_000).min(10_000),
+            )
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "stream frames"))?;
     Ok(Json(frames))
 }
 
@@ -3162,12 +3430,16 @@ async fn list_stream_windows(
     Query(query): Query<StreamWindowsQuery>,
 ) -> Result<Json<Vec<orch8_types::continuity::StreamWindow>>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    if state
-        .storage
-        .get_continuity_stream(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity stream"))?
-        .is_none()
+    if async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_stream(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity stream"))?
+    .is_none()
     {
         return Err(ApiError::NotFound(format!("continuity stream {id}")));
     }
@@ -3197,17 +3469,21 @@ async fn list_stream_windows(
             ));
         }
     };
-    let frames = state
-        .storage
-        .list_stream_frames(
-            &tenant_id,
-            id,
-            query.after_sequence,
-            Utc::now(),
-            query.frame_limit.unwrap_or(1_000).min(10_000),
-        )
-        .await
-        .map_err(|error| ApiError::from_storage(error, "stream frames"))?;
+    let frames = async {
+        state
+            .storage
+            .continuity()?
+            .list_stream_frames(
+                &tenant_id,
+                id,
+                query.after_sequence,
+                Utc::now(),
+                query.frame_limit.unwrap_or(1_000).min(10_000),
+            )
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "stream frames"))?;
     let windows =
         orch8_engine::stream_windows::evaluate(&frames, spec).map_err(ApiError::InvalidArgument)?;
     Ok(Json(windows))
@@ -3232,31 +3508,43 @@ async fn retract_stream_frames(
     Json(body): Json<RetractStreamRequest>,
 ) -> Result<Json<RetractStreamResponse>, ApiError> {
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
-    let stream = state
-        .storage
-        .get_continuity_stream(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity stream"))?
-        .ok_or_else(|| ApiError::NotFound(format!("continuity stream {id}")))?;
+    let stream = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_stream(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity stream"))?
+    .ok_or_else(|| ApiError::NotFound(format!("continuity stream {id}")))?;
     if stream.epoch != body.epoch {
         return Err(ApiError::Conflict("stream epoch does not match".into()));
     }
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, stream.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, stream.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     if execution.epoch != stream.epoch {
         return Err(ApiError::Conflict(
             "stream belongs to a stale execution epoch".into(),
         ));
     }
-    let retracted = state
-        .storage
-        .retract_stream_frames(&tenant_id, id, body.epoch, body.after_sequence)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "stream frames"))?;
+    let retracted = async {
+        state
+            .storage
+            .continuity()?
+            .retract_stream_frames(&tenant_id, id, body.epoch, body.after_sequence)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "stream frames"))?;
     Ok(Json(RetractStreamResponse { retracted }))
 }
 
@@ -3315,11 +3603,15 @@ async fn create_invariant(
         enabled: true,
         created_at: Utc::now(),
     };
-    state
-        .storage
-        .create_workflow_invariant(&invariant)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "workflow invariant"))?;
+    async {
+        state
+            .storage
+            .invariants()?
+            .create_workflow_invariant(&invariant)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "workflow invariant"))?;
     Ok((StatusCode::CREATED, Json(invariant)))
 }
 
@@ -3337,16 +3629,20 @@ async fn list_invariants(
     Query(query): Query<InvariantQuery>,
 ) -> Result<Json<Vec<WorkflowInvariant>>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    let invariants = state
-        .storage
-        .list_workflow_invariants(
-            &tenant_id,
-            query.sequence_id,
-            query.sequence_version,
-            query.limit.unwrap_or(1_000).min(10_000),
-        )
-        .await
-        .map_err(|error| ApiError::from_storage(error, "workflow invariants"))?;
+    let invariants = async {
+        state
+            .storage
+            .invariants()?
+            .list_workflow_invariants(
+                &tenant_id,
+                query.sequence_id,
+                query.sequence_version,
+                query.limit.unwrap_or(1_000).min(10_000),
+            )
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "workflow invariants"))?;
     Ok(Json(invariants))
 }
 
@@ -3387,16 +3683,20 @@ pub(crate) async fn get_invariant_rule(
     Query(query): Query<InvariantRuleQuery>,
 ) -> Result<Json<InvariantRuleLookup>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    let rule = state
-        .storage
-        .get_enabled_workflow_invariant(
-            &tenant_id,
-            query.sequence_id,
-            query.sequence_version,
-            rule_id,
-        )
-        .await
-        .map_err(|error| ApiError::from_storage(error, "workflow invariant"))?;
+    let rule = async {
+        state
+            .storage
+            .invariants()?
+            .get_enabled_workflow_invariant(
+                &tenant_id,
+                query.sequence_id,
+                query.sequence_version,
+                rule_id,
+            )
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "workflow invariant"))?;
     Ok(Json(InvariantRuleLookup {
         tenant_id,
         sequence_id: query.sequence_id,
@@ -3418,12 +3718,16 @@ async fn evaluate_invariants(
     Json(body): Json<EvaluateInvariantsRequest>,
 ) -> Result<Json<Vec<InvariantResult>>, ApiError> {
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     let instance = state
         .storage
         .get_instance(execution.current_instance_id)
@@ -3437,9 +3741,13 @@ async fn evaluate_invariants(
         .map_err(|error| ApiError::from_storage(error, "sequence"))?
         .ok_or_else(|| ApiError::NotFound("sequence".into()))?;
     let (invariants, outputs) = tokio::try_join!(
-        state
-            .storage
-            .list_workflow_invariants(&tenant_id, sequence.id, sequence.version, 10_000,),
+        async {
+            state
+                .storage
+                .invariants()?
+                .list_workflow_invariants(&tenant_id, sequence.id, sequence.version, 10_000)
+                .await
+        },
         state.storage.get_all_outputs(instance.id),
     )
     .map_err(|error| ApiError::from_storage(error, "invariant evidence"))?;
@@ -3466,11 +3774,15 @@ async fn evaluate_invariants(
     .await
     .map_err(|error| ApiError::from_storage(error, "complete invariant evidence"))?;
     for result in &results {
-        state
-            .storage
-            .append_invariant_result(&tenant_id, result)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "invariant result"))?;
+        async {
+            state
+                .storage
+                .invariants()?
+                .append_invariant_result(&tenant_id, result)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "invariant result"))?;
     }
     Ok(Json(results))
 }
@@ -3482,17 +3794,25 @@ async fn list_invariant_results(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<Vec<InvariantResult>>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    state
-        .storage
-        .get_continuity_execution(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
-    let results = state
-        .storage
-        .list_invariant_results(&tenant_id, id, 10_000)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "invariant results"))?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let results = async {
+        state
+            .storage
+            .invariants()?
+            .list_invariant_results(&tenant_id, id, 10_000)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "invariant results"))?;
     Ok(Json(results))
 }
 
@@ -3525,17 +3845,25 @@ pub(crate) async fn get_invariant_result(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<InvariantResultLookup>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    state
-        .storage
-        .get_continuity_execution(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
-    let result = state
-        .storage
-        .get_invariant_result(&tenant_id, id, result_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "invariant result"))?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let result = async {
+        state
+            .storage
+            .invariants()?
+            .get_invariant_result(&tenant_id, id, result_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "invariant result"))?;
     Ok(Json(InvariantResultLookup {
         tenant_id,
         continuity_id: id,
@@ -3608,12 +3936,16 @@ async fn append_evaluation(
     }
     validate_sha256(&body.evidence_sha256, "evidence_sha256")?;
     validate_evaluation_scope(&body.scope)?;
-    if state
-        .storage
-        .get_continuity_execution(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .is_none()
+    if async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .is_none()
     {
         return Err(ApiError::NotFound("continuity execution".into()));
     }
@@ -3640,11 +3972,15 @@ async fn append_evaluation(
         evidence_sha256: body.evidence_sha256,
         created_at: Utc::now(),
     };
-    let inserted = state
-        .storage
-        .append_evaluation_score(&score)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "evaluation score"))?;
+    let inserted = async {
+        state
+            .storage
+            .evaluation()?
+            .append_evaluation_score(&score)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "evaluation score"))?;
     if !inserted {
         return Err(ApiError::Conflict("evaluation was already recorded".into()));
     }
@@ -3658,11 +3994,15 @@ async fn list_evaluations(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<Vec<EvaluationScore>>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    let scores = state
-        .storage
-        .list_evaluation_scores(&tenant_id, id, 10_000)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "evaluation scores"))?;
+    let scores = async {
+        state
+            .storage
+            .evaluation()?
+            .list_evaluation_scores(&tenant_id, id, 10_000)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "evaluation scores"))?;
     Ok(Json(scores))
 }
 
@@ -4009,12 +4349,16 @@ async fn assign_attention_task(
             "attention task was assigned concurrently".into(),
         ));
     }
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, assigned.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, assigned.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     append_provenance_boundary(
         &state,
         &execution,
@@ -4077,12 +4421,16 @@ async fn decide_attention_task(
     if let Some(reservation_id) = decided.budget_reservation_id {
         reconcile_attention_budget(&state, &tenant_id, id, reservation_id).await;
     }
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, decided.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, decided.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     append_provenance_boundary(
         &state,
         &execution,
@@ -4341,17 +4689,25 @@ async fn continuity_checkpoint_records(
     continuity_id: ContinuityId,
     limit: u32,
 ) -> Result<Vec<ContinuityCheckpointRecord>, ApiError> {
-    state
-        .storage
-        .get_continuity_execution(tenant_id, continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
-    let locations = state
-        .storage
-        .list_continuity_locations(tenant_id, continuity_id, 10_000)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity locations"))?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(tenant_id, continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let locations = async {
+        state
+            .storage
+            .continuity()?
+            .list_continuity_locations(tenant_id, continuity_id, 10_000)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity locations"))?;
     let mut records = Vec::new();
     for location in locations {
         let remaining = usize::try_from(limit)
@@ -4375,14 +4731,18 @@ async fn continuity_checkpoint_records(
             .await
             .map_err(|error| ApiError::from_storage(error, "checkpoint sequence"))?
             .ok_or_else(|| ApiError::NotFound("checkpoint sequence".into()))?;
-        let checkpoints = state
-            .storage
-            .list_checkpoints(
-                instance.id,
-                u32::try_from(remaining).unwrap_or(u32::MAX).min(10_000),
-            )
-            .await
-            .map_err(|error| ApiError::from_storage(error, "checkpoints"))?;
+        let checkpoints = async {
+            state
+                .storage
+                .resources()?
+                .list_checkpoints(
+                    instance.id,
+                    u32::try_from(remaining).unwrap_or(u32::MAX).min(10_000),
+                )
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "checkpoints"))?;
         let instance = Arc::new(instance);
         let sequence = Arc::new(sequence);
         for checkpoint in checkpoints {
@@ -4434,12 +4794,16 @@ async fn continuity_instance(
     tenant_id: &TenantId,
     continuity_id: ContinuityId,
 ) -> Result<(ContinuityExecution, orch8_types::instance::TaskInstance), ApiError> {
-    let execution = state
-        .storage
-        .get_continuity_execution(tenant_id, continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(tenant_id, continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     let instance = state
         .storage
         .get_instance(execution.current_instance_id)
@@ -4521,17 +4885,25 @@ async fn list_what_if_runs(
     Query(query): Query<ContinuityCheckpointQuery>,
 ) -> Result<Json<Vec<WhatIfRunRecord>>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    state
-        .storage
-        .get_continuity_execution(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
-    let runs = state
-        .storage
-        .list_what_if_runs(&tenant_id, id, query.limit.unwrap_or(1_000).min(10_000))
-        .await
-        .map_err(|error| ApiError::from_storage(error, "what-if runs"))?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let runs = async {
+        state
+            .storage
+            .invariants()?
+            .list_what_if_runs(&tenant_id, id, query.limit.unwrap_or(1_000).min(10_000))
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "what-if runs"))?;
     Ok(Json(runs))
 }
 
@@ -5016,15 +5388,25 @@ async fn run_what_if(
     )
     .map_err(|error| ApiError::Internal(format!("what-if simulation failed: {error}")))?;
     let (baseline_invariants, candidate_invariants) = tokio::try_join!(
-        state.storage.list_workflow_invariants(
-            &tenant_id,
-            source_sequence.id,
-            source_sequence.version,
-            10_000,
-        ),
-        state
-            .storage
-            .list_workflow_invariants(&tenant_id, sequence.id, sequence.version, 10_000,),
+        async {
+            state
+                .storage
+                .invariants()?
+                .list_workflow_invariants(
+                    &tenant_id,
+                    source_sequence.id,
+                    source_sequence.version,
+                    10_000,
+                )
+                .await
+        },
+        async {
+            state
+                .storage
+                .invariants()?
+                .list_workflow_invariants(&tenant_id, sequence.id, sequence.version, 10_000)
+                .await
+        },
     )
     .map_err(|error| ApiError::from_storage(error, "what-if invariants"))?;
     let baseline_invariants = evaluate_what_if_invariants(
@@ -5064,19 +5446,23 @@ async fn run_what_if(
         virtual_time: true,
         retain_full_evidence: false,
     };
-    state
-        .storage
-        .save_what_if_run(&WhatIfRunRecord {
-            scenario: scenario.clone(),
-            summary: serde_json::json!({
-                "baseline_report": &baseline_report,
-                "report": &report,
-                "comparison": &comparison,
-            }),
-            created_at: Utc::now(),
-        })
-        .await
-        .map_err(|error| ApiError::from_storage(error, "what-if run"))?;
+    async {
+        state
+            .storage
+            .invariants()?
+            .save_what_if_run(&WhatIfRunRecord {
+                scenario: scenario.clone(),
+                summary: serde_json::json!({
+                    "baseline_report": &baseline_report,
+                    "report": &report,
+                    "comparison": &comparison,
+                }),
+                created_at: Utc::now(),
+            })
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "what-if run"))?;
     Ok(Json(WhatIfResponse {
         scenario,
         baseline_report,
@@ -5336,11 +5722,15 @@ pub(crate) async fn extract_test_fixture_data(
         &outputs,
         &redaction,
     )?;
-    let receipts = state
-        .storage
-        .list_effect_receipts(tenant_id, id, 10_000)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "effect receipts"))?;
+    let receipts = async {
+        state
+            .storage
+            .continuity()?
+            .list_effect_receipts(tenant_id, id, 10_000)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "effect receipts"))?;
     let (receipt_mocks, effect_mocks) = build_extracted_effect_mocks(&receipts, &redaction);
     let mut missing_evidence = Vec::new();
     if checkpoint.checkpoint_data.get("context_snapshot").is_none() {
@@ -5490,18 +5880,30 @@ async fn validate_migration_history(
     )
     .map_err(|error| ApiError::Internal(format!("migration validation failed: {error}")))?;
     let (source_invariants, target_invariants) = tokio::try_join!(
-        state.storage.list_workflow_invariants(
-            input.tenant_id,
-            input.source.id,
-            input.source.version,
-            10_000,
-        ),
-        state.storage.list_workflow_invariants(
-            input.tenant_id,
-            input.target.id,
-            input.target.version,
-            10_000,
-        ),
+        async {
+            state
+                .storage
+                .invariants()?
+                .list_workflow_invariants(
+                    input.tenant_id,
+                    input.source.id,
+                    input.source.version,
+                    10_000,
+                )
+                .await
+        },
+        async {
+            state
+                .storage
+                .invariants()?
+                .list_workflow_invariants(
+                    input.tenant_id,
+                    input.target.id,
+                    input.target.version,
+                    10_000,
+                )
+                .await
+        },
     )
     .map_err(|error| ApiError::from_storage(error, "migration invariants"))?;
     let invariant_passed =
@@ -5555,12 +5957,16 @@ async fn plan_live_migration(
             "migration planning requires a paused or durably waiting instance".into(),
         ));
     }
-    let source_checkpoint = state
-        .storage
-        .get_latest_checkpoint(instance.id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "migration checkpoint"))?
-        .ok_or_else(|| ApiError::Conflict("migration requires a durable checkpoint".into()))?;
+    let source_checkpoint = async {
+        state
+            .storage
+            .resources()?
+            .get_latest_checkpoint(instance.id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "migration checkpoint"))?
+    .ok_or_else(|| ApiError::Conflict("migration requires a durable checkpoint".into()))?;
     let source = state
         .storage
         .get_sequence(instance.sequence_id)
@@ -5682,11 +6088,15 @@ async fn plan_live_migration(
         applied_at: None,
         rolled_back_at: None,
     };
-    state
-        .storage
-        .save_live_migration(&record)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "migration plan"))?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .save_live_migration(&record)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "migration plan"))?;
     Ok(Json(plan))
 }
 
@@ -5728,18 +6138,26 @@ pub(crate) async fn list_live_migrations(
     Query(query): Query<LiveMigrationListQuery>,
 ) -> Result<Json<LiveMigrationPage>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    state
-        .storage
-        .get_continuity_execution(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     let limit = query.limit.unwrap_or(25).clamp(1, 50);
-    let mut plans = state
-        .storage
-        .list_live_migrations(&tenant_id, id, query.before, limit + 1)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "migration plans"))?;
+    let mut plans = async {
+        state
+            .storage
+            .continuity()?
+            .list_live_migrations(&tenant_id, id, query.before, limit + 1)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "migration plans"))?;
     let mut next_before = None;
     if plans.len() > limit as usize {
         plans.truncate(limit as usize);
@@ -5760,12 +6178,16 @@ async fn get_live_migration(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<LiveMigrationRecord>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    let record = state
-        .storage
-        .get_live_migration(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "migration plan"))?
-        .ok_or_else(|| ApiError::NotFound("migration plan".into()))?;
+    let record = async {
+        state
+            .storage
+            .continuity()?
+            .get_live_migration(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "migration plan"))?
+    .ok_or_else(|| ApiError::NotFound("migration plan".into()))?;
     Ok(Json(record))
 }
 
@@ -5784,12 +6206,16 @@ async fn apply_live_migration(
     Json(body): Json<ApplyMigrationRequest>,
 ) -> Result<Json<LiveMigrationRecord>, ApiError> {
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
-    let record = state
-        .storage
-        .get_live_migration(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "migration plan"))?
-        .ok_or_else(|| ApiError::NotFound("migration plan".into()))?;
+    let record = async {
+        state
+            .storage
+            .continuity()?
+            .get_live_migration(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "migration plan"))?
+    .ok_or_else(|| ApiError::NotFound("migration plan".into()))?;
     if record.state != LiveMigrationState::Planned {
         return Err(ApiError::Conflict(
             "migration plan is no longer pending".into(),
@@ -5873,28 +6299,32 @@ async fn apply_live_migration(
         checkpoint_data: transformed,
         created_at: now,
     };
-    let applied = state
-        .storage
-        .commit_live_migration_transition(orch8_storage::LiveMigrationTransition {
-            tenant_id: &tenant_id,
-            expected_record: &record,
-            next_record: &next_record,
-            expected_execution: &execution,
-            next_execution: &next_execution,
-            expected_instance_state: instance.state,
-            expected_instance_updated_at: instance.updated_at,
-            expected_checkpoint_id: record.source_checkpoint.id,
-            expected_source_fingerprint: &recovery.fingerprint,
-            expected_target_sequence: &target,
-            next_instance_state: orch8_types::instance::InstanceState::Paused,
-            next_fire_at: None,
-            next_sequence_id: target.id,
-            next_context: &next_context,
-            checkpoint: &checkpoint,
-            forbid_effects_epoch: None,
-        })
-        .await
-        .map_err(|error| ApiError::from_storage(error, "migration apply"))?;
+    let applied = async {
+        state
+            .storage
+            .continuity()?
+            .commit_live_migration_transition(orch8_storage::LiveMigrationTransition {
+                tenant_id: &tenant_id,
+                expected_record: &record,
+                next_record: &next_record,
+                expected_execution: &execution,
+                next_execution: &next_execution,
+                expected_instance_state: instance.state,
+                expected_instance_updated_at: instance.updated_at,
+                expected_checkpoint_id: record.source_checkpoint.id,
+                expected_source_fingerprint: &recovery.fingerprint,
+                expected_target_sequence: &target,
+                next_instance_state: orch8_types::instance::InstanceState::Paused,
+                next_fire_at: None,
+                next_sequence_id: target.id,
+                next_context: &next_context,
+                checkpoint: &checkpoint,
+                forbid_effects_epoch: None,
+            })
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "migration apply"))?;
     if !applied {
         return Err(ApiError::Conflict(
             "migration apply lost a concurrent compare-and-swap".into(),
@@ -5924,7 +6354,7 @@ async fn rollback_live_migration(
 ) -> Result<Json<LiveMigrationRecord>, ApiError> {
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
     let record = state
-        .storage
+        .continuity_store("migration plan")?
         .get_live_migration(&tenant_id, id)
         .await
         .map_err(|error| ApiError::from_storage(error, "migration plan"))?
@@ -5949,7 +6379,7 @@ async fn rollback_live_migration(
         ));
     }
     let target_checkpoint = state
-        .storage
+        .resource_store("migration target checkpoint")?
         .get_latest_checkpoint(instance.id)
         .await
         .map_err(|e| ApiError::from_storage(e, "migration target checkpoint"))?
@@ -5980,8 +6410,11 @@ async fn rollback_live_migration(
         checkpoint_data: record.source_checkpoint.checkpoint_data.clone(),
         created_at: now,
     };
+    let expected_instance_updated_at = record
+        .applied_at
+        .ok_or_else(|| ApiError::Conflict("migration has no applied timestamp".into()))?;
     let rolled_back = state
-        .storage
+        .continuity_store("migration rollback")?
         .commit_live_migration_transition(orch8_storage::LiveMigrationTransition {
             tenant_id: &tenant_id,
             expected_record: &record,
@@ -5989,9 +6422,7 @@ async fn rollback_live_migration(
             expected_execution: &execution,
             next_execution: &next_execution,
             expected_instance_state: instance.state,
-            expected_instance_updated_at: record
-                .applied_at
-                .ok_or_else(|| ApiError::Conflict("migration has no applied timestamp".into()))?,
+            expected_instance_updated_at,
             expected_checkpoint_id: target_checkpoint.id,
             expected_source_fingerprint: &current_snapshot.fingerprint,
             expected_target_sequence: &recovery.sequence,
@@ -6060,10 +6491,14 @@ async fn read_requested_compensation_run(
     let Some(id) = requested_run_id else {
         return Ok(None);
     };
-    let run = storage
-        .get_compensation_run(tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "compensation request"))?;
+    let run = async {
+        storage
+            .continuity()?
+            .get_compensation_run(tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "compensation request"))?;
     if run.as_ref().is_some_and(|record| {
         record.id != id || record.tenant_id != *tenant_id || record.continuity_id != continuity_id
     }) {
@@ -6122,9 +6557,13 @@ async fn compensation_plan(
         .map_err(|error| ApiError::from_storage(error, "compensation sequence"))?
         .ok_or_else(|| ApiError::NotFound("compensation sequence".into()))?;
     let (effects, outputs) = tokio::try_join!(
-        state
-            .storage
-            .collect_compensation_effects(tenant_id, continuity_id),
+        async {
+            state
+                .storage
+                .continuity()?
+                .collect_compensation_effects(tenant_id, continuity_id)
+                .await
+        },
         state.storage.get_all_outputs(instance.id),
     )
     .map_err(|error| ApiError::from_storage(error, "compensation evidence"))?;
@@ -6227,12 +6666,16 @@ async fn admit_compensation_run(
     run_id: CompensationRunId,
 ) -> Result<CompensationRunRecord, ApiError> {
     for _ in 0..8 {
-        if state
-            .storage
-            .get_active_compensation_run(tenant_id, id)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "active compensation run"))?
-            .is_some()
+        if async {
+            state
+                .storage
+                .continuity()?
+                .get_active_compensation_run(tenant_id, id)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "active compensation run"))?
+        .is_some()
         {
             return Err(ApiError::Conflict(
                 "this continuity execution already has an active compensation run".into(),
@@ -6281,19 +6724,23 @@ async fn admit_compensation_run(
             updated_at: now,
             completed_at: None,
         };
-        let created = state
-            .storage
-            .begin_compensation_run(orch8_storage::CompensationStart {
-                run: &run,
-                execution: &execution,
-                instance: &instance,
-                effects: &effects,
-            })
-            .await
-            .map_err(|error| match error {
-                orch8_types::error::StorageError::Conflict(message) => ApiError::Conflict(message),
-                error => ApiError::from_storage(error, "compensation run"),
-            })?;
+        let created = async {
+            state
+                .storage
+                .continuity()?
+                .begin_compensation_run(orch8_storage::CompensationStart {
+                    run: &run,
+                    execution: &execution,
+                    instance: &instance,
+                    effects: &effects,
+                })
+                .await
+        }
+        .await
+        .map_err(|error| match error {
+            orch8_types::error::StorageError::Conflict(message) => ApiError::Conflict(message),
+            error => ApiError::from_storage(error, "compensation run"),
+        })?;
         if created {
             return Ok(run);
         }
@@ -6329,12 +6776,16 @@ pub(crate) async fn get_active_compensation_run(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<CompensationRunRecord>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    let run = state
-        .storage
-        .get_active_compensation_run(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "active compensation run"))?
-        .ok_or_else(|| ApiError::NotFound("active compensation run".into()))?;
+    let run = async {
+        state
+            .storage
+            .continuity()?
+            .get_active_compensation_run(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "active compensation run"))?
+    .ok_or_else(|| ApiError::NotFound("active compensation run".into()))?;
     Ok(Json(run))
 }
 
@@ -6345,12 +6796,16 @@ async fn get_compensation_run(
     Query(query): Query<TenantQuery>,
 ) -> Result<Json<CompensationRunRecord>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    let run = state
-        .storage
-        .get_compensation_run(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "compensation run"))?
-        .ok_or_else(|| ApiError::NotFound("compensation run".into()))?;
+    let run = async {
+        state
+            .storage
+            .continuity()?
+            .get_compensation_run(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "compensation run"))?
+    .ok_or_else(|| ApiError::NotFound("compensation run".into()))?;
     Ok(Json(run))
 }
 
@@ -6470,7 +6925,7 @@ async fn claim_compensation_step(
     }
     for _ in 0..8 {
         let mut run = state
-            .storage
+            .continuity_store("compensation run")?
             .get_compensation_run(&tenant_id, id)
             .await
             .map_err(|error| ApiError::from_storage(error, "compensation run"))?
@@ -6479,7 +6934,7 @@ async fn claim_compensation_step(
         if expire_compensation_claim(&mut run, now) {
             let expected = advance_compensation_version(&mut run)?;
             if state
-                .storage
+                .continuity_store("compensation lease")?
                 .cas_compensation_run(&tenant_id, expected, &run)
                 .await
                 .map_err(|error| ApiError::from_storage(error, "compensation lease"))?
@@ -6518,7 +6973,7 @@ async fn claim_compensation_step(
             exhaust_compensation_retries(&mut run, index, now);
             let expected = advance_compensation_version(&mut run)?;
             if state
-                .storage
+                .continuity_store("compensation retries")?
                 .cas_compensation_run(&tenant_id, expected, &run)
                 .await
                 .map_err(|error| ApiError::from_storage(error, "compensation retries"))?
@@ -6539,7 +6994,7 @@ async fn claim_compensation_step(
         refresh_compensation_state(&mut run, now);
         let expected = advance_compensation_version(&mut run)?;
         if state
-            .storage
+            .continuity_store("compensation claim")?
             .cas_compensation_run(&tenant_id, expected, &run)
             .await
             .map_err(|error| ApiError::from_storage(error, "compensation claim"))?
@@ -6557,12 +7012,16 @@ async fn mark_effect_compensated(
     tenant_id: &TenantId,
     effect_id: EffectId,
 ) -> Result<(), ApiError> {
-    let receipt = state
-        .storage
-        .get_effect_receipt(tenant_id, effect_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "effect receipt"))?
-        .ok_or_else(|| ApiError::NotFound("effect receipt".into()))?;
+    let receipt = async {
+        state
+            .storage
+            .continuity()?
+            .get_effect_receipt(tenant_id, effect_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "effect receipt"))?
+    .ok_or_else(|| ApiError::NotFound("effect receipt".into()))?;
     if receipt.state == EffectState::Compensated {
         return Ok(());
     }
@@ -6577,17 +7036,25 @@ async fn mark_effect_compensated(
     let mut next = receipt.clone();
     next.transition(EffectState::Compensated, Utc::now())
         .map_err(|error| ApiError::Conflict(error.to_string()))?;
-    if !state
-        .storage
-        .cas_effect_receipt(tenant_id, effect_id, receipt.state, &next)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "effect receipt"))?
-    {
-        let current = state
+    if !async {
+        state
             .storage
-            .get_effect_receipt(tenant_id, effect_id)
+            .continuity()?
+            .cas_effect_receipt(tenant_id, effect_id, receipt.state, &next)
             .await
-            .map_err(|error| ApiError::from_storage(error, "effect receipt"))?;
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "effect receipt"))?
+    {
+        let current = async {
+            state
+                .storage
+                .continuity()?
+                .get_effect_receipt(tenant_id, effect_id)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "effect receipt"))?;
         if !current.is_some_and(|value| value.state == EffectState::Compensated) {
             return Err(ApiError::Conflict(
                 "effect receipt changed concurrently".into(),
@@ -6621,12 +7088,16 @@ async fn complete_compensation_step(
             "provider_receipt_id exceeds 512 bytes".into(),
         ));
     }
-    let mut run = state
-        .storage
-        .get_compensation_run(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "compensation run"))?
-        .ok_or_else(|| ApiError::NotFound("compensation run".into()))?;
+    let mut run = async {
+        state
+            .storage
+            .continuity()?
+            .get_compensation_run(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "compensation run"))?
+    .ok_or_else(|| ApiError::NotFound("compensation run".into()))?;
     let step = run
         .steps
         .iter_mut()
@@ -6668,11 +7139,15 @@ async fn complete_compensation_step(
     step.updated_at = now;
     refresh_compensation_state(&mut run, now);
     let expected = advance_compensation_version(&mut run)?;
-    if !state
-        .storage
-        .cas_compensation_run(&tenant_id, expected, &run)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "compensation completion"))?
+    if !async {
+        state
+            .storage
+            .continuity()?
+            .cas_compensation_run(&tenant_id, expected, &run)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "compensation completion"))?
     {
         return Err(ApiError::Conflict(
             "compensation completion changed concurrently".into(),
@@ -6709,12 +7184,16 @@ async fn fail_compensation_step(
             "an outcome-uncertain compensation cannot be retried automatically".into(),
         ));
     }
-    let mut run = state
-        .storage
-        .get_compensation_run(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "compensation run"))?
-        .ok_or_else(|| ApiError::NotFound("compensation run".into()))?;
+    let mut run = async {
+        state
+            .storage
+            .continuity()?
+            .get_compensation_run(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "compensation run"))?
+    .ok_or_else(|| ApiError::NotFound("compensation run".into()))?;
     let step = run
         .steps
         .iter_mut()
@@ -6754,11 +7233,15 @@ async fn fail_compensation_step(
     run.residual_effects.dedup();
     refresh_compensation_state(&mut run, now);
     let expected = advance_compensation_version(&mut run)?;
-    if !state
-        .storage
-        .cas_compensation_run(&tenant_id, expected, &run)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "compensation failure"))?
+    if !async {
+        state
+            .storage
+            .continuity()?
+            .cas_compensation_run(&tenant_id, expected, &run)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "compensation failure"))?
     {
         return Err(ApiError::Conflict(
             "compensation failure changed concurrently".into(),
@@ -6786,12 +7269,16 @@ async fn verify_compensation_step(
             "evidence must contain between 1 and 2048 bytes".into(),
         ));
     }
-    let mut run = state
-        .storage
-        .get_compensation_run(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "compensation run"))?
-        .ok_or_else(|| ApiError::NotFound("compensation run".into()))?;
+    let mut run = async {
+        state
+            .storage
+            .continuity()?
+            .get_compensation_run(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "compensation run"))?
+    .ok_or_else(|| ApiError::NotFound("compensation run".into()))?;
     let step = run
         .steps
         .iter_mut()
@@ -6830,11 +7317,15 @@ async fn verify_compensation_step(
     run.residual_effects.dedup();
     refresh_compensation_state(&mut run, now);
     let expected = advance_compensation_version(&mut run)?;
-    if !state
-        .storage
-        .cas_compensation_run(&tenant_id, expected, &run)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "compensation verification"))?
+    if !async {
+        state
+            .storage
+            .continuity()?
+            .cas_compensation_run(&tenant_id, expected, &run)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "compensation verification"))?
     {
         return Err(ApiError::Conflict(
             "compensation verification changed concurrently".into(),
@@ -7051,12 +7542,16 @@ async fn choose_provider(
         Utc::now(),
     );
     if let (Some(tenant_id), Some(continuity_id)) = (&body.tenant_id, body.continuity_id) {
-        let execution = state
-            .storage
-            .get_continuity_execution(tenant_id, continuity_id)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-            .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+        let execution = async {
+            state
+                .storage
+                .continuity()?
+                .get_continuity_execution(tenant_id, continuity_id)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
         append_provenance_boundary(
             &state,
             &execution,
@@ -7108,11 +7603,15 @@ async fn recommend_optimizations(
         .await
         .map_err(|error| ApiError::from_storage(error, "optimization sequence"))?
         .ok_or_else(|| ApiError::NotFound("optimization sequence".into()))?;
-    let invariants = state
-        .storage
-        .list_workflow_invariants(&tenant_id, sequence.id, sequence.version, 10_000)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "optimization invariants"))?;
+    let invariants = async {
+        state
+            .storage
+            .invariants()?
+            .list_workflow_invariants(&tenant_id, sequence.id, sequence.version, 10_000)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "optimization invariants"))?;
     let mut recommendations = orch8_engine::continuity_advanced::recommend_optimizations(
         orch8_engine::continuity_advanced::WorkflowAggregate {
             serial_work_millipoints: body.serial_work_millipoints,
@@ -7180,11 +7679,15 @@ async fn accept_optimization(
     let encoded = serde_json::to_vec(&body.recommendation)
         .map_err(|error| ApiError::Internal(error.to_string()))?;
     let recommendation_sha256 = hex_sha256(&encoded);
-    let provenance = state
-        .storage
-        .list_provenance(&tenant_id, body.continuity_id, 10_000)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "optimization provenance"))?;
+    let provenance = async {
+        state
+            .storage
+            .continuity()?
+            .list_provenance(&tenant_id, body.continuity_id, 10_000)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "optimization provenance"))?;
     if !provenance.iter().any(|entry| {
         entry.kind == "optimization_recommended" && entry.payload_sha256 == recommendation_sha256
     }) {
@@ -7198,11 +7701,15 @@ async fn accept_optimization(
         .await
         .map_err(|error| ApiError::from_storage(error, "optimization source sequence"))?
         .ok_or_else(|| ApiError::NotFound("optimization source sequence".into()))?;
-    let invariants = state
-        .storage
-        .list_workflow_invariants(&tenant_id, source.id, source.version, 10_000)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "optimization invariants"))?;
+    let invariants = async {
+        state
+            .storage
+            .invariants()?
+            .list_workflow_invariants(&tenant_id, source.id, source.version, 10_000)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "optimization invariants"))?;
     if !invariants.is_empty()
         && matches!(
             body.recommendation.kind.as_str(),
@@ -7433,25 +7940,41 @@ async fn evaluate_stored_gate(
         ));
     }
     validate_evaluation_scope(&body.scope)?;
-    let baseline_execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, body.baseline_continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "baseline continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("baseline continuity execution".into()))?;
-    let candidate_execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, body.candidate_continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "candidate continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("candidate continuity execution".into()))?;
+    let baseline_execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, body.baseline_continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "baseline continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("baseline continuity execution".into()))?;
+    let candidate_execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, body.candidate_continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "candidate continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("candidate continuity execution".into()))?;
     let (baseline, candidate) = tokio::try_join!(
-        state
-            .storage
-            .list_evaluation_scores(&tenant_id, baseline_execution.continuity_id, 10_000,),
-        state
-            .storage
-            .list_evaluation_scores(&tenant_id, candidate_execution.continuity_id, 10_000,),
+        async {
+            state
+                .storage
+                .evaluation()?
+                .list_evaluation_scores(&tenant_id, baseline_execution.continuity_id, 10_000)
+                .await
+        },
+        async {
+            state
+                .storage
+                .evaluation()?
+                .list_evaluation_scores(&tenant_id, candidate_execution.continuity_id, 10_000)
+                .await
+        },
     )
     .map_err(|error| ApiError::from_storage(error, "evaluation scores"))?;
     let select = |scores: Vec<EvaluationScore>| {
@@ -7516,12 +8039,16 @@ async fn evaluate_residency(
             "residency operation or allowed-region policy is invalid".into(),
         ));
     }
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, body.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, body.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     let report = residency_report(
         &state,
         &execution,
@@ -7551,20 +8078,28 @@ async fn residency_report(
     allowed_regions: &std::collections::BTreeSet<String>,
 ) -> Result<ResidencyEvidence, ApiError> {
     let residency_now = Utc::now();
-    let source_capability = state
-        .storage
-        .get_runtime_capability(
-            &execution.tenant_id,
-            execution.owner_runtime_id,
-            residency_now,
-        )
-        .await
-        .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
-    let destination_capability = state
-        .storage
-        .get_runtime_capability(&execution.tenant_id, destination_runtime_id, residency_now)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
+    let source_capability = async {
+        state
+            .storage
+            .continuity()?
+            .get_runtime_capability(
+                &execution.tenant_id,
+                execution.owner_runtime_id,
+                residency_now,
+            )
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
+    let destination_capability = async {
+        state
+            .storage
+            .continuity()?
+            .get_runtime_capability(&execution.tenant_id, destination_runtime_id, residency_now)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?;
     let source = source_capability.as_ref();
     let destination = destination_capability.as_ref();
     let single_region = |capability: Option<&RuntimeCapabilities>| {
@@ -7667,18 +8202,26 @@ async fn sign_federation(
     let payload = BASE64
         .decode(&body.payload_base64)
         .map_err(|_| ApiError::InvalidArgument("payload_base64 is invalid".into()))?;
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, body.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "federation execution"))?
-        .ok_or_else(|| ApiError::NotFound("federation execution".into()))?;
-    let destination_exists = state
-        .storage
-        .get_runtime_capability(&tenant_id, body.destination_runtime_id, Utc::now())
-        .await
-        .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?
-        .is_some_and(|runtime| !runtime.draining);
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, body.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "federation execution"))?
+    .ok_or_else(|| ApiError::NotFound("federation execution".into()))?;
+    let destination_exists = async {
+        state
+            .storage
+            .continuity()?
+            .get_runtime_capability(&tenant_id, body.destination_runtime_id, Utc::now())
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "runtime capabilities"))?
+    .is_some_and(|runtime| !runtime.draining);
     if !destination_exists {
         return Err(ApiError::Conflict(
             "destination runtime is unavailable or draining".into(),
@@ -7780,12 +8323,16 @@ async fn inspect_federation_input(
         .iter()
         .find(|peer| peer.id == body.envelope.peer_id)
         .ok_or_else(|| ApiError::Conflict("federation peer is not configured".into()))?;
-    let execution = state
-        .storage
-        .get_continuity_execution(tenant_id, body.envelope.continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "federation execution"))?
-        .ok_or_else(|| ApiError::NotFound("federation execution".into()))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(tenant_id, body.envelope.continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "federation execution"))?
+    .ok_or_else(|| ApiError::NotFound("federation execution".into()))?;
     if execution.epoch != body.envelope.epoch {
         return Err(ApiError::Conflict(
             "federation envelope carries a stale execution epoch".into(),
@@ -7814,11 +8361,15 @@ async fn verify_federation(
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
     let (execution, envelope_sha256, _) =
         inspect_federation_input(&state, &tenant_id, &body).await?;
-    let accepted = state
-        .storage
-        .accept_federation_message(&body.envelope, &envelope_sha256, Utc::now())
-        .await
-        .map_err(|error| ApiError::from_storage(error, "federation receipt"))?;
+    let accepted = async {
+        state
+            .storage
+            .continuity()?
+            .accept_federation_message(&body.envelope, &envelope_sha256, Utc::now())
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "federation receipt"))?;
     if !accepted {
         return Err(ApiError::Conflict(
             "federation envelope was already accepted".into(),
@@ -7916,11 +8467,15 @@ async fn get_delegation(
         (None, Some(orch8_types::worker::WorkerTaskState::Claimed)) => "claimed".to_owned(),
         _ => "pending".to_owned(),
     };
-    let execution = state
-        .storage
-        .get_continuity_execution(&tenant_id, delegation.parent_continuity_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "delegation execution"))?;
+    let execution = async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, delegation.parent_continuity_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "delegation execution"))?;
     Ok(Json(DelegationStatusResponse {
         delegation_id: id,
         status,

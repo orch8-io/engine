@@ -1,4 +1,5 @@
 //! Atomic dispatch admission owns its payload, receipt and reusable native generation.
+
 use chrono::Utc;
 use orch8_storage::{
     StorageBackend,
@@ -119,7 +120,7 @@ orch8_storage::backend_test!(async fn concurrent_admission_keeps_one_payload_and
     let actual_id=published(&left.unwrap());assert_eq!(published(&right.unwrap()),actual_id);
     let actual=storage.get_worker_task(actual_id).await.unwrap().unwrap();
     assert!(actual.params==task.params || actual.params==alternative.params);
-    let receipt=storage.get_effect_receipt(&fence.tenant_id,actual.effect_id.unwrap()).await.unwrap().unwrap();
+    let receipt=async { storage.continuity()?.get_effect_receipt(&fence.tenant_id,actual.effect_id.unwrap()).await }.await.unwrap().unwrap();
     assert_eq!(receipt.state,EffectState::Dispatched);
     let proof=dispatch_effect(&actual,receipt.id);assert_eq!(proof.request_sha256,receipt.request_sha256);
     let admission=storage.get_worker_dispatch_admission(&fence.tenant_id,actual_id).await.unwrap().unwrap();
@@ -131,10 +132,11 @@ orch8_storage::backend_test!(async fn concurrent_admission_keeps_one_payload_and
     assert_eq!(published(&storage.admit_worker_dispatch(&second).await.unwrap()),actual_id);
     assert!(storage.get_worker_task(actual_id).await.unwrap().is_none(),"cold admission resurrected collected hot work");
     storage.update_instance_state(task.instance_id,InstanceState::Cancelled,None).await.unwrap();
-    assert_eq!(storage.purge_terminal_instances(&[task.instance_id]).await.unwrap(),0,"unresolved effect evidence must retain native history");
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(storage).await;
+    assert_eq!(async { storage.resources()?.purge_terminal_instances(&[task.instance_id]).await }.await.unwrap(),0,"unresolved effect evidence must retain native history");
     let mut settled=receipt.clone();settled.transition(EffectState::Committed,Utc::now()).unwrap();
-    assert!(storage.cas_effect_receipt(&fence.tenant_id,receipt.id,EffectState::Dispatched,&settled).await.unwrap());
-    assert_eq!(storage.purge_terminal_instances(&[task.instance_id]).await.unwrap(),1);
+    assert!(async { storage.continuity()?.cas_effect_receipt(&fence.tenant_id,receipt.id,EffectState::Dispatched,&settled).await }.await.unwrap());
+    assert_eq!(async { storage.resources()?.purge_terminal_instances(&[task.instance_id]).await }.await.unwrap(),1);
     assert!(storage.get_instance(task.instance_id).await.unwrap().is_none());
     assert_eq!(storage.get_worker_dispatch_admission(&fence.tenant_id,actual_id).await.unwrap().unwrap(),admission);
 });
@@ -144,7 +146,7 @@ orch8_storage::backend_test!(async fn stale_activation_rolls_back_initial_owner_
     storage.update_node_state(node,NodeState::Pending).await.unwrap();storage.update_node_state(node,NodeState::Running).await.unwrap();
     assert!(matches!(storage.admit_worker_dispatch(&prepared).await.unwrap(),WorkerDispatchPublication::Stale));
     assert!(storage.get_worker_task(task.id).await.unwrap().is_none());
-    assert!(storage.get_continuity_execution_by_instance(&fence.tenant_id,task.instance_id).await.unwrap().is_none());
+    assert!(async { storage.continuity()?.get_continuity_execution_by_instance(&fence.tenant_id,task.instance_id).await }.await.unwrap().is_none());
     assert!(storage.get_worker_dispatch_admission(&fence.tenant_id,task.id).await.unwrap().is_none());
     assert_eq!(storage.get_execution_tree(task.instance_id).await.unwrap()[0].state,NodeState::Running);
 });
@@ -175,7 +177,7 @@ orch8_storage::backend_test!(async fn admission_insert_failure_rolls_back_queue_
     assert!(storage.admit_worker_dispatch(&prepared).await.is_err());
     assert!(storage.get_worker_task(task.id).await.unwrap().is_none());
     assert!(storage.get_worker_invocation(&fence.tenant_id,task.id).await.unwrap().is_none());
-    assert!(storage.get_continuity_execution_by_instance(&fence.tenant_id,task.instance_id).await.unwrap().is_none());
+    assert!(async { storage.continuity()?.get_continuity_execution_by_instance(&fence.tenant_id,task.instance_id).await }.await.unwrap().is_none());
     assert_eq!(storage.get_execution_tree(task.instance_id).await.unwrap().iter().find(|n|n.id==node).unwrap().state,NodeState::Running);
     let count:i64=match &b.raw {
         RawPool::Sqlite(pool)=>{let count=sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM effect_receipts)+(SELECT COUNT(*) FROM effect_attempt_bindings)+(SELECT COUNT(*) FROM worker_task_admissions)").fetch_one(pool).await.unwrap();sqlx::raw_sql("DROP TRIGGER reject_admission_test").execute(pool).await.unwrap();count},
@@ -223,10 +225,10 @@ orch8_storage::backend_test!(async fn late_foreign_owner_cannot_be_adopted_by_in
     let foreign=ContinuityExecution {continuity_id:ContinuityId::new(),tenant_id:fence.tenant_id.clone(),
         current_instance_id:task.instance_id,owner_runtime_id:RuntimeId::new(),epoch:ExecutionEpoch::initial(),
         state:OwnershipState::Owned,updated_at:Utc::now()};
-    let foreign=storage.ensure_continuity_execution(&foreign).await.unwrap();
+    let foreign=async { storage.continuity()?.ensure_continuity_execution(&foreign).await }.await.unwrap();
     assert!(matches!(storage.admit_worker_dispatch(&prepared).await.unwrap(),WorkerDispatchPublication::Stale));
     assert!(storage.get_worker_task(task.id).await.unwrap().is_none());
-    assert_eq!(storage.get_continuity_execution_by_instance(&fence.tenant_id,task.instance_id).await.unwrap().unwrap(),foreign);
+    assert_eq!(async { storage.continuity()?.get_continuity_execution_by_instance(&fence.tenant_id,task.instance_id).await }.await.unwrap().unwrap(),foreign);
 });
 
 orch8_storage::backend_test!(async fn fallback_admission_keeps_reservation_scope_and_resolves_actual_handler(b) {
@@ -234,9 +236,9 @@ orch8_storage::backend_test!(async fn fallback_admission_keeps_reservation_scope
     let storage=b.storage.as_ref();let(task,fence,node)=fixture(storage).await;
     let id=published(&storage.admit_worker_dispatch(&intent(task.clone(),fence.clone())).await.unwrap());
     let first=storage.get_worker_task(id).await.unwrap().unwrap();
-    let mut receipt=storage.get_effect_receipt(&fence.tenant_id,first.effect_id.unwrap()).await.unwrap().unwrap();
+    let mut receipt=async { storage.continuity()?.get_effect_receipt(&fence.tenant_id,first.effect_id.unwrap()).await }.await.unwrap().unwrap();
     receipt.transition(EffectState::Unknown,Utc::now()).unwrap();
-    assert!(storage.cas_effect_receipt(&fence.tenant_id,receipt.id,EffectState::Dispatched,&receipt).await.unwrap());
+    assert!(async { storage.continuity()?.cas_effect_receipt(&fence.tenant_id,receipt.id,EffectState::Dispatched,&receipt).await }.await.unwrap());
     let mut replacement=first.clone();replacement.id=Uuid::now_v7();replacement.attempt+=1;
     replacement.effect_id=None;replacement.continuity_epoch=None;
     storage.retry_worker_task(id,&replacement,Some(node),task.instance_id,Utc::now()).await.unwrap();
@@ -268,7 +270,7 @@ orch8_storage::backend_test!(async fn guarded_duplicate_admission_rolls_back_its
     let id=published(&storage.admit_worker_dispatch(&first).await.unwrap());
     let old=storage.get_worker_task(id).await.unwrap().unwrap();
     storage.delete_worker_task(id).await.unwrap();
-    storage.retire_effect_attempts_for_blocks(&fence.tenant_id,task.instance_id,std::slice::from_ref(&task.block_id)).await.unwrap();
+    async { storage.continuity()?.retire_effect_attempts_for_blocks(&fence.tenant_id,task.instance_id,std::slice::from_ref(&task.block_id)).await }.await.unwrap();
     storage.update_node_state(node,NodeState::Pending).await.unwrap();storage.update_node_state(node,NodeState::Running).await.unwrap();
     let parent=storage.get_instance(task.instance_id).await.unwrap().unwrap();
     let next=storage.prepare_worker_dispatch(&parent,&task.block_id,&WorkerDispatchSelection::Tree{node_id:node}).await.unwrap().unwrap();
@@ -277,8 +279,8 @@ orch8_storage::backend_test!(async fn guarded_duplicate_admission_rolls_back_its
     let prepared=WorkerDispatchIntent::new(retry.clone(),next,Some(effect)).unwrap();
     assert!(matches!(storage.admit_worker_dispatch(&prepared).await.unwrap(),WorkerDispatchPublication::Duplicate(_)));
     assert!(storage.get_worker_task(retry.id).await.unwrap().is_none());
-    assert!(storage.get_effect_receipt(&fence.tenant_id,candidate).await.unwrap().is_none());
-    assert_eq!(storage.get_effect_receipt(&fence.tenant_id,old.effect_id.unwrap()).await.unwrap().unwrap().state,EffectState::Dispatched);
+    assert!(async { storage.continuity()?.get_effect_receipt(&fence.tenant_id,candidate).await }.await.unwrap().is_none());
+    assert_eq!(async { storage.continuity()?.get_effect_receipt(&fence.tenant_id,old.effect_id.unwrap()).await }.await.unwrap().unwrap().state,EffectState::Dispatched);
     assert_eq!(storage.get_execution_tree(task.instance_id).await.unwrap()[0].state,NodeState::Running);
 });
 
@@ -289,7 +291,7 @@ orch8_storage::backend_test!(async fn admission_never_saturates_a_worker_attempt
     match &b.raw {
         RawPool::Sqlite(_)=>{let id=published(&storage.admit_worker_dispatch(&prepared).await.unwrap());assert_eq!(storage.get_worker_task(id).await.unwrap().unwrap().attempt,u16::MAX);},
         #[cfg(feature="postgres")]
-        RawPool::Postgres(_)=>{assert!(storage.admit_worker_dispatch(&prepared).await.is_err());assert!(storage.get_worker_task(task.id).await.unwrap().is_none());assert!(storage.get_continuity_execution_by_instance(&fence.tenant_id,task.instance_id).await.unwrap().is_none());},
+        RawPool::Postgres(_)=>{assert!(storage.admit_worker_dispatch(&prepared).await.is_err());assert!(storage.get_worker_task(task.id).await.unwrap().is_none());assert!(async { storage.continuity()?.get_continuity_execution_by_instance(&fence.tenant_id,task.instance_id).await }.await.unwrap().is_none());},
     }
 });
 
@@ -427,7 +429,7 @@ orch8_storage::backend_test!(async fn accepted_outcome_insert_failure_rolls_back
     assert!(storage.complete_worker_task(id,&claim,&json!({"value":"original"})).await.is_err());
     let after=storage.get_worker_task(id).await.unwrap().unwrap();
     assert_eq!(after.state,WorkerTaskState::Claimed);assert!(after.output.is_none());
-    let receipt=storage.get_effect_receipt(&fence.tenant_id,held.effect_id.unwrap()).await.unwrap().unwrap();
+    let receipt=async { storage.continuity()?.get_effect_receipt(&fence.tenant_id,held.effect_id.unwrap()).await }.await.unwrap().unwrap();
     assert_eq!(receipt.state,EffectState::Dispatched,"journal failure committed an orphan effect");
     assert!(receipt.provider_receipt_id.is_none());
     assert!(storage.get_worker_accepted_outcome(Some(&fence.tenant_id),id,&claim).await.unwrap().is_none());
@@ -445,7 +447,7 @@ orch8_storage::backend_test!(async fn accepted_outcome_concurrent_payloads_have_
     let a=a.unwrap();let b=b.unwrap();assert_ne!(a,b);
     let accepted=storage.get_worker_accepted_outcome(Some(&fence.tenant_id),id,&claim).await.unwrap().unwrap();
     assert_eq!(accepted.output,if a {left} else {right});
-    let receipt=storage.get_effect_receipt(&fence.tenant_id,held.effect_id.unwrap()).await.unwrap().unwrap();
+    let receipt=async { storage.continuity()?.get_effect_receipt(&fence.tenant_id,held.effect_id.unwrap()).await }.await.unwrap().unwrap();
     assert_eq!(receipt.state,EffectState::Committed);
     assert_eq!(receipt.provider_receipt_id.as_deref(),Some(if a {"left"} else {"right"}));
     assert_eq!(storage.get_worker_task(id).await.unwrap().unwrap().output,Some(accepted.output));
@@ -647,7 +649,7 @@ orch8_storage::backend_test!(async fn completion_atomically_commits_bound_effect
     let claim=WorkerClaim::new("worker",held.claim_epoch);
     let output=json!({"result":"original","provider_receipt_id":"provider-original"});
     assert!(storage.complete_worker_task(id,&claim,&output).await.unwrap());
-    let receipt=storage.get_effect_receipt(&fence.tenant_id,held.effect_id.unwrap()).await.unwrap().unwrap();
+    let receipt=async { storage.continuity()?.get_effect_receipt(&fence.tenant_id,held.effect_id.unwrap()).await }.await.unwrap().unwrap();
     assert_eq!(receipt.state,EffectState::Committed,"task completion left its receipt unsettled");
     assert_eq!(receipt.provider_receipt_id.as_deref(),Some("provider-original"));
     assert_eq!(storage.get_worker_accepted_outcome(Some(&fence.tenant_id),id,&claim).await.unwrap().unwrap().output,output);
@@ -659,12 +661,12 @@ orch8_storage::backend_test!(async fn completion_of_an_unknown_effect_keeps_orig
     let id=published(&storage.admit_worker_dispatch(&intent(task,fence.clone())).await.unwrap());
     let held=storage.claim_worker_tasks("remote.work","worker",1).await.unwrap().pop().unwrap();
     let claim=WorkerClaim::new("worker",held.claim_epoch);
-    let mut receipt=storage.get_effect_receipt(&fence.tenant_id,held.effect_id.unwrap()).await.unwrap().unwrap();
+    let mut receipt=async { storage.continuity()?.get_effect_receipt(&fence.tenant_id,held.effect_id.unwrap()).await }.await.unwrap().unwrap();
     receipt.transition(EffectState::Unknown,Utc::now()).unwrap();
-    assert!(storage.cas_effect_receipt(&fence.tenant_id,receipt.id,EffectState::Dispatched,&receipt).await.unwrap());
+    assert!(async { storage.continuity()?.cas_effect_receipt(&fence.tenant_id,receipt.id,EffectState::Dispatched,&receipt).await }.await.unwrap());
     assert!(storage.complete_worker_task(id,&claim,&json!({"request_id":"original-request"})).await.unwrap());
     let accepted=storage.get_worker_accepted_outcome(Some(&fence.tenant_id),id,&claim).await.unwrap().unwrap();
-    let committed=storage.get_effect_receipt(&fence.tenant_id,receipt.id).await.unwrap().unwrap();
+    let committed=async { storage.continuity()?.get_effect_receipt(&fence.tenant_id,receipt.id).await }.await.unwrap().unwrap();
     assert_eq!(committed.state,EffectState::Committed);
     assert_eq!(committed.provider_receipt_id.as_deref(),Some("original-request"));
     assert_eq!(accepted.invocation.unwrap().effect_id,Some(receipt.id));
@@ -677,15 +679,15 @@ orch8_storage::backend_test!(async fn precommitted_effect_without_accepted_resul
     let id=published(&storage.admit_worker_dispatch(&intent(task,fence.clone())).await.unwrap());
     let held=storage.claim_worker_tasks("remote.work","worker",1).await.unwrap().pop().unwrap();
     let claim=WorkerClaim::new("worker",held.claim_epoch);
-    let mut receipt=storage.get_effect_receipt(&fence.tenant_id,held.effect_id.unwrap()).await.unwrap().unwrap();
+    let mut receipt=async { storage.continuity()?.get_effect_receipt(&fence.tenant_id,held.effect_id.unwrap()).await }.await.unwrap().unwrap();
     receipt.provider_receipt_id=Some("original-provider".into());
     receipt.transition(EffectState::Committed,Utc::now()).unwrap();
-    assert!(storage.cas_effect_receipt(&fence.tenant_id,receipt.id,EffectState::Dispatched,&receipt).await.unwrap());
+    assert!(async { storage.continuity()?.cas_effect_receipt(&fence.tenant_id,receipt.id,EffectState::Dispatched,&receipt).await }.await.unwrap());
     assert!(storage.complete_worker_task(id,&claim,&json!({"provider_receipt_id":"regenerated"})).await.is_err());
     let after=storage.get_worker_task(id).await.unwrap().unwrap();
     assert_eq!(after.state,WorkerTaskState::Claimed);assert!(after.output.is_none());
     assert!(storage.get_worker_accepted_outcome(Some(&fence.tenant_id),id,&claim).await.unwrap().is_none());
-    assert_eq!(storage.get_effect_receipt(&fence.tenant_id,receipt.id).await.unwrap().unwrap(),receipt);
+    assert_eq!(async { storage.continuity()?.get_effect_receipt(&fence.tenant_id,receipt.id).await }.await.unwrap().unwrap(),receipt);
 });
 
 orch8_storage::backend_test!(async fn completion_refuses_effect_receipt_drift_without_accepting_output(b) {
@@ -694,13 +696,13 @@ orch8_storage::backend_test!(async fn completion_refuses_effect_receipt_drift_wi
     let id=published(&storage.admit_worker_dispatch(&intent(task,fence.clone())).await.unwrap());
     let held=storage.claim_worker_tasks("remote.work","worker",1).await.unwrap().pop().unwrap();
     let claim=WorkerClaim::new("worker",held.claim_epoch);
-    let mut receipt=storage.get_effect_receipt(&fence.tenant_id,held.effect_id.unwrap()).await.unwrap().unwrap();
+    let mut receipt=async { storage.continuity()?.get_effect_receipt(&fence.tenant_id,held.effect_id.unwrap()).await }.await.unwrap().unwrap();
     receipt.request_sha256="00".repeat(32);
-    assert!(storage.cas_effect_receipt(&fence.tenant_id,receipt.id,EffectState::Dispatched,&receipt).await.unwrap());
+    assert!(async { storage.continuity()?.cas_effect_receipt(&fence.tenant_id,receipt.id,EffectState::Dispatched,&receipt).await }.await.unwrap());
     assert!(storage.complete_worker_task(id,&claim,&json!({"value":"new"})).await.is_err());
     assert_eq!(storage.get_worker_task(id).await.unwrap().unwrap().state,WorkerTaskState::Claimed);
     assert!(storage.get_worker_accepted_outcome(Some(&fence.tenant_id),id,&claim).await.unwrap().is_none());
-    assert_eq!(storage.get_effect_receipt(&fence.tenant_id,receipt.id).await.unwrap().unwrap(),receipt);
+    assert_eq!(async { storage.continuity()?.get_effect_receipt(&fence.tenant_id,receipt.id).await }.await.unwrap().unwrap(),receipt);
 });
 
 orch8_storage::backend_test!(async fn application_ciphertext_is_preserved_as_an_opaque_worker_result(b) {
@@ -969,7 +971,7 @@ orch8_storage::backend_test!(async fn quota_defers_application_and_recovery_scan
 orch8_storage::backend_test!(async fn pending_application_retains_native_history_after_effect_settlement(b) {
     let storage=b.storage.as_ref();let(held,fence,_,claim)=completed_for_application(storage).await;
     storage.update_instance_state(held.instance_id,InstanceState::Cancelled,None).await.unwrap();
-    assert_eq!(storage.purge_terminal_instances(&[held.instance_id]).await.unwrap(),0);
+    assert_eq!(async { storage.resources()?.purge_terminal_instances(&[held.instance_id]).await }.await.unwrap(),0);
     assert!(storage.get_worker_accepted_outcome(Some(&fence.tenant_id),held.id,&claim).await.unwrap().is_some());
 });
 
@@ -1005,9 +1007,9 @@ orch8_storage::backend_test!(async fn application_refuses_changed_owner_epoch_an
     use orch8_storage::worker_outcome::{integrate_worker_outcome, WorkerOutcomeApplication as A};
     let storage=b.storage.as_ref();let(held,fence,_,claim)=completed_for_application(storage).await;
     storage.update_instance_state(held.instance_id,InstanceState::Waiting,None).await.unwrap();
-    let mut owner=storage.get_continuity_execution_by_instance(&fence.tenant_id,held.instance_id).await.unwrap().unwrap();
+    let mut owner=async { storage.continuity()?.get_continuity_execution_by_instance(&fence.tenant_id,held.instance_id).await }.await.unwrap().unwrap();
     let old=owner.epoch;owner.epoch=ExecutionEpoch::from_u64(old.get()+1);
-    assert!(storage.cas_continuity_owner(&fence.tenant_id,owner.continuity_id,old,owner.owner_runtime_id,&owner).await.unwrap());
+    assert!(async { storage.continuity()?.cas_continuity_owner(&fence.tenant_id,owner.continuity_id,old,owner.owner_runtime_id,&owner).await }.await.unwrap());
     assert_eq!(integrate_worker_outcome(storage,&fence.tenant_id,held.id,&claim,100_000).await.unwrap(),A::ReconciliationRequired);
     assert!(storage.get_block_output(held.instance_id,&held.block_id).await.unwrap().is_none());
     assert!(storage.get_worker_accepted_outcome(Some(&fence.tenant_id),held.id,&claim).await.unwrap().is_some());
@@ -1059,7 +1061,8 @@ orch8_storage::backend_test!(async fn applied_receipt_survives_native_gc_without
     storage.update_instance_state(held.instance_id,InstanceState::Waiting,None).await.unwrap();
     assert_eq!(integrate_worker_outcome(storage,&fence.tenant_id,held.id,&claim,100_000).await.unwrap(),A::Applied);
     storage.update_instance_state(held.instance_id,InstanceState::Cancelled,None).await.unwrap();
-    assert_eq!(storage.purge_terminal_instances(&[held.instance_id]).await.unwrap(),1);
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(storage).await;
+    assert_eq!(async { storage.resources()?.purge_terminal_instances(&[held.instance_id]).await }.await.unwrap(),1);
     assert!(storage.get_instance(held.instance_id).await.unwrap().is_none());
     assert_eq!(storage.get_worker_accepted_outcome(Some(&fence.tenant_id),held.id,&claim).await.unwrap().unwrap().output,json!({"result":"APPLICATION_PRIVATE_CANARY"}));
     assert!(storage.claim_worker_outcome_recovery_page(64).await.unwrap().is_empty());

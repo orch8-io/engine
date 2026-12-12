@@ -16,12 +16,15 @@ async fn retained_input(b: TestBackend) {
             "{}",
             response.text().await.unwrap()
         );
-        let receipt = b
-            .storage
-            .get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
-            .await
-            .unwrap()
-            .unwrap();
+        let receipt = async {
+            b.storage
+                .continuity()?
+                .get_delegation_publication(&f.owner.tenant_id, f.delegation_id())
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         let record: (String,String,String,i64,i64,i64,i64) = match &b.raw {
             RawPool::Sqlite(pool) => sqlx::query_as("SELECT stored_input,request_sha256,input_sha256,definition_expanded_bytes,input_wire_version,input_bytes,input_expanded_bytes FROM delegation_publication_inputs WHERE tenant_id=?1 AND task_id=?2")
                 .bind(f.owner.tenant_id.as_str()).bind(receipt.task_id.to_string()).fetch_one(pool).await.unwrap(),
@@ -33,12 +36,15 @@ async fn retained_input(b: TestBackend) {
         assert_eq!(record.4, 1);
         assert_eq!(record.5, i64::from(encoded.reference().payload_bytes));
         assert_eq!(record.6, i64::from(encoded.reference().expanded_bytes));
-        let frozen = b
-            .storage
-            .get_published_delegation_definition(&f.owner.tenant_id, receipt.task_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let frozen = async {
+            b.storage
+                .continuity()?
+                .get_published_delegation_definition(&f.owner.tenant_id, receipt.task_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(record.3, i64::from(frozen.wire().expanded_bytes()));
         let mut body: Value = serde_json::from_str(&record.0).unwrap();
         assert_eq!(

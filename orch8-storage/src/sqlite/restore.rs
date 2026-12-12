@@ -1,10 +1,12 @@
 //! Publish an imported instance only when every dependent row is durable.
 use super::SqliteStorage;
-use crate::restore::{EffectArchive, InstanceHistory, InstanceSnapshot, WorkerTaskArchive};
+use crate::restore::EffectArchive;
+use crate::restore::InstanceHistory;
+use crate::restore::InstanceSnapshot;
+use crate::restore::WorkerTaskArchive;
 use crate::worker_invocation::WorkerInvocationTarget;
-use orch8_types::{error::StorageError, execution::ExecutionNode, instance::TaskInstance};
-use sqlx::Row as _;
-use uuid::Uuid;
+use orch8_types::error::StorageError;
+use orch8_types::execution::ExecutionNode;
 
 pub(super) async fn restore(
     store: &SqliteStorage,
@@ -133,72 +135,6 @@ async fn restore_effects(
         super::portable_effects::freeze_guard(&mut *conn, owner, guard).await?;
     }
     Ok(())
-}
-
-pub(super) async fn worker_task_archive_page(
-    store: &SqliteStorage,
-    instance: &TaskInstance,
-    after: Option<Uuid>,
-    limit: u32,
-) -> Result<Vec<WorkerTaskArchive>, StorageError> {
-    if instance.state.is_terminal() {
-        return Ok(Vec::new());
-    }
-    let mut conn = store.pool.acquire().await?;
-    let rows = sqlx::query(
-        "SELECT wt.*, EXISTS(SELECT 1 FROM delegation_publications dp WHERE dp.task_id=wt.id) AS relay
-         FROM worker_tasks wt WHERE wt.instance_id=?1 AND wt.state IN ('pending','claimed')
-         AND (?2 IS NULL OR wt.id>?2) ORDER BY wt.id LIMIT ?3",
-    )
-    .bind(instance.id.to_string())
-    .bind(after.map(|id| id.to_string()))
-    .bind(i64::from(limit.min(1000)))
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut records = Vec::with_capacity(rows.len());
-    for row in rows {
-        let task = super::helpers::row_to_worker_task(&row)?;
-        if row.try_get::<bool, _>("relay")? || task.handler_name == "orch8.delegation" {
-            return Err(StorageError::Unsupported(
-                "instance backup cannot preserve delegation relay authority; use a full database backup for relay state".into(),
-            ));
-        }
-        let invocation =
-            super::worker_invocations::get_on(&mut conn, &instance.tenant_id, task.id).await?;
-        let admission =
-            super::worker_admission::get_on(&mut conn, &instance.tenant_id, task.id).await?;
-        if let Some(WorkerInvocationTarget::Tree {
-            node_id,
-            activation_id,
-        }) = invocation.as_ref().map(|binding| &binding.target)
-        {
-            let actual: Option<String> = sqlx::query_scalar(
-                "SELECT activation_id FROM execution_tree WHERE id=?1 AND instance_id=?2 AND block_id=?3
-                 AND state IN ('pending','running','waiting')",
-            )
-            .bind(node_id.to_string())
-            .bind(instance.id.to_string())
-            .bind(task.block_id.as_str())
-            .fetch_optional(&mut *conn)
-            .await?;
-            if actual
-                .as_deref()
-                .and_then(|value| Uuid::parse_str(value).ok())
-                != Some(*activation_id)
-            {
-                return Err(StorageError::Conflict(
-                    "queued worker invocation refers to a stale execution activation".into(),
-                ));
-            }
-        }
-        records.push(WorkerTaskArchive {
-            task,
-            awaiting_dispatch: row.try_get("awaiting_dispatch")?,
-            invocation,
-            admission,
-        });
-    }
-    Ok(records)
 }
 
 async fn restore_worker_task(

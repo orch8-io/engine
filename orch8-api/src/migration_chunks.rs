@@ -62,15 +62,23 @@ async fn stage(
     }
     let tenant = enforce_tenant_create(&auth, &scope.tenant_id)?;
     let storage = state.storage.as_ref();
-    let inserted = storage
-        .stage_migration_chunk(&tenant, &digest, index, &bytes)
+    let inserted = async {
+        storage
+            .continuity()?
+            .stage_migration_chunk(&tenant, &digest, index, &bytes)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "migration chunk"))?;
+    if !inserted {
+        let existing = async {
+            storage
+                .continuity()?
+                .read_migration_chunk(&tenant, &digest, index)
+                .await
+        }
         .await
         .map_err(|error| ApiError::from_storage(error, "migration chunk"))?;
-    if !inserted {
-        let existing = storage
-            .read_migration_chunk(&tenant, &digest, index)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "migration chunk"))?;
         if existing.as_deref() != Some(bytes.as_ref()) {
             return Err(ApiError::Conflict(
                 "migration chunk already contains different bytes".into(),
@@ -103,12 +111,23 @@ async fn commit(
         completed_at: Utc::now(),
         result: response.0.clone(),
     };
-    match storage.complete_migration_upload(&receipt).await {
+    match async {
+        storage
+            .continuity()?
+            .complete_migration_upload(&receipt)
+            .await
+    }
+    .await
+    {
         Ok(()) => {}
         Err(StorageError::Unsupported(_)) => {
-            if let Err(error) = storage
-                .clear_migration_chunks(&receipt.tenant_id, &receipt.digest)
-                .await
+            if let Err(error) = async {
+                storage
+                    .continuity()?
+                    .clear_migration_chunks(&receipt.tenant_id, &receipt.digest)
+                    .await
+            }
+            .await
             {
                 tracing::warn!(%error, "could not clear completed migration upload");
             }
@@ -145,13 +164,17 @@ pub(crate) async fn read_receipt(
         ));
     }
     let tenant = enforce_tenant_create(&auth, &upload.tenant_id)?;
-    let receipt = state
-        .storage
-        .get_migration_upload_receipt(&tenant, &digest)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "staged migration receipt"))?
-        .filter(|receipt| receipt.length == upload.length)
-        .ok_or_else(|| ApiError::NotFound("staged migration receipt".into()))?;
+    let receipt = async {
+        state
+            .storage
+            .continuity()?
+            .get_migration_upload_receipt(&tenant, &digest)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "staged migration receipt"))?
+    .filter(|receipt| receipt.length == upload.length)
+    .ok_or_else(|| ApiError::NotFound("staged migration receipt".into()))?;
     if receipt.tenant_id != tenant
         || receipt.digest != digest
         || receipt.result.target_runtime_id != target_runtime_id(receipt.result.migration_id)
@@ -380,10 +403,14 @@ async fn copy_verified(
     let mut hash = Sha256::new();
     for (index, offset) in (0..length).step_by(MIGRATION_CHUNK_BYTES).enumerate() {
         let index = u32::try_from(index).expect("bounded migration chunk index");
-        let Some(part) = storage
-            .read_migration_chunk(tenant, digest, index)
-            .await
-            .map_err(|error| ApiError::from_storage(error, "migration chunk"))?
+        let Some(part) = async {
+            storage
+                .continuity()?
+                .read_migration_chunk(tenant, digest, index)
+                .await
+        }
+        .await
+        .map_err(|error| ApiError::from_storage(error, "migration chunk"))?
         else {
             return Ok(false);
         };

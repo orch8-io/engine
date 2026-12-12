@@ -219,14 +219,18 @@ fn test_tenant() -> TenantId {
 }
 
 async fn persisted(storage: &Arc<dyn StorageBackend>) -> Vec<RuntimeCapabilities> {
-    storage
-        .list_runtime_capabilities(
-            &test_tenant(),
-            chrono::Utc::now() - chrono::Duration::minutes(1),
-            10,
-        )
-        .await
-        .unwrap()
+    async {
+        storage
+            .continuity()?
+            .list_runtime_capabilities(
+                &test_tenant(),
+                chrono::Utc::now() - chrono::Duration::minutes(1),
+                10,
+            )
+            .await
+    }
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

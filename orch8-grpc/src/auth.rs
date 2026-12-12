@@ -36,6 +36,46 @@ use tower::{Layer, Service};
 use orch8_storage::StorageBackend;
 use orch8_types::ids::TenantId;
 
+/// Record only frozen management method names, never arbitrary request paths.
+/// Count at ingress so rejected attempts are visible without changing auth policy.
+fn record_deprecated_rpc_request(path: &str) {
+    const METHODS: [&str; 28] = [
+        "CreateSequence",
+        "GetSequence",
+        "GetSequenceByName",
+        "CreateInstance",
+        "CreateInstancesBatch",
+        "GetInstance",
+        "ListInstances",
+        "UpdateState",
+        "UpdateContext",
+        "SendSignal",
+        "GetOutputs",
+        "GetExecutionTree",
+        "RetryInstance",
+        "BulkUpdateState",
+        "BulkReschedule",
+        "CreateCron",
+        "GetCron",
+        "ListCron",
+        "UpdateCron",
+        "DeleteCron",
+        "CreatePool",
+        "GetPool",
+        "ListPools",
+        "DeletePool",
+        "AddResource",
+        "ListResources",
+        "UpdateResource",
+        "DeleteResource",
+    ];
+    if let Some(method) = path.strip_prefix("/orch8.Orch8Service/")
+        && let Some(name) = METHODS.into_iter().find(|name| *name == method)
+    {
+        metrics::counter!("orch8_grpc_deprecated_rpc_requests_total", "rpc" => name).increment(1);
+    }
+}
+
 /// Caller's tenant identity, as parsed from `x-tenant-id` metadata and
 /// stamped into request extensions by [`GrpcAuthLayer`].
 ///
@@ -342,6 +382,7 @@ where
     }
 
     fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+        record_deprecated_rpc_request(request.uri().path());
         let replacement = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, replacement);
         let storage = Arc::clone(&self.storage);

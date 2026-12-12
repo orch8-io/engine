@@ -228,7 +228,7 @@ jobs:
 
   # -- Docker image (uses pre-built binaries, no QEMU compilation) -----------
   rolling-postgres:
-    name: PostgreSQL rolling upgrade
+    name: PostgreSQL upgrade and writer cutover
     needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 12

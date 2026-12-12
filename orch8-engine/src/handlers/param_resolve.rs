@@ -132,8 +132,7 @@ pub(crate) async fn resolve_templates_in_params(
     // actually references `{{ state.* }}`. The common case (outputs-/context-
     // only templates) skips it entirely.
     let state_value = if crate::template::references_state(params) {
-        let state_map = storage
-            .get_all_instance_kv(instance.id)
+        let state_map = async { storage.resources()?.get_all_instance_kv(instance.id).await }
             .await
             .map_err(EngineError::Storage)?;
         Some(serde_json::to_value(&state_map).unwrap_or(serde_json::Value::Null))
@@ -475,23 +474,26 @@ mod tests {
 
     #[tokio::test]
     async fn outputs_snapshot_is_single_fetch_and_refreshes_only_when_recreated() {
-        let storage = mk_storage().await;
+        let inner = std::sync::Arc::new(mk_storage().await);
+        let (storage, counts) = orch8_storage::testing::faulty::FaultStorage::wrap(inner.clone());
         let instance = mk_instance(InstanceId::new());
-        storage.create_instance(&instance).await.unwrap();
-        save_output(&storage, instance.id, "first", json!(1)).await;
+        inner.create_instance(&instance).await.unwrap();
+        save_output(inner.as_ref(), instance.id, "first", json!(1)).await;
         let snapshot = OutputsSnapshot::new();
 
-        let first_read = snapshot.get(&storage, instance.id).await.unwrap();
+        let first_read = snapshot.get(storage.as_ref(), instance.id).await.unwrap();
         assert_eq!(first_read["first"], 1);
-        save_output(&storage, instance.id, "second", json!(2)).await;
+        save_output(inner.as_ref(), instance.id, "second", json!(2)).await;
 
-        let cached_read = snapshot.get(&storage, instance.id).await.unwrap();
+        let cached_read = snapshot.get(storage.as_ref(), instance.id).await.unwrap();
         assert!(std::ptr::eq(first_read, cached_read));
         assert!(cached_read.get("second").is_none());
+        assert_eq!(counts.calls("get_latest_completed_outputs"), 1);
 
         let refreshed = OutputsSnapshot::new();
-        let refreshed_read = refreshed.get(&storage, instance.id).await.unwrap();
+        let refreshed_read = refreshed.get(storage.as_ref(), instance.id).await.unwrap();
         assert_eq!(refreshed_read["second"], 2);
+        assert_eq!(counts.calls("get_latest_completed_outputs"), 2);
     }
 
     // PR4: resolve_templates_in_params substitutes context.data paths.

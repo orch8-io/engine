@@ -53,15 +53,23 @@ async fn assert_guard_failure(
     storage: &dyn orch8_storage::StorageBackend,
     instance: &orch8_types::instance::TaskInstance,
 ) {
-    let owner = storage
-        .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
-        .await
-        .unwrap()
-        .unwrap();
-    let evidence = storage
-        .list_invariant_results(&instance.tenant_id, owner.continuity_id, 100)
-        .await
-        .unwrap();
+    let owner = async {
+        storage
+            .continuity()?
+            .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
+    let evidence = async {
+        storage
+            .invariants()?
+            .list_invariant_results(&instance.tenant_id, owner.continuity_id, 100)
+            .await
+    }
+    .await
+    .unwrap();
     assert!(
         evidence
             .iter()
@@ -83,22 +91,26 @@ async fn run_loop(b: &TestBackend, items: Vec<Value>, guarded: bool) {
         .build();
     b.storage.create_sequence(&sequence).await.unwrap();
     if guarded {
-        b.storage
-            .create_workflow_invariant(&WorkflowInvariant {
-                id: InvariantId::new(),
-                tenant_id: sequence.tenant_id.clone(),
-                sequence_id: sequence.id,
-                sequence_version: Some(sequence.version),
-                name: "one charge".into(),
-                rule: InvariantRule::EffectAtMostOnce {
-                    kind: EffectKind::Worker,
-                },
-                commit_guard: true,
-                enabled: true,
-                created_at: Utc::now(),
-            })
-            .await
-            .unwrap();
+        async {
+            b.storage
+                .invariants()?
+                .create_workflow_invariant(&WorkflowInvariant {
+                    id: InvariantId::new(),
+                    tenant_id: sequence.tenant_id.clone(),
+                    sequence_id: sequence.id,
+                    sequence_version: Some(sequence.version),
+                    name: "one charge".into(),
+                    rule: InvariantRule::EffectAtMostOnce {
+                        kind: EffectKind::Worker,
+                    },
+                    commit_guard: true,
+                    enabled: true,
+                    created_at: Utc::now(),
+                })
+                .await
+        }
+        .await
+        .unwrap();
     }
     let instance = InstanceBuilder::for_sequence(&sequence)
         .data(json!({"items": items}))

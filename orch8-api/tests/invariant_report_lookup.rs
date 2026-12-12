@@ -1,9 +1,10 @@
+use orch8_storage::OptionalCapabilities as _;
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use orch8_api::test_harness::spawn_test_server_on;
 use orch8_storage::{
-    ContinuityStore, InstanceStore, InvariantStore, SequenceStore,
+    InstanceStore, SequenceStore,
     sqlite::SqliteStorage,
     testing::fixtures::{InstanceBuilder, SequenceBuilder},
 };
@@ -17,7 +18,7 @@ use orch8_types::{
 use serde_json::{Value, json};
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // One report fixture verifies bounded history and exact tenant-scoped lookup.
+#[allow(clippy::too_many_lines)] // One report history verifies exact lookup and tenant scope together.
 async fn exact_report_lookup_reaches_outside_the_history_window_and_respects_scope() {
     let storage = Arc::new(SqliteStorage::in_memory().await.unwrap());
     let sequence = SequenceBuilder::new("report-lookups")
@@ -38,7 +39,14 @@ async fn exact_report_lookup_reaches_outside_the_history_window_and_respects_sco
             state: OwnershipState::Owned,
             updated_at: now,
         };
-        storage.create_continuity_execution(&owner).await.unwrap();
+        async {
+            storage
+                .continuity()?
+                .create_continuity_execution(&owner)
+                .await
+        }
+        .await
+        .unwrap();
         owners.push(owner);
     }
     let owner = &owners[0];
@@ -53,7 +61,9 @@ async fn exact_report_lookup_reaches_outside_the_history_window_and_respects_sco
         enabled: true,
         created_at: now,
     };
-    storage.create_workflow_invariant(&rule).await.unwrap();
+    async { storage.invariants()?.create_workflow_invariant(&rule).await }
+        .await
+        .unwrap();
     let oldest = InvariantResult {
         id: InvariantResultId::new(),
         invariant_id: rule.id,
@@ -66,10 +76,14 @@ async fn exact_report_lookup_reaches_outside_the_history_window_and_respects_sco
         evaluated_at: now,
     };
     assert!(
-        storage
-            .append_invariant_result(&owner.tenant_id, &oldest)
-            .await
-            .unwrap()
+        async {
+            storage
+                .invariants()?
+                .append_invariant_result(&owner.tenant_id, &oldest)
+                .await
+        }
+        .await
+        .unwrap()
     );
     for offset in 1..=10_000 {
         let result = InvariantResult {
@@ -79,10 +93,14 @@ async fn exact_report_lookup_reaches_outside_the_history_window_and_respects_sco
             ..oldest.clone()
         };
         assert!(
-            storage
-                .append_invariant_result(&owner.tenant_id, &result)
-                .await
-                .unwrap()
+            async {
+                storage
+                    .invariants()?
+                    .append_invariant_result(&owner.tenant_id, &result)
+                    .await
+            }
+            .await
+            .unwrap()
         );
     }
     let server = spawn_test_server_on(storage, None).await;
@@ -142,7 +160,7 @@ async fn exact_report_lookup_reaches_outside_the_history_window_and_respects_sco
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // The same rule and inventory verify each exact-lookup selector.
+#[allow(clippy::too_many_lines)] // One rule inventory verifies exact lookup and every selector together.
 async fn exact_rule_lookup_reaches_beyond_inventory_and_enforces_all_selectors() {
     let storage = Arc::new(SqliteStorage::in_memory().await.unwrap());
     let sequence = SequenceBuilder::new("rule-lookups")
@@ -162,16 +180,27 @@ async fn exact_rule_lookup_reaches_beyond_inventory_and_enforces_all_selectors()
         created_at: now,
     };
     for offset in 1..=10_000 {
-        storage
-            .create_workflow_invariant(&WorkflowInvariant {
-                id: InvariantId::new(),
-                created_at: now - Duration::seconds(offset),
-                ..newest.clone()
-            })
-            .await
-            .unwrap();
+        async {
+            storage
+                .invariants()?
+                .create_workflow_invariant(&WorkflowInvariant {
+                    id: InvariantId::new(),
+                    created_at: now - Duration::seconds(offset),
+                    ..newest.clone()
+                })
+                .await
+        }
+        .await
+        .unwrap();
     }
-    storage.create_workflow_invariant(&newest).await.unwrap();
+    async {
+        storage
+            .invariants()?
+            .create_workflow_invariant(&newest)
+            .await
+    }
+    .await
+    .unwrap();
     let global = WorkflowInvariant {
         id: InvariantId::new(),
         sequence_version: None,
@@ -182,8 +211,22 @@ async fn exact_rule_lookup_reaches_beyond_inventory_and_enforces_all_selectors()
         enabled: false,
         ..newest.clone()
     };
-    storage.create_workflow_invariant(&global).await.unwrap();
-    storage.create_workflow_invariant(&disabled).await.unwrap();
+    async {
+        storage
+            .invariants()?
+            .create_workflow_invariant(&global)
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        storage
+            .invariants()?
+            .create_workflow_invariant(&disabled)
+            .await
+    }
+    .await
+    .unwrap();
 
     let server = spawn_test_server_on(storage, None).await;
     let client = reqwest::Client::new();

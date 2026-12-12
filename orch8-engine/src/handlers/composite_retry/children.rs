@@ -133,7 +133,11 @@ async fn cancel_child(boundary: &Boundary<'_>, child: &TaskInstance) -> Result<(
         )
         .await
     {
-        Ok(true) | Err(StorageError::Conflict(_) | StorageError::TerminalTarget { .. }) => Ok(()),
+        Ok(true) => {
+            crate::scheduler_wake::notify_borrowed(boundary.storage.backend());
+            Ok(())
+        }
+        Err(StorageError::Conflict(_) | StorageError::TerminalTarget { .. }) => Ok(()),
         Ok(false) => Err(EngineError::ClaimLost {
             instance_id: parent.id,
         }),
@@ -145,17 +149,25 @@ async fn check_child_effects(
     storage: &dyn StorageBackend,
     child: &TaskInstance,
 ) -> Result<(), EngineError> {
-    let Some(owner) = storage
-        .get_continuity_execution_by_instance(&child.tenant_id, child.id)
-        .await?
+    let Some(owner) = async {
+        storage
+            .continuity()?
+            .get_continuity_execution_by_instance(&child.tenant_id, child.id)
+            .await
+    }
+    .await?
     else {
         return Ok(());
     };
     let mut cursor = None;
     loop {
-        let page = storage
-            .page_effect_receipts(&child.tenant_id, owner.continuity_id, cursor.as_ref(), 256)
-            .await?;
+        let page = async {
+            storage
+                .continuity()?
+                .page_effect_receipts(&child.tenant_id, owner.continuity_id, cursor.as_ref(), 256)
+                .await
+        }
+        .await?;
         if let Some(effect) = page
             .receipts
             .into_iter()

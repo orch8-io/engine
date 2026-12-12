@@ -147,12 +147,16 @@ async fn one_limit_case(
         let held = b.storage.get_worker_task(task).await.unwrap().unwrap();
         assert_eq!(held.state, orch8_types::worker::WorkerTaskState::Claimed);
         assert_eq!(
-            b.storage
-                .get_effect_receipt(&f.owner.tenant_id, held.effect_id.unwrap())
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
+            async {
+                b.storage
+                    .continuity()?
+                    .get_effect_receipt(&f.owner.tenant_id, held.effect_id.unwrap())
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
             orch8_types::continuity::EffectState::Dispatched
         );
         assert_native_unchanged(b, &f, &initial).await;

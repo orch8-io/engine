@@ -544,11 +544,15 @@ async fn assert_reopened_relay_quarantine(
     );
     let destination: RuntimeId =
         serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone()).unwrap();
-    let capabilities = storage
-        .get_runtime_capability(&f.owner.tenant_id, destination, Utc::now())
-        .await
-        .unwrap()
-        .unwrap();
+    let capabilities = async {
+        storage
+            .continuity()?
+            .get_runtime_capability(&f.owner.tenant_id, destination, Utc::now())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let response=reqwest::Client::new().post(format!("{}/workers/tasks/poll",server.v1_url())).header("x-api-key",ROOT)
             .json(&json!({"handler_name":"orch8.delegation","worker_id":destination,"capabilities":capabilities,"limit":10})).send().await.unwrap();
     assert!(
@@ -636,11 +640,15 @@ async fn assert_no_destination_dispatch(
 ) {
     let destination: RuntimeId =
         serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone()).unwrap();
-    let capabilities = storage
-        .get_runtime_capability(&f.owner.tenant_id, destination, Utc::now())
-        .await
-        .unwrap()
-        .unwrap();
+    let capabilities = async {
+        storage
+            .continuity()?
+            .get_runtime_capability(&f.owner.tenant_id, destination, Utc::now())
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let response=reqwest::Client::new().post(format!("{}/workers/tasks/poll",server.v1_url())).header("x-api-key",ROOT)
         .json(&json!({"handler_name":"orch8.delegation","worker_id":destination,"capabilities":capabilities,"limit":10})).send().await.unwrap();
     assert!(
@@ -667,10 +675,14 @@ async fn legacy_quarantine_is_permanent(b: TestBackend) {
     relay.context.runtime.run_id = Some("pre-upgrade-native-run".into());
     b.storage.create_instance(&relay).await.unwrap();
     assert!(
-        b.storage
-            .is_delegation_proxy_quarantined(relay.id)
-            .await
-            .unwrap()
+        async {
+            b.storage
+                .continuity()?
+                .is_delegation_proxy_quarantined(relay.id)
+                .await
+        }
+        .await
+        .unwrap()
     );
     // No publication or continuity row exists for this legacy relay.
     match &b.raw {
@@ -706,10 +718,14 @@ async fn legacy_quarantine_is_permanent(b: TestBackend) {
         }
     }
     assert!(
-        b.storage
-            .is_delegation_proxy_quarantined(relay.id)
-            .await
-            .unwrap()
+        async {
+            b.storage
+                .continuity()?
+                .is_delegation_proxy_quarantined(relay.id)
+                .await
+        }
+        .await
+        .unwrap()
     );
     relay.metadata = json!({});
     relay.context.runtime = orch8_types::context::RuntimeContext::default();

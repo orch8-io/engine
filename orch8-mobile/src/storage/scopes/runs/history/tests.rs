@@ -10,7 +10,8 @@ use crate::{
         test_support::scoped_run,
     },
 };
-use orch8_storage::{InstanceStore, ResourceStore, sqlite::SqliteStorage};
+use orch8_storage::OptionalCapabilities as _;
+use orch8_storage::{InstanceStore, sqlite::SqliteStorage};
 use std::collections::{HashMap, HashSet};
 
 fn limits() -> CatalogRunLimits {
@@ -95,7 +96,18 @@ async fn populate(
         .update_instance_state(purged, InstanceState::Completed, None)
         .await
         .unwrap();
-    assert_eq!(sqlite.purge_terminal_instances(&[purged]).await.unwrap(), 1);
+    crate::storage::scopes::test_support::drain_noop_terminal_policies(storage.inner.clone()).await;
+    assert_eq!(
+        async {
+            sqlite
+                .resources()?
+                .purge_terminal_instances(&[purged])
+                .await
+        }
+        .await
+        .unwrap(),
+        1
+    );
     (
         scope,
         HashMap::from([
@@ -265,6 +277,10 @@ async fn metadata_history_does_not_decode_private_input_or_native_context() {
         .execute(storage.pool())
         .await
         .unwrap();
+    // Bypass JSON-consuming write guards only in this corruption fixture;
+    // production authorization and history read-isolation remain unchanged.
+    sqlx::raw_sql("DROP TRIGGER cancel_inactive_instance_awaits; DROP TRIGGER terminal_active_dispatch_fence;")
+        .execute(storage.pool()).await.unwrap();
     for id in [id, foreign] {
         sqlx::query("UPDATE task_instances SET context='invalid-json' WHERE id=?1")
             .bind(id.to_string())

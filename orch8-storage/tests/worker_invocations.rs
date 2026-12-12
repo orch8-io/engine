@@ -26,6 +26,7 @@ async fn rolling_upgrade_fences_legacy_reaping_without_retiring_the_original_wor
         return;
     };
     let storage = backend.storage.as_ref();
+    let continuity = storage.continuity().unwrap();
     let (claimed, _) = fixture(storage).await;
     let (pending, _) = fixture(storage).await;
     let (pure, _) = fixture(storage).await;
@@ -40,8 +41,11 @@ async fn rolling_upgrade_fences_legacy_reaping_without_retiring_the_original_wor
             state: OwnershipState::Owned,
             updated_at: now,
         };
-        storage.create_continuity_execution(&owner).await.unwrap();
-        storage
+        continuity
+            .create_continuity_execution(&owner)
+            .await
+            .unwrap();
+        continuity
             .create_effect_receipt(&EffectReceipt {
                 id: EffectId::new(),
                 tenant_id: owner.tenant_id,
@@ -165,7 +169,9 @@ orch8_storage::backend_test!(async fn dispatch_binding_is_scoped_and_survives_na
     assert!(matches!(original.target,WorkerInvocationTarget::Tree{node_id,..} if node_id==node));
     let bytes=serde_json::to_string(&original).unwrap();for secret in ["never-copy-into-binding","private-params","private-worker-context"] {assert!(!bytes.contains(secret));}
     assert!(storage.get_worker_invocation(&TenantId::unchecked("foreign"),task.id).await.unwrap().is_none());
-    storage.delete_worker_task(task.id).await.unwrap();storage.update_instance_state(task.instance_id,InstanceState::Cancelled,None).await.unwrap();assert_eq!(storage.purge_terminal_instances(&[task.instance_id]).await.unwrap(),1);
+    storage.delete_worker_task(task.id).await.unwrap();storage.update_instance_state(task.instance_id,InstanceState::Cancelled,None).await.unwrap();
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(storage).await;
+    assert_eq!(async { storage.resources()?.purge_terminal_instances(&[task.instance_id]).await }.await.unwrap(),1);
     assert!(storage.get_instance(task.instance_id).await.unwrap().is_none());assert_eq!(binding(storage,&task).await,original);
 });
 
@@ -216,9 +222,9 @@ orch8_storage::backend_test!(async fn missing_run_or_ambiguous_node_is_retained_
 orch8_storage::backend_test!(async fn continuity_binding_retains_exact_identity_and_runtime_owner(b) {
     use orch8_types::continuity::{ContinuityExecution,ContinuityId,ExecutionEpoch,OwnershipState,RuntimeId};
     let storage=b.storage.as_ref();let(mut task,_)=fixture(storage).await;
-    let owner=ContinuityExecution {continuity_id:ContinuityId::new(),tenant_id:TenantId::unchecked("worker-invocations"),current_instance_id:task.instance_id,owner_runtime_id:RuntimeId::new(),epoch:ExecutionEpoch::initial(),state:OwnershipState::Owned,updated_at:Utc::now()};storage.create_continuity_execution(&owner).await.unwrap();task.continuity_epoch=Some(owner.epoch.get());
+    let owner=ContinuityExecution {continuity_id:ContinuityId::new(),tenant_id:TenantId::unchecked("worker-invocations"),current_instance_id:task.instance_id,owner_runtime_id:RuntimeId::new(),epoch:ExecutionEpoch::initial(),state:OwnershipState::Owned,updated_at:Utc::now()};async { storage.continuity()?.create_continuity_execution(&owner).await }.await.unwrap();task.continuity_epoch=Some(owner.epoch.get());
     storage.create_worker_task(&task).await.unwrap();let record=binding(storage,&task).await;let continuity=record.continuity.as_ref().unwrap();assert_eq!(continuity.continuity_id,owner.continuity_id);assert_eq!(continuity.epoch,owner.epoch.get());assert_eq!(continuity.owner_runtime_id,owner.owner_runtime_id);
-    storage.delete_worker_task(task.id).await.unwrap();let mut next=owner.clone();next.epoch=owner.epoch.checked_next().unwrap();next.owner_runtime_id=RuntimeId::new();next.updated_at=Utc::now();assert!(storage.cas_continuity_owner(&owner.tenant_id,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&next).await.unwrap());
+    storage.delete_worker_task(task.id).await.unwrap();let mut next=owner.clone();next.epoch=owner.epoch.checked_next().unwrap();next.owner_runtime_id=RuntimeId::new();next.updated_at=Utc::now();assert!(async { storage.continuity()?.cas_continuity_owner(&owner.tenant_id,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&next).await }.await.unwrap());
     let mut stale=task.clone();stale.id=uuid::Uuid::new_v4();if storage.create_worker_task(&stale).await.is_ok(){let quarantined=binding(storage,&stale).await;assert!(matches!(quarantined.target,WorkerInvocationTarget::Unbound{..}));assert!(quarantined.continuity.is_none(),"dispatch invented an owner identity for the old epoch");}
     assert_eq!(binding(storage,&task).await,record);
 });
@@ -473,7 +479,7 @@ orch8_storage::backend_test!(async fn bound_dispatch_requires_exact_continuity_i
     use orch8_types::continuity::{ContinuityExecution,ContinuityId,ExecutionEpoch,OwnershipState,RuntimeId};
     let (mut task,node)=fixture(b.storage.as_ref()).await;
     let owner=ContinuityExecution {continuity_id:ContinuityId::new(),tenant_id:TenantId::unchecked("worker-invocations"),current_instance_id:task.instance_id,owner_runtime_id:RuntimeId::new(),epoch:ExecutionEpoch::initial(),state:OwnershipState::Owned,updated_at:Utc::now()};
-    b.storage.create_continuity_execution(&owner).await.unwrap();task.continuity_epoch=Some(owner.epoch.get());
+    async { b.storage.continuity()?.create_continuity_execution(&owner).await }.await.unwrap();task.continuity_epoch=Some(owner.epoch.get());
     let fence=dispatch_fence(&b,&task,node).await;
     for mutation in 0..3 {
         let mut wrong=fence.clone();let scope=wrong.continuity.as_mut().unwrap();let mut candidate=task.clone();
@@ -487,7 +493,7 @@ orch8_storage::backend_test!(async fn bound_dispatch_requires_exact_continuity_i
     assert_eq!(original.continuity.as_ref().unwrap().owner_runtime_id,owner.owner_runtime_id);
     b.storage.delete_worker_task(task.id).await.unwrap();
     let mut next=owner.clone();next.epoch=owner.epoch.checked_next().unwrap();next.owner_runtime_id=RuntimeId::new();next.updated_at=Utc::now();
-    assert!(b.storage.cas_continuity_owner(&owner.tenant_id,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&next).await.unwrap());
+    assert!(async { b.storage.continuity()?.cas_continuity_owner(&owner.tenant_id,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&next).await }.await.unwrap());
     let mut stale=task.clone();stale.id=uuid::Uuid::new_v4();
     assert!(b.storage.create_worker_task_bound(&stale,&fence).await.unwrap().is_none());
     assert!(b.storage.get_worker_task(stale.id).await.unwrap().is_none());
@@ -659,6 +665,7 @@ async fn owner_relocation_waits_for_target_namespace_before_locking_the_owner() 
         return;
     };
     let (task, _) = fixture(b.storage.as_ref()).await;
+    let continuity = b.storage.continuity().unwrap();
     let mut target = b
         .storage
         .get_instance(task.instance_id)
@@ -676,7 +683,10 @@ async fn owner_relocation_waits_for_target_namespace_before_locking_the_owner() 
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    b.storage.create_continuity_execution(&owner).await.unwrap();
+    continuity
+        .create_continuity_execution(&owner)
+        .await
+        .unwrap();
     let mut next = owner.clone();
     next.current_instance_id = target.id;
     next.epoch = owner.epoch.checked_next().unwrap();
@@ -702,6 +712,8 @@ async fn owner_relocation_waits_for_target_namespace_before_locking_the_owner() 
     let after = next.clone();
     let mover = tokio::spawn(async move {
         storage
+            .continuity()
+            .unwrap()
             .cas_continuity_owner(
                 &before.tenant_id,
                 before.continuity_id,
@@ -735,7 +747,7 @@ async fn owner_relocation_waits_for_target_namespace_before_locking_the_owner() 
     );
     assert!(applied);
     assert_eq!(
-        b.storage
+        continuity
             .get_continuity_execution_by_instance(&target.tenant_id, target.id)
             .await
             .unwrap()
@@ -768,7 +780,14 @@ async fn stranded_retry(
             state: OwnershipState::Owned,
             updated_at: Utc::now(),
         };
-        b.storage.create_continuity_execution(&owner).await.unwrap();
+        async {
+            b.storage
+                .continuity()?
+                .create_continuity_execution(&owner)
+                .await
+        }
+        .await
+        .unwrap();
         task.continuity_epoch = Some(owner.epoch.get());
     }
     if dry_run {
@@ -841,7 +860,7 @@ orch8_storage::backend_test!(async fn stranded_dry_run_recovery_preserves_simula
     assert!(original.dry_run);
     assert!(b.storage.finalize_stranded_worker_dispatch(task.id,task.attempt,None,None).await.unwrap());
     let claimed=b.storage.claim_worker_tasks("remote","simulation",1).await.unwrap();assert_eq!(claimed.len(),1);assert_eq!(claimed[0].context["runtime"]["dry_run"],json!(true));
-    assert!(b.storage.get_continuity_execution_by_instance(&original.tenant_id,task.instance_id).await.unwrap().is_none());
+    assert!(async { b.storage.continuity()?.get_continuity_execution_by_instance(&original.tenant_id,task.instance_id).await }.await.unwrap().is_none());
 });
 
 orch8_storage::backend_test!(async fn dispatch_preparation_cannot_cross_an_execution_mode_change(b) {
@@ -862,7 +881,7 @@ orch8_storage::backend_test!(async fn stranded_effect_publication_checks_receipt
         let mut receipt=EffectReceipt {id:EffectId::new(),tenant_id:original.tenant_id.clone(),continuity_id:scope.continuity_id,epoch:orch8_types::continuity::ExecutionEpoch::initial(),instance_id:task.instance_id,block_id:task.block_id.clone(),kind:EffectKind::Worker,state:EffectState::Dispatched,destination_fingerprint:"b".repeat(64),idempotency_key:None,request_sha256:"a".repeat(64),provider_receipt_id:None,attempt:u32::from(task.attempt),created_at:Utc::now(),updated_at:Utc::now()};
         let proof=WorkerDispatchEffect{effect_id:receipt.id,request_sha256:receipt.request_sha256.clone(),destination_fingerprint:receipt.destination_fingerprint.clone(),kind:receipt.kind};
         match mutation {0=>receipt.block_id=BlockId::new("foreign-block"),1=>receipt.attempt+=1,2=>receipt.state=EffectState::Unknown,3=>receipt.request_sha256="c".repeat(64),4=>receipt.kind=EffectKind::Http,5=>receipt.destination_fingerprint="d".repeat(64),_=>{}}
-        b.storage.create_effect_receipt(&receipt).await.unwrap();
+        async { b.storage.continuity()?.create_effect_receipt(&receipt).await }.await.unwrap();
         let published=b.storage.finalize_stranded_worker_dispatch(task.id,task.attempt,Some(&proof),original.continuity_epoch).await.unwrap();
         assert_eq!(published,mutation==6,"receipt mutation {mutation} was misclassified");
         assert_eq!(binding(b.storage.as_ref(),&task).await,original);
@@ -874,11 +893,11 @@ orch8_storage::backend_test!(async fn stranded_unscoped_source_is_not_recertifie
     use orch8_types::continuity::{ContinuityExecution,ContinuityId,ExecutionEpoch,OwnershipState,RuntimeId};
     let(task,_,original)=stranded_retry(&b,false,true,false).await;
     let owner=ContinuityExecution{continuity_id:ContinuityId::new(),tenant_id:original.tenant_id.clone(),current_instance_id:task.instance_id,owner_runtime_id:RuntimeId::new(),epoch:ExecutionEpoch::initial(),state:OwnershipState::Owned,updated_at:Utc::now()};
-    b.storage.create_continuity_execution(&owner).await.unwrap();
+    async { b.storage.continuity()?.create_continuity_execution(&owner).await }.await.unwrap();
     let mut target=b.storage.get_instance(task.instance_id).await.unwrap().unwrap();target.id=orch8_types::ids::InstanceId::new();b.storage.create_instance(&target).await.unwrap();
     let mut next=owner.clone();next.current_instance_id=target.id;next.epoch=owner.epoch.checked_next().unwrap();next.owner_runtime_id=RuntimeId::new();next.updated_at=Utc::now();
-    assert!(b.storage.cas_continuity_owner(&owner.tenant_id,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&next).await.unwrap());
-    assert!(b.storage.get_continuity_execution_by_instance(&owner.tenant_id,task.instance_id).await.unwrap().is_none());
+    assert!(async { b.storage.continuity()?.cas_continuity_owner(&owner.tenant_id,owner.continuity_id,owner.epoch,owner.owner_runtime_id,&next).await }.await.unwrap());
+    assert!(async { b.storage.continuity()?.get_continuity_execution_by_instance(&owner.tenant_id,task.instance_id).await }.await.unwrap().is_none());
     assert!(!b.storage.finalize_stranded_worker_dispatch(task.id,task.attempt,None,None).await.unwrap(),"absence of a current owner erased retained namespace history");
     assert!(b.storage.claim_worker_tasks("noop","must-wait",1).await.unwrap().is_empty());
 });
@@ -934,7 +953,14 @@ async fn postgres_adopts_only_a_current_expired_legacy_checkpoint_and_fences_the
         state: OwnershipState::Owned,
         updated_at: now,
     };
-    storage.create_continuity_execution(&owner).await.unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
     let effect_at = now - chrono::Duration::minutes(4);
     let request_hash = orch8_types::ai::sha256_hex(br#"{"handler":"legacy_resume","params":{}}"#);
     let mut receipt = EffectReceipt {
@@ -988,7 +1014,9 @@ async fn postgres_adopts_only_a_current_expired_legacy_checkpoint_and_fences_the
     .execute(pool)
     .await
     .unwrap();
-    storage.create_effect_receipt(&receipt).await.unwrap();
+    async { storage.continuity()?.create_effect_receipt(&receipt).await }
+        .await
+        .unwrap();
     let resolution = WorkerTaskResolution {
         task_id,
         instance_id: parent.id,
@@ -1120,12 +1148,16 @@ async fn postgres_adopts_only_a_current_expired_legacy_checkpoint_and_fences_the
             .unwrap()
     );
     assert_eq!(
-        storage
-            .get_effect_receipt(&tenant, receipt.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
+        async {
+            storage
+                .continuity()?
+                .get_effect_receipt(&tenant, receipt.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap()
+        .state,
         EffectState::Committed
     );
 }

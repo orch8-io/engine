@@ -96,7 +96,7 @@ backend_test!(async fn tenant_mismatch_cannot_create_a_foreign_effect_scope(b) {
     let result=execute_step_dry(&b.storage,&registry,params).await;
     assert_eq!(calls.load(Ordering::SeqCst),0);
     assert!(matches!(result,Err(EngineError::ClaimLost{..})));
-    assert!(b.storage.get_continuity_execution_by_instance(&TenantId::unchecked("foreign"),id).await.unwrap().is_none(),"refused entry must not create a foreign receipt namespace");
+    assert!(async { b.storage.continuity()?.get_continuity_execution_by_instance(&TenantId::unchecked("foreign"),id).await }.await.unwrap().is_none(),"refused entry must not create a foreign receipt namespace");
 });
 backend_test!(async fn claim_loss_during_dispatch_wait_prevents_ordinary_handler_entry(b) {
     let params=running(&b.storage).await;let id=params.instance_id;
@@ -129,7 +129,7 @@ backend_test!(async fn initial_claim_read_failure_has_no_effect_and_can_retry(b)
     let calls=Arc::new(AtomicUsize::new(0));let registry=counted(calls.clone());
     assert!(matches!(execute_step_dry(&storage,&registry,params).await,Err(EngineError::Storage(_))));
     assert_eq!(calls.load(Ordering::SeqCst),0);
-    assert!(b.storage.get_continuity_execution_by_instance(&tenant,id).await.unwrap().is_none());
+    assert!(async { b.storage.continuity()?.get_continuity_execution_by_instance(&tenant,id).await }.await.unwrap().is_none());
     // Retry exactly the original request, without changing owner or instance.
     execute_step_dry(&storage,&registry,retry).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst),1);

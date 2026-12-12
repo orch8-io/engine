@@ -2,7 +2,8 @@
 
 use bytes::Bytes;
 use orch8_api::test_harness::{TestServer, spawn_test_server_with_artifacts};
-use orch8_storage::ResourceStore;
+use orch8_storage::OptionalCapabilities as _;
+
 use orch8_types::ids::InstanceId;
 use reqwest::{Client, StatusCode, header};
 use serde_json::{Value, json};
@@ -66,15 +67,19 @@ async fn list_and_download_artifact_preserve_metadata_bytes_and_safe_headers() {
     let client = Client::new();
     let base = server.v1_url();
     let instance_id = create_instance(&server, &client, "tenant-a").await;
-    let artifact = server
-        .storage
-        .put_artifact(
-            InstanceId::from_uuid(instance_id),
-            "text/plain",
-            Bytes::from_static(b"durable output"),
-        )
-        .await
-        .unwrap();
+    let artifact = async {
+        server
+            .storage
+            .resources()?
+            .put_artifact(
+                InstanceId::from_uuid(instance_id),
+                "text/plain",
+                Bytes::from_static(b"durable output"),
+            )
+            .await
+    }
+    .await
+    .unwrap();
 
     let response = client
         .get(format!("{base}/instances/{instance_id}/artifacts"))
@@ -120,15 +125,19 @@ async fn download_accepts_a_valid_content_type_but_still_forces_attachment() {
     let client = Client::new();
     let base = server.v1_url();
     let instance_id = create_instance(&server, &client, "tenant-a").await;
-    let artifact = server
-        .storage
-        .put_artifact(
-            InstanceId::from_uuid(instance_id),
-            "application/json",
-            Bytes::from_static(br#"{"safe":true}"#),
-        )
-        .await
-        .unwrap();
+    let artifact = async {
+        server
+            .storage
+            .resources()?
+            .put_artifact(
+                InstanceId::from_uuid(instance_id),
+                "application/json",
+                Bytes::from_static(br#"{"safe":true}"#),
+            )
+            .await
+    }
+    .await
+    .unwrap();
 
     let response = client
         .get(format!(
@@ -153,15 +162,19 @@ async fn artifact_routes_hide_data_from_other_tenants() {
     let client = Client::new();
     let base = server.v1_url();
     let instance_id = create_instance(&server, &client, "tenant-a").await;
-    let artifact = server
-        .storage
-        .put_artifact(
-            InstanceId::from_uuid(instance_id),
-            "text/plain",
-            Bytes::from_static(b"private"),
-        )
-        .await
-        .unwrap();
+    let artifact = async {
+        server
+            .storage
+            .resources()?
+            .put_artifact(
+                InstanceId::from_uuid(instance_id),
+                "text/plain",
+                Bytes::from_static(b"private"),
+            )
+            .await
+    }
+    .await
+    .unwrap();
 
     let list = client
         .get(format!("{base}/instances/{instance_id}/artifacts"))
@@ -210,15 +223,19 @@ async fn artifact_download_rejects_header_injection_in_content_type() {
     let client = Client::new();
     let base = server.v1_url();
     let instance_id = create_instance(&server, &client, "tenant-a").await;
-    let artifact = server
-        .storage
-        .put_artifact(
-            InstanceId::from_uuid(instance_id),
-            "text/plain",
-            Bytes::from_static(b"safe"),
-        )
-        .await
-        .unwrap();
+    let artifact = async {
+        server
+            .storage
+            .resources()?
+            .put_artifact(
+                InstanceId::from_uuid(instance_id),
+                "text/plain",
+                Bytes::from_static(b"safe"),
+            )
+            .await
+    }
+    .await
+    .unwrap();
 
     let response = client
         .get(format!(

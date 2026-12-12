@@ -7,6 +7,7 @@
 //! envelope replays, mutual allowlists, and cancel propagation for a
 //! cross-cluster child.
 
+use orch8_storage::OptionalCapabilities as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use orch8_api::test_harness::{TestServer, spawn_federation_test_server};
 use orch8_engine::Engine;
 use orch8_engine::federation::{FederationClient, identity_for, sign_message};
 use orch8_engine::handlers::HandlerRegistry;
-use orch8_storage::{ContinuityStore, StorageBackend};
+use orch8_storage::StorageBackend;
 use orch8_types::config::SchedulerConfig;
 use orch8_types::continuity_advanced::FederationPeerId;
 use orch8_types::federation::{
@@ -34,6 +35,7 @@ const KEY_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 #[tokio::test]
 async fn finds_pending_calls_by_execution_and_step_without_payloads() {
     let server = spawn_federation_test_server(KEY_A).await;
+    let continuity = server.storage.continuity().unwrap();
     let client = reqwest::Client::new();
     let execution = InstanceId::new();
     let at = chrono::Utc::now();
@@ -67,7 +69,7 @@ async fn finds_pending_calls_by_execution_and_step_without_payloads() {
             updated_at: at,
             version: 0,
         };
-        assert!(server.storage.create_federation_call(&call).await.unwrap());
+        assert!(continuity.create_federation_call(&call).await.unwrap());
     }
     let url = format!("{}/federation/calls", server.v1_url());
     let request = || {
@@ -384,12 +386,15 @@ async fn two_engines_federate_a_sequence_and_return_only_declared_outputs() {
     // the same remote instance.
     let tenant = TenantId::new("acme").unwrap();
     let call_id = derive_call_id(&tenant, instance, &BlockId::new("remote"));
-    let call = a
-        .storage
-        .get_federation_call(&tenant, call_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let call = async {
+        a.storage
+            .continuity()?
+            .get_federation_call(&tenant, call_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(call.state, FederationCallState::Completed);
     assert!(call.notified);
     let key = signing_key(KEY_A);
@@ -592,11 +597,14 @@ async fn cancelling_the_parent_cancels_the_cross_cluster_child() {
     let call_id = derive_call_id(&tenant, parent, &BlockId::new("remote"));
     let mut child = None;
     for _ in 0..400 {
-        if let Some(call) = a
-            .storage
-            .get_federation_call(&tenant, call_id)
-            .await
-            .unwrap()
+        if let Some(call) = async {
+            a.storage
+                .continuity()?
+                .get_federation_call(&tenant, call_id)
+                .await
+        }
+        .await
+        .unwrap()
             && let Some(remote) = call.remote_instance_id
         {
             child = Some(InstanceId::from_uuid(remote));
@@ -625,11 +633,14 @@ async fn cancelling_the_parent_cancels_the_cross_cluster_child() {
     assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
 
     wait_for_state(&b.storage, child, &[InstanceState::Cancelled]).await;
-    let call = a
-        .storage
-        .get_federation_call(&tenant, call_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let call = async {
+        a.storage
+            .continuity()?
+            .get_federation_call(&tenant, call_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(call.state, FederationCallState::Cancelled);
 }

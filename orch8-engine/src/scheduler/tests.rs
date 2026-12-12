@@ -36,7 +36,9 @@ async fn execute_step_block(
         cancel,
         clock,
         lease_lost: &lease_lost,
-        claim_token: instance.claimed_at.unwrap_or(instance.updated_at),
+        claim_token: instance
+            .claimed_at
+            .expect("Running fixture must retain its execution claim"),
     };
     execute_step_block_with_context(&ctx, instance, step).await
 }
@@ -526,6 +528,9 @@ async fn scheduler_execute_step_block_resolves_params_for_external_worker() {
     // Explicit queue_name so the fast path dispatches to external workers
     // instead of failing for unknown handler.
     step_def.queue_name = Some("not_registered_handler".to_string());
+    let mut sequence = mk_sequence(vec![BlockDefinition::Step(Box::new(step_def.clone()))]);
+    sequence.id = instance.sequence_id;
+    storage.create_sequence(&sequence).await.unwrap();
 
     // Empty registry — forces the external-worker dispatch branch.
     let registry = HandlerRegistry::new();
@@ -1207,6 +1212,9 @@ async fn wait_for_input_baseline_survives_reentry() {
 
     // First entry: defers and stamps the baseline.
     let instance = storage.get_instance(instance_id).await.unwrap().unwrap();
+    let mut sequence = mk_sequence(vec![BlockDefinition::Step(Box::new(step_def.clone()))]);
+    sequence.id = instance.sequence_id;
+    storage.create_sequence(&sequence).await.unwrap();
     let outcome = execute_step_block(
         &storage,
         &registry,
@@ -1909,7 +1917,8 @@ async fn run_tree_with_lease_flag(
         lease_lost,
         claim_token: claim_token.unwrap_or(instance.updated_at),
     };
-    process_instance_tree(&ctx, instance, &two_step_composite_sequence())
+    let sequence = two_step_composite_sequence();
+    process_instance_tree(&ctx, instance, &sequence, &sequence.blocks)
         .await
         .unwrap();
 }
@@ -2416,6 +2425,13 @@ async fn fencing_backends() -> Vec<orch8_storage::testing::backends::TestBackend
 }
 
 async fn run_process_instance(storage: &Arc<dyn StorageBackend>, instance: TaskInstance) {
+    try_run_process_instance(storage, instance).await.unwrap();
+}
+
+async fn try_run_process_instance(
+    storage: &Arc<dyn StorageBackend>,
+    instance: TaskInstance,
+) -> Result<(), EngineError> {
     let registry = HandlerRegistry::new();
     let webhook_config = WebhookConfig::default();
     let cache = crate::sequence_cache::SequenceCache::new(16, Duration::from_secs(60));
@@ -2432,7 +2448,9 @@ async fn run_process_instance(storage: &Arc<dyn StorageBackend>, instance: TaskI
         cancel: &cancel,
         clock: &clock,
         lease_lost: &lease_lost,
-        claim_token: instance.updated_at,
+        claim_token: instance
+            .claimed_at
+            .expect("Running fixture must retain its execution claim"),
     };
     Box::pin(process_instance(
         &ctx,
@@ -2443,7 +2461,6 @@ async fn run_process_instance(storage: &Arc<dyn StorageBackend>, instance: TaskI
         },
     ))
     .await
-    .unwrap();
 }
 
 async fn seed_fenced_instance(
@@ -2488,6 +2505,9 @@ async fn seed_fenced_instance(
         .await
         .unwrap();
 
+    let claimed = storage.get_instance(instance_id).await.unwrap().unwrap();
+    assert_eq!(claimed.claimed_at, Some(claimed.updated_at));
+
     let tenant = TenantId::unchecked("t");
     let execution = ContinuityExecution {
         continuity_id: ContinuityId::new(),
@@ -2498,10 +2518,14 @@ async fn seed_fenced_instance(
         state: orch8_types::continuity::OwnershipState::Owned,
         updated_at: now,
     };
-    storage
-        .create_continuity_execution(&execution)
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&execution)
+            .await
+    }
+    .await
+    .unwrap();
     let mut next = execution.clone();
     next.state = state;
     if superseded {
@@ -2519,16 +2543,20 @@ async fn seed_fenced_instance(
         next.owner_runtime_id = RuntimeId::new();
     }
     assert!(
-        storage
-            .cas_continuity_owner(
-                &tenant,
-                execution.continuity_id,
-                execution.epoch,
-                execution.owner_runtime_id,
-                &next,
-            )
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .cas_continuity_owner(
+                    &tenant,
+                    execution.continuity_id,
+                    execution.epoch,
+                    execution.owner_runtime_id,
+                    &next,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     (instance_id, sequence)
 }
@@ -2613,7 +2641,7 @@ async fn seed_sub_sequence_parent(
     parent_state: InstanceState,
     child_state: InstanceState,
 ) -> (TaskInstance, SequenceDefinition, InstanceId) {
-    let seq = mk_sequence(vec![BlockDefinition::SubSequence(Box::new(
+    let mut seq = mk_sequence(vec![BlockDefinition::SubSequence(Box::new(
         orch8_types::sequence::SubSequenceDef {
             child_result: orch8_types::sequence::ChildResultMode::LegacyOutputs,
             id: BlockId::new("sub"),
@@ -2626,6 +2654,10 @@ async fn seed_sub_sequence_parent(
     let child_id = InstanceId::new();
     seed_instance_in_state(storage.as_ref(), parent_id, None, parent_state).await;
     let mut child = storage.get_instance(parent_id).await.unwrap().unwrap();
+    seq.id = child.sequence_id;
+    seq.name = seq.id.to_string();
+    storage.create_sequence(&seq).await.unwrap();
+
     child.id = child_id;
     child.parent_instance_id = Some(parent_id);
     child.state = child_state;
@@ -2890,9 +2922,9 @@ async fn waiting_sweep_rotates_past_the_page_cap() {
         gate_step_with_timeout("gate", std::time::Duration::from_secs(3600)),
     ))]);
     storage.create_sequence(&seq).await.unwrap();
-    // Three waiters on the gate; only the last-sorted one has expired.
+    // Three waiters on the gate; only the last keyset row (the oldest UUID) has expired.
     let mut ids = Vec::new();
-    for (age_hours, sort_hours) in [(0, 3), (0, 2), (2, 1)] {
+    for (age_hours, sort_hours) in [(2, 3), (0, 2), (0, 1)] {
         let mut inst = mk_waiting_instance(
             seq.id,
             chrono::Duration::hours(3),
@@ -2909,18 +2941,18 @@ async fn waiting_sweep_rotates_past_the_page_cap() {
         async move { storage.get_instance(id).await.unwrap().unwrap().state }
     };
 
-    // One page of one row per tick: the old fixed window only ever saw ids[0].
+    // One page of one row per tick: the old fixed window only ever saw the newest UUID.
     let mut cursor = WaitingSweepCursor::default();
     sweep_waiting(&storage, &mut cursor, 1, 1).await;
     sweep_waiting(&storage, &mut cursor, 1, 1).await;
-    assert_eq!(state(ids[2]).await, InstanceState::Waiting);
+    assert_eq!(state(ids[0]).await, InstanceState::Waiting);
     sweep_waiting(&storage, &mut cursor, 1, 1).await;
     assert_eq!(
-        state(ids[2]).await,
+        state(ids[0]).await,
         InstanceState::Scheduled,
         "third tick reaches the instance past the page cap"
     );
-    assert_eq!(state(ids[0]).await, InstanceState::Waiting);
+    assert_eq!(state(ids[2]).await, InstanceState::Waiting);
     assert_eq!(state(ids[1]).await, InstanceState::Waiting);
 }
 
@@ -3195,6 +3227,15 @@ async fn cancel_hooks_run_off_the_signal_sweep() {
         storage.get_instance(inst.id).await.unwrap().unwrap().state,
         InstanceState::Cancelled
     );
+    // The signal transaction retained durable policies. First settle the
+    // compensation policy, then schedule its dependent cleanup off the tick.
+    crate::lifecycle::on_terminal(&storage, &handlers, &WebhookConfig::default(), &hooks, 16)
+        .await
+        .unwrap();
+    hooks.join_all().await;
+    crate::lifecycle::on_terminal(&storage, &handlers, &WebhookConfig::default(), &hooks, 16)
+        .await
+        .unwrap();
     assert_eq!(
         hooks.pending(),
         1,
@@ -3427,3 +3468,12 @@ async fn scheduler_parks_permanently_retired_instance_without_forward_transition
         );
     }
 }
+
+#[path = "deadline_tests.rs"]
+mod deadline_tests;
+
+#[path = "terminal_activity_tests.rs"]
+mod terminal_activity_tests;
+
+#[path = "ownership_parking_tests.rs"]
+mod ownership_parking_tests;

@@ -9,6 +9,7 @@
 //! handling surface without running the whole scheduler.
 
 use chrono::Utc;
+use orch8_storage::OptionalCapabilities as _;
 use serde_json::json;
 
 use orch8_engine::evaluator;
@@ -17,8 +18,7 @@ use orch8_engine::handlers::for_each::execute_for_each;
 use orch8_engine::handlers::loop_block::execute_loop;
 use orch8_engine::handlers::param_resolve::OutputsSnapshot;
 use orch8_storage::{
-    ExecutionTreeStore, InstanceStore, OutputStore, ResourceStore, SequenceStore,
-    sqlite::SqliteStorage,
+    ExecutionTreeStore, InstanceStore, OutputStore, SequenceStore, sqlite::SqliteStorage,
 };
 use orch8_types::context::{ExecutionContext, RuntimeContext};
 use orch8_types::execution::{ExecutionNode, NodeState};
@@ -888,11 +888,15 @@ async fn for_each_first_tick_binds_item_var_and_activates_body() {
         .get("_snapshot_ref")
         .and_then(|v| v.as_str())
         .expect("marker must carry _snapshot_ref");
-    let snap = storage
-        .get_externalized_state(instance.id, snapshot_ref)
-        .await
-        .unwrap()
-        .expect("snapshot must be externalized");
+    let snap = async {
+        storage
+            .resources()?
+            .get_externalized_state(instance.id, snapshot_ref)
+            .await
+    }
+    .await
+    .unwrap()
+    .expect("snapshot must be externalized");
     assert_eq!(
         snap,
         json!(["alpha", "beta", "gamma"]),
@@ -975,11 +979,15 @@ async fn for_each_snapshot_is_stable_under_context_mutation() {
         .get("_snapshot_ref")
         .and_then(|v| v.as_str())
         .expect("marker must carry _snapshot_ref");
-    let snap = storage
-        .get_externalized_state(instance.id, snapshot_ref)
-        .await
-        .unwrap()
-        .expect("snapshot must be externalized");
+    let snap = async {
+        storage
+            .resources()?
+            .get_externalized_state(instance.id, snapshot_ref)
+            .await
+    }
+    .await
+    .unwrap()
+    .expect("snapshot must be externalized");
     assert_eq!(snap, json!(["a", "b"]));
 }
 

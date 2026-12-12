@@ -122,8 +122,8 @@ async fn prewarm_digest(
     digest: orch8_types::plugin::WasmArtifactDigest,
 ) -> Result<(), StepError> {
     let limits = limits::for_tenant(tenant).map_err(permanent)?;
-    let bytes = storage
-        .get_shared_wasm_module(tenant.as_str(), &digest, limits.max_module_bytes)
+    let bytes = async { storage
+        .resources()?.get_shared_wasm_module(tenant.as_str(), &digest, limits.max_module_bytes).await }
         .await
         .map_err(|error| {
             tracing::warn!(digest = digest.as_str(), %error, "executor could not fetch a pinned WASM module");
@@ -200,16 +200,22 @@ pub async fn pin_sequence_modules(
             };
             (digest, plugin.tenant_id)
         };
-        let bytes = storage
-            .get_shared_wasm_module(&owner, &digest, MAX_SHARED_WASM_BYTES as u64)
-            .await?
-            .ok_or_else(|| {
-                StorageError::Constraint(format!("WASM module for '{name}' is missing"))
-            })?;
-        if owner != tenant.as_str() {
+        let bytes = async {
             storage
-                .put_shared_wasm_module(tenant.as_str(), &digest, bytes)
-                .await?;
+                .resources()?
+                .get_shared_wasm_module(&owner, &digest, MAX_SHARED_WASM_BYTES as u64)
+                .await
+        }
+        .await?
+        .ok_or_else(|| StorageError::Constraint(format!("WASM module for '{name}' is missing")))?;
+        if owner != tenant.as_str() {
+            async {
+                storage
+                    .resources()?
+                    .put_shared_wasm_module(tenant.as_str(), &digest, bytes)
+                    .await
+            }
+            .await?;
         }
         bindings.insert(
             name,
@@ -255,12 +261,18 @@ pub(crate) async fn handle_registered_wasm_plugin(
         .map_err(|error| permanent(error.into()))?
     {
         let limit = limits::current().max_module_bytes;
-        let module = ctx.storage.get_shared_wasm_module(&plugin.tenant_id, &digest, limit).await
-            .map_err(|error| {
-                tracing::warn!(plugin = %plugin.name, %error, "shared wasm module could not be loaded");
-                permanent("wasm plugin: shared module could not be loaded".into())
-            })?
-            .ok_or_else(|| permanent("wasm plugin: shared module does not exist".into()))?;
+        let module = async {
+            ctx.storage
+                .resources()?
+                .get_shared_wasm_module(&plugin.tenant_id, &digest, limit)
+                .await
+        }
+        .await
+        .map_err(|error| {
+            tracing::warn!(plugin = %plugin.name, %error, "shared wasm module could not be loaded");
+            permanent("wasm plugin: shared module could not be loaded".into())
+        })?
+        .ok_or_else(|| permanent("wasm plugin: shared module does not exist".into()))?;
         if module.len() as u64 > limit {
             return Err(permanent(
                 "wasm plugin: shared module exceeds the module size limit".into(),
@@ -1489,13 +1501,12 @@ pub async fn handle_wasm_plugin(_ctx: StepContext, _wasm_path: &str) -> Result<V
 #[allow(clippy::match_wildcard_for_single_variants)]
 mod tests {
     use super::*;
+    use orch8_storage::OptionalCapabilities as _;
 
     #[cfg(feature = "wasm")]
     #[tokio::test]
     async fn prewarm_validates_cleanup_pins_and_rejects_wrong_module_abi() {
-        use orch8_storage::{
-            ResourceStore as _, artifacts::ObjectArtifactStore, sqlite::SqliteStorage,
-        };
+        use orch8_storage::{artifacts::ObjectArtifactStore, sqlite::SqliteStorage};
         use orch8_types::plugin::{WASM_ARTIFACT_SOURCE_PREFIX, WasmArtifactDigest};
 
         let directory = tempfile::tempdir().unwrap();
@@ -1520,10 +1531,14 @@ mod tests {
                 .to_string()
                 .contains("missing")
         );
-        storage
-            .put_shared_wasm_module("prewarm", &digest, bytes.into())
-            .await
-            .unwrap();
+        async {
+            storage
+                .resources()?
+                .put_shared_wasm_module("prewarm", &digest, bytes.into())
+                .await
+        }
+        .await
+        .unwrap();
         assert!(
             prewarm_pinned_sequence(&storage, &sequence)
                 .await

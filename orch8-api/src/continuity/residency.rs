@@ -66,18 +66,26 @@ pub(crate) async fn list(
     Query(query): Query<ResidencyListQuery>,
 ) -> Result<Json<ResidencyEvaluationPage>, ApiError> {
     let tenant_id = query_tenant(&tenant_ctx, &query.tenant_id)?;
-    state
-        .storage
-        .get_continuity_execution(&tenant_id, id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
-        .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
+    async {
+        state
+            .storage
+            .continuity()?
+            .get_continuity_execution(&tenant_id, id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
+    .ok_or_else(|| ApiError::NotFound("continuity execution".into()))?;
     let limit = query.limit.unwrap_or(25).clamp(1, 50);
-    let mut evaluations = state
-        .storage
-        .list_residency_evaluations(&tenant_id, id, query.before, limit + 1)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "residency evaluation inventory"))?;
+    let mut evaluations = async {
+        state
+            .storage
+            .continuity()?
+            .list_residency_evaluations(&tenant_id, id, query.before, limit + 1)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "residency evaluation inventory"))?;
     let mut next_before = None;
     if evaluations.len() > limit as usize {
         evaluations.truncate(limit as usize);
@@ -157,7 +165,7 @@ pub(crate) async fn record(
         return replay(record, &request_sha256).map(Json);
     }
     let execution = state
-        .storage
+        .continuity_store("continuity execution")?
         .get_continuity_execution(&tenant, id)
         .await
         .map_err(|error| ApiError::from_storage(error, "continuity execution"))?
@@ -191,7 +199,7 @@ pub(crate) async fn record(
     let payload_sha256 = digest(&(evaluation_id, &details))?;
     for _ in 0..8 {
         let previous = state
-            .storage
+            .continuity_store("provenance head")?
             .get_provenance_head(&tenant, id)
             .await
             .map_err(|error| ApiError::from_storage(error, "provenance head"))?
@@ -217,7 +225,7 @@ pub(crate) async fn record(
             residency_evaluation: details.clone(),
         };
         if state
-            .storage
+            .continuity_store("residency evaluation")?
             .commit_residency_evaluation(&record)
             .await
             .map_err(|error| ApiError::from_storage(error, "residency evaluation"))?
@@ -246,11 +254,15 @@ async fn stored(
     id: ContinuityId,
     evaluation_id: Uuid,
 ) -> Result<Option<RecordedResidencyEvaluation>, ApiError> {
-    let record = state
-        .storage
-        .get_residency_evaluation(tenant, id, evaluation_id)
-        .await
-        .map_err(|error| ApiError::from_storage(error, "residency evaluation"))?;
+    let record = async {
+        state
+            .storage
+            .continuity()?
+            .get_residency_evaluation(tenant, id, evaluation_id)
+            .await
+    }
+    .await
+    .map_err(|error| ApiError::from_storage(error, "residency evaluation"))?;
     if let Some(record) = &record
         && (record.provenance.id != evaluation_id
             || record.provenance.tenant_id != *tenant

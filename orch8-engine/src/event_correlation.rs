@@ -198,6 +198,7 @@ async fn wake_satisfied_wait(storage: &Arc<dyn StorageBackend>, wait: &EventWait
     {
         let _ = wake_if_still_parked(storage, instance_id, instance.state).await;
     }
+    crate::scheduler_wake::notify(storage);
 }
 
 async fn wake_if_still_parked(

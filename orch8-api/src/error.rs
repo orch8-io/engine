@@ -47,6 +47,9 @@ pub enum ApiError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("event cursor expired; resume after sequence {resume_after}")]
+    ExpiredEventCursor { resume_after: u64 },
+
     #[error("The rate budget changed after it was reviewed.")]
     RateBudgetChanged,
 
@@ -106,6 +109,7 @@ impl ApiError {
             Self::InvalidArgument(_) | Self::Validation { .. } => "invalid_argument",
             Self::AlreadyExists(_) => "already_exists",
             Self::Conflict(_) => "conflict",
+            Self::ExpiredEventCursor { .. } => "event_cursor_expired",
             Self::RateBudgetChanged => "rate_budget_not_applied",
             Self::ReleaseRolloutChanged => "release_rollout_not_applied",
             Self::ReleaseTargetChanged => "release_target_not_applied",
@@ -145,6 +149,10 @@ impl ApiError {
         match err {
             StorageError::NotFound { entity: e, id } => Self::NotFound(format!("{e} {id}")),
             StorageError::Conflict(msg) => Self::AlreadyExists(msg),
+            StorageError::InvalidEventCursor => Self::InvalidArgument(err.to_string()),
+            StorageError::ExpiredEventCursor { resume_after } => {
+                Self::ExpiredEventCursor { resume_after }
+            }
             StorageError::QuotaExceeded(msg) => {
                 match msg.strip_prefix(orch8_types::sub_tenant::SUB_TENANT_QUOTA_PREFIX) {
                     Some(rest) => Self::SubTenantQuotaExceeded(
@@ -180,6 +188,7 @@ impl IntoResponse for ApiError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) | Self::EmbedScopeDenied(_) => StatusCode::FORBIDDEN,
             Self::InvalidArgument(_) | Self::Validation { .. } => StatusCode::BAD_REQUEST,
+            Self::ExpiredEventCursor { .. } => StatusCode::GONE,
             Self::AlreadyExists(_)
             | Self::Conflict(_)
             | Self::RateBudgetChanged
@@ -209,7 +218,12 @@ impl IntoResponse for ApiError {
                 error_code: entry.map(|e| e.code),
                 docs_url: entry.map(orch8_types::error_catalog::ErrorCodeEntry::docs_url),
                 request_id: None,
-                details: None,
+                details: match self {
+                    Self::ExpiredEventCursor { resume_after } => {
+                        Some(serde_json::json!({ "resume_after": resume_after }))
+                    }
+                    _ => None,
+                },
             },
         };
         (status, axum::Json(body)).into_response()

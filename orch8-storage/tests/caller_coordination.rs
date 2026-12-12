@@ -1,4 +1,5 @@
 //! Caller ownership is checked in storage, including at the signal commit boundary.
+
 use chrono::Utc;
 use orch8_storage::backend_test;
 use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder};
@@ -61,7 +62,9 @@ backend_test!(async fn signal_commit_rechecks_caller_and_hides_unauthorized_term
     b.storage.create_instance(&target).await.unwrap();
     assert!(b.storage.get_instance_for_caller(caller.id,&caller.tenant_id,target.id).await.unwrap().is_some());
     b.storage.update_instance_state(caller.id,InstanceState::Completed,None).await.unwrap();
-    assert_eq!(b.storage.purge_terminal_instances(&[caller.id]).await.unwrap(),1);
+    // This fixture isolates caller liveness, after owed terminal delivery.
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(b.storage.as_ref()).await;
+    assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[caller.id]).await }.await.unwrap(),1);
     assert!(matches!(b.storage.enqueue_signal_for_caller(caller.id,&caller.tenant_id,&signal(target.id), None).await,Err(StorageError::NotFound{..})));
     assert!(b.storage.get_pending_signals(target.id).await.unwrap().is_empty());
     b.storage.create_instance(&caller).await.unwrap();

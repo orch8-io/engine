@@ -1,4 +1,5 @@
 use super::*;
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::{InstanceStore, SequenceStore, sqlite::SqliteStorage};
 use std::sync::Arc;
 
@@ -721,7 +722,6 @@ pub(super) async fn native_fixture(
 
 #[tokio::test]
 async fn execution_scope_retirement_fences_existing_claim_writes_and_reopen() {
-    use orch8_storage::ResourceStore;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("epochs.sqlite");
     let sqlite = Arc::new(
@@ -748,10 +748,14 @@ async fn execution_scope_retirement_fences_existing_claim_writes_and_reopen() {
     assert_eq!(claimed.len(), 1);
     let token = claimed[0].claimed_at.unwrap();
     assert!(
-        sqlite
-            .set_instance_kv_claimed(run.id, "before", &serde_json::json!(1), token)
-            .await
-            .unwrap()
+        async {
+            sqlite
+                .resources()?
+                .set_instance_kv_claimed(run.id, "before", &serde_json::json!(1), token)
+                .await
+        }
+        .await
+        .unwrap()
     );
     independent
         .retire_account_scope(&scope.account)
@@ -767,8 +771,7 @@ async fn execution_scope_retirement_fences_existing_claim_writes_and_reopen() {
         assert_claim_fenced(&sqlite, &run, token).await;
     }
     assert!(
-        sqlite
-            .get_instance_kv(run.id, "late")
+        async { sqlite.resources()?.get_instance_kv(run.id, "late").await }
             .await
             .unwrap()
             .is_none()
@@ -795,12 +798,16 @@ async fn assert_claim_fenced(
     run: &CatalogRun,
     token: chrono::DateTime<chrono::Utc>,
 ) {
-    use orch8_storage::{OutputStore, ResourceStore};
+    use orch8_storage::OutputStore;
     assert!(
-        !sqlite
-            .set_instance_kv_claimed(run.id, "late", &serde_json::json!(2), token)
-            .await
-            .unwrap()
+        !async {
+            sqlite
+                .resources()?
+                .set_instance_kv_claimed(run.id, "late", &serde_json::json!(2), token)
+                .await
+        }
+        .await
+        .unwrap()
     );
     let output = orch8_types::output::BlockOutput {
         id: uuid::Uuid::now_v7(),
@@ -850,7 +857,6 @@ async fn assert_claim_fenced(
 }
 
 async fn assert_successor_can_execute(storage: &MobileStorage, sqlite: &SqliteStorage) {
-    use orch8_storage::ResourceStore;
     let fresh = scope(storage, "alice", "one").await;
     let run = storage
         .prepare_catalog_run(&fresh, request(Some("successor"), "{}"), limits())
@@ -871,10 +877,14 @@ async fn assert_successor_can_execute(storage: &MobileStorage, sqlite: &SqliteSt
         orch8_storage::InstanceLease::Held
     );
     assert!(
-        sqlite
-            .set_instance_kv_claimed(run.id, "successor", &serde_json::json!(1), token)
-            .await
-            .unwrap()
+        async {
+            sqlite
+                .resources()?
+                .set_instance_kv_claimed(run.id, "successor", &serde_json::json!(1), token)
+                .await
+        }
+        .await
+        .unwrap()
     );
 }
 

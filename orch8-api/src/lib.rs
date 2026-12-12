@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 pub mod alerts;
 pub mod api_keys;
 pub mod approval_actions;
@@ -191,7 +192,8 @@ impl AppState {
 }
 
 /// Default bound on browser-reported step output (1 MiB).
-pub const DEFAULT_BROWSER_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_BROWSER_OUTPUT_MAX_BYTES: usize =
+    orch8_engine::worker_completion::DEFAULT_BROWSER_OUTPUT_MAX_BYTES;
 
 #[derive(Clone)]
 pub struct ContinuityCrypto {

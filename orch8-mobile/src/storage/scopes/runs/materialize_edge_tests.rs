@@ -383,6 +383,8 @@ async fn runtime_sdk_downgrade_and_missing_binding_defer_without_business_retrie
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(
             backend
+                .continuity()
+                .unwrap()
                 .get_continuity_execution_by_instance(&tenant, run.id)
                 .await
                 .unwrap()
@@ -625,6 +627,8 @@ async fn templates_cannot_turn_owned_local_dispatch_into_a_remote_worker_payload
     assert_eq!(count, 0);
     assert!(
         backend
+            .continuity()
+            .unwrap()
             .get_continuity_execution_by_instance(&tenant, run.id)
             .await
             .unwrap()
@@ -632,6 +636,24 @@ async fn templates_cannot_turn_owned_local_dispatch_into_a_remote_worker_payload
     );
     for receipt in hub.close() {
         receipt.await.unwrap();
+    }
+}
+
+struct HeldRetirementHandler {
+    entered: Arc<tokio::sync::Notify>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    calls: Arc<AtomicUsize>,
+}
+impl crate::StepHandler for HeldRetirementHandler {
+    fn execute(&self, _: String, _: String) -> Result<String, crate::HandlerError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_one();
+        self.release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        Ok("{}".into())
     }
 }
 
@@ -711,25 +733,8 @@ async fn a_frozen_version_survives_upgrade_but_new_materialization_refuses_expli
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_retirement_preserves_dispatched_evidence_while_the_host_is_still_running() {
-    use crate::{HandlerError, StepHandler};
     use orch8_types::{continuity::EffectState, instance::InstanceState};
-    struct Held {
-        entered: Arc<tokio::sync::Notify>,
-        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-        calls: Arc<AtomicUsize>,
-    }
-    impl StepHandler for Held {
-        fn execute(&self, _: String, _: String) -> Result<String, HandlerError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.entered.notify_one();
-            self.release
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(30))
-                .unwrap();
-            Ok("{}".into())
-        }
-    }
+
     let (storage, sqlite) = fixture().await;
     let owner = owner_with_work(&storage, "alice", "one").await;
     let backend: Arc<dyn StorageBackend> = sqlite.clone();
@@ -749,7 +754,7 @@ async fn account_retirement_preserves_dispatched_evidence_while_the_host_is_stil
     hub.bind(
         &owner,
         "native",
-        Arc::new(Held {
+        Arc::new(HeldRetirementHandler {
             entered: entered.clone(),
             release: std::sync::Mutex::new(receiver),
             calls: calls.clone(),
@@ -775,11 +780,15 @@ async fn account_retirement_preserves_dispatched_evidence_while_the_host_is_stil
         .await
         .unwrap();
     let ledger = backend
+        .continuity()
+        .unwrap()
         .get_continuity_execution_by_instance(&tenant, run.id)
         .await
         .unwrap()
         .unwrap();
     let before = backend
+        .continuity()
+        .unwrap()
         .list_effect_receipts(&tenant, ledger.continuity_id, 10)
         .await
         .unwrap();
@@ -792,6 +801,8 @@ async fn account_retirement_preserves_dispatched_evidence_while_the_host_is_stil
     );
     assert_eq!(hub.account_gate(&owner).unwrap().available_permits(), 0);
     let after = backend
+        .continuity()
+        .unwrap()
         .list_effect_receipts(&tenant, ledger.continuity_id, 10)
         .await
         .unwrap();

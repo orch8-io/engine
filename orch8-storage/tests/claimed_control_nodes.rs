@@ -1,4 +1,5 @@
 //! Composite tree batches serialize with claim recovery and never cross owners.
+
 use chrono::{DateTime, Utc};
 use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder, step};
 use orch8_storage::{StorageBackend, backend_test};
@@ -222,26 +223,34 @@ async fn effect_receipt(
         ExecutionEpoch, OwnershipState, RuntimeId,
     };
     let now = Utc::now();
-    let continuity_id = if let Some(execution) = store
-        .get_continuity_execution_by_instance(tenant, instance)
-        .await
-        .unwrap()
+    let continuity_id = if let Some(execution) = async {
+        store
+            .continuity()?
+            .get_continuity_execution_by_instance(tenant, instance)
+            .await
+    }
+    .await
+    .unwrap()
     {
         execution.continuity_id
     } else {
         let continuity_id = ContinuityId::new();
-        store
-            .create_continuity_execution(&ContinuityExecution {
-                continuity_id,
-                tenant_id: tenant.clone(),
-                current_instance_id: instance,
-                owner_runtime_id: RuntimeId::new(),
-                epoch: ExecutionEpoch::initial(),
-                state: OwnershipState::Owned,
-                updated_at: now,
-            })
-            .await
-            .unwrap();
+        async {
+            store
+                .continuity()?
+                .create_continuity_execution(&ContinuityExecution {
+                    continuity_id,
+                    tenant_id: tenant.clone(),
+                    current_instance_id: instance,
+                    owner_runtime_id: RuntimeId::new(),
+                    epoch: ExecutionEpoch::initial(),
+                    state: OwnershipState::Owned,
+                    updated_at: now,
+                })
+                .await
+        }
+        .await
+        .unwrap();
         continuity_id
     };
     let receipt = EffectReceipt {
@@ -261,7 +270,9 @@ async fn effect_receipt(
         created_at: now,
         updated_at: now,
     };
-    store.create_effect_receipt(&receipt).await.unwrap();
+    async { store.continuity()?.create_effect_receipt(&receipt).await }
+        .await
+        .unwrap();
     receipt
 }
 
@@ -292,9 +303,9 @@ backend_test!(async fn reset_deletes_and_metadata_never_touch_a_replacement_or_f
     assert!(b.storage.delete_block_output_by_id_claimed(id, foreign.id, token).await.unwrap());
     assert_eq!(b.storage.get_all_outputs(other.id).await.unwrap().len(), 1);
     assert_eq!(b.storage.delete_block_outputs_batch_claimed(id, &blocks, token).await.unwrap(), Some(1));
-    assert_eq!(b.storage.delete_effect_receipts_for_blocks_claimed(&sequence.tenant_id, id, &blocks, token).await.unwrap(), Some(1));
-    assert!(b.storage.get_effect_receipt(&sequence.tenant_id, own_receipt.id).await.unwrap().is_none());
-    assert!(b.storage.get_effect_receipt(&sequence.tenant_id, foreign_receipt.id).await.unwrap().is_some());
+    assert_eq!(async { b.storage.continuity()?.delete_effect_receipts_for_blocks_claimed(&sequence.tenant_id, id, &blocks, token).await }.await.unwrap(), Some(1));
+    assert!(async { b.storage.continuity()?.get_effect_receipt(&sequence.tenant_id, own_receipt.id).await }.await.unwrap().is_none());
+    assert!(async { b.storage.continuity()?.get_effect_receipt(&sequence.tenant_id, foreign_receipt.id).await }.await.unwrap().is_some());
     let now = Utc::now() + chrono::Duration::seconds(1);
     assert!(b.storage.conditional_update_claimed_instance_state(id, token, InstanceState::Running, InstanceState::Scheduled, Some(now)).await.unwrap());
     let replacement = b.storage.claim_due_instances(now, 1, 0).await.unwrap().pop().unwrap();
@@ -307,18 +318,18 @@ backend_test!(async fn reset_deletes_and_metadata_never_touch_a_replacement_or_f
     let before = b.storage.get_instance(id).await.unwrap().unwrap();
     assert_eq!(b.storage.delete_block_outputs_batch_claimed(id, &blocks, token).await.unwrap(), None);
     assert!(!b.storage.delete_block_output_by_id_claimed(id, output.id, token).await.unwrap());
-    assert_eq!(b.storage.delete_effect_receipts_for_blocks_claimed(&sequence.tenant_id, id, &blocks, token).await.unwrap(), None);
+    assert_eq!(async { b.storage.continuity()?.delete_effect_receipts_for_blocks_claimed(&sequence.tenant_id, id, &blocks, token).await }.await.unwrap(), None);
     assert!(!b.storage.merge_instance_metadata_claimed(id, &serde_json::json!({"owner":"stale"}), token).await.unwrap());
     let after = b.storage.get_instance(id).await.unwrap().unwrap();
     assert_eq!(after.metadata, before.metadata);
     assert_eq!(after.updated_at, before.updated_at);
     assert_eq!(after.metadata["nullable"], serde_json::Value::Null);
     assert_eq!(b.storage.get_all_outputs(id).await.unwrap()[0].id, output.id);
-    assert!(b.storage.get_effect_receipt(&sequence.tenant_id, receipt.id).await.unwrap().is_some());
-    assert!(b.storage.get_effect_receipt(&sequence.tenant_id, foreign_receipt.id).await.unwrap().is_some());
+    assert!(async { b.storage.continuity()?.get_effect_receipt(&sequence.tenant_id, receipt.id).await }.await.unwrap().is_some());
+    assert!(async { b.storage.continuity()?.get_effect_receipt(&sequence.tenant_id, foreign_receipt.id).await }.await.unwrap().is_some());
     assert!(b.storage.delete_block_output_by_id_claimed(id, output.id, current).await.unwrap());
     assert!(b.storage.get_all_outputs(id).await.unwrap().is_empty());
-    assert_eq!(b.storage.delete_effect_receipts_for_blocks_claimed(&sequence.tenant_id, id, &blocks, current).await.unwrap(), Some(1));
+    assert_eq!(async { b.storage.continuity()?.delete_effect_receipts_for_blocks_claimed(&sequence.tenant_id, id, &blocks, current).await }.await.unwrap(), Some(1));
 });
 
 backend_test!(async fn receipt_cleanup_errors_preserve_evidence_and_retry_classification(b) {
@@ -336,17 +347,17 @@ backend_test!(async fn receipt_cleanup_errors_preserve_evidence_and_retry_classi
         }
     }
     let blocks = [BlockId::new("work")];
-    let error = b.storage.delete_effect_receipts_for_blocks_claimed(&sequence.tenant_id, id, &blocks, token).await.unwrap_err();
+    let error = async { b.storage.continuity()?.delete_effect_receipts_for_blocks_claimed(&sequence.tenant_id, id, &blocks, token).await }.await.unwrap_err();
     assert!(error.to_string().contains("simulated receipt delete failure"));
     match &b.raw {
         RawPool::Sqlite(_) => assert!(!error.is_transient()),
         #[cfg(feature="postgres")]
         RawPool::Postgres(_) => assert!(error.is_transient()),
     }
-    assert!(b.storage.get_effect_receipt(&sequence.tenant_id, receipt.id).await.unwrap().is_some());
-    let ordinary = b.storage.delete_effect_receipts_for_blocks(&sequence.tenant_id, id, &blocks).await.unwrap_err();
+    assert!(async { b.storage.continuity()?.get_effect_receipt(&sequence.tenant_id, receipt.id).await }.await.unwrap().is_some());
+    let ordinary = async { b.storage.continuity()?.delete_effect_receipts_for_blocks(&sequence.tenant_id, id, &blocks).await }.await.unwrap_err();
     assert_eq!(ordinary.is_transient(), error.is_transient());
-    assert!(b.storage.get_effect_receipt(&sequence.tenant_id, receipt.id).await.unwrap().is_some());
+    assert!(async { b.storage.continuity()?.get_effect_receipt(&sequence.tenant_id, receipt.id).await }.await.unwrap().is_some());
     assert_eq!(b.storage.get_instance(id).await.unwrap().unwrap().claimed_at, Some(token));
 });
 

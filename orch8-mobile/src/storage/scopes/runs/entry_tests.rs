@@ -76,10 +76,14 @@ async fn core_entry_refuses_retired_owner_even_with_a_retained_running_token() {
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(
-        backend
-            .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            backend
+                .continuity()?
+                .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
 }

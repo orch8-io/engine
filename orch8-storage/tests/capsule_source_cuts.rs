@@ -1,5 +1,6 @@
 //! Source cuts preserve one durable recovery point before external publication.
 use chrono::{Duration, Utc};
+use orch8_storage::OptionalCapabilities as _;
 use orch8_storage::{
     StorageBackend,
     capsule_export::{CapsuleCutCapture, CapsuleCutRequest, CapsuleSourceCut},
@@ -45,16 +46,27 @@ async fn fixture(storage: &dyn StorageBackend) -> CapsuleCutRequest {
         state: OwnershipState::Owned,
         updated_at: Utc::now(),
     };
-    storage.create_continuity_execution(&owner).await.unwrap();
-    storage
-        .save_checkpoint(&Checkpoint {
-            id: uuid::Uuid::now_v7(),
-            instance_id: instance.id,
-            checkpoint_data: json!({"secret":"cp-cut-only"}),
-            created_at: Utc::now(),
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .create_continuity_execution(&owner)
+            .await
+    }
+    .await
+    .unwrap();
+    async {
+        storage
+            .resources()?
+            .save_checkpoint(&Checkpoint {
+                id: uuid::Uuid::now_v7(),
+                instance_id: instance.id,
+                checkpoint_data: json!({"secret":"cp-cut-only"}),
+                created_at: Utc::now(),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     storage
         .save_block_output(&BlockOutput {
             id: uuid::Uuid::now_v7(),
@@ -68,16 +80,20 @@ async fn fixture(storage: &dyn StorageBackend) -> CapsuleCutRequest {
         })
         .await
         .unwrap();
-    storage
-        .restore_externalized_entry(&orch8_types::output::ExternalizedEntry {
-            instance_id: instance.id,
-            ref_key: format!("inst:{}:ctx:snapshot", instance.id),
-            payload: json!({"secret":"ext-cut-only"}),
-            created_at: Utc::now(),
-            expires_at: Some(Utc::now() + Duration::days(1)),
-        })
-        .await
-        .unwrap();
+    async {
+        storage
+            .resources()?
+            .restore_externalized_entry(&orch8_types::output::ExternalizedEntry {
+                instance_id: instance.id,
+                ref_key: format!("inst:{}:ctx:snapshot", instance.id),
+                payload: json!({"secret":"ext-cut-only"}),
+                created_at: Utc::now(),
+                expires_at: Some(Utc::now() + Duration::days(1)),
+            })
+            .await
+    }
+    .await
+    .unwrap();
     CapsuleCutRequest {
         owner,
         destination_runtime_id: Some(RuntimeId::new()),
@@ -88,7 +104,10 @@ async fn fixture(storage: &dyn StorageBackend) -> CapsuleCutRequest {
     }
 }
 async fn capture(storage: &dyn StorageBackend, request: &CapsuleCutRequest) -> CapsuleSourceCut {
-    match storage.capture_capsule_cut(request).await.unwrap() {
+    match async { storage.continuity()?.capture_capsule_cut(request).await }
+        .await
+        .unwrap()
+    {
         CapsuleCutCapture::Ready(cut) => *cut,
         CapsuleCutCapture::Refused(reason) => panic!("capture refused: {reason:?}"),
     }
@@ -140,7 +159,7 @@ orch8_storage::backend_test!(async fn capture_revokes_claims_and_retries_the_ori
     assert_eq!(snapshot.instance.context.data,json!({"secret":"ctx-cut-only"}));assert_eq!(snapshot.outputs.len(),1);assert_eq!(snapshot.execution_state.payloads[0].payload,json!({"secret":"ext-cut-only"}));
     let current=b.storage.get_instance(request.owner.current_instance_id).await.unwrap().unwrap();
     assert_eq!(current.state,InstanceState::Paused);assert!(current.claimed_at.is_none());assert!(current.next_fire_at.is_none());
-    let owner=b.storage.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await.unwrap().unwrap();assert_eq!(owner.state,OwnershipState::Transferring);
+    let owner=async { b.storage.continuity()?.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await }.await.unwrap().unwrap();assert_eq!(owner.state,OwnershipState::Transferring);
     assert!(b.storage.update_instance_state(current.id,InstanceState::Running,None).await.is_err());
     let mut late=snapshot.outputs[0].clone();late.id=uuid::Uuid::now_v7();late.output=json!({"late":true});b.storage.save_block_output(&late).await.unwrap();
     let retry=capture(b.storage.as_ref(),&request).await;assert_eq!(retry.id,cut.id);
@@ -150,30 +169,30 @@ orch8_storage::backend_test!(async fn capture_revokes_claims_and_retries_the_ori
 orch8_storage::backend_test!(async fn sealed_cut_is_immutable_and_cannot_be_locally_aborted(b) {
     let request=fixture(b.storage.as_ref()).await;let cut=capture(b.storage.as_ref(),&request).await;
     let bytes=b"sealed-payload-a";let header=manifest(&cut,bytes);
-    let sealed=b.storage.seal_capsule_cut(&request.owner.tenant_id,cut.id,&header,bytes).await.unwrap();
+    let sealed=async { b.storage.continuity()?.seal_capsule_cut(&request.owner.tenant_id,cut.id,&header,bytes).await }.await.unwrap();
     assert!(sealed.snapshot.is_none());assert_eq!(sealed.manifest,Some(header.clone()));assert_eq!(sealed.sealed_payload,Some(bytes.to_vec()));
-    let retry=b.storage.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,b"another-candidate"),b"another-candidate").await.unwrap();
+    let retry=async { b.storage.continuity()?.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,b"another-candidate"),b"another-candidate").await }.await.unwrap();
     assert_eq!(retry.manifest,sealed.manifest);assert_eq!(retry.sealed_payload,sealed.sealed_payload);
-    assert!(!b.storage.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await.unwrap());
+    assert!(!async { b.storage.continuity()?.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await }.await.unwrap());
     let cached=capture(b.storage.as_ref(),&request).await;assert_eq!(cached.manifest,Some(header));
     let mut changed=request.clone();changed.destination_runtime_id=Some(RuntimeId::new());
-    assert!(matches!(b.storage.capture_capsule_cut(&changed).await.unwrap(),CapsuleCutCapture::Refused(_)));
+    assert!(matches!(async { b.storage.continuity()?.capture_capsule_cut(&changed).await }.await.unwrap(),CapsuleCutCapture::Refused(_)));
     changed=request.clone();changed.options_sha256="b".repeat(64);
-    assert!(matches!(b.storage.capture_capsule_cut(&changed).await.unwrap(),CapsuleCutCapture::Refused(_)));
+    assert!(matches!(async { b.storage.continuity()?.capture_capsule_cut(&changed).await }.await.unwrap(),CapsuleCutCapture::Refused(_)));
 });
 
 orch8_storage::backend_test!(async fn captured_validation_failure_can_release_only_an_unsealed_cut(b) {
     let request=fixture(b.storage.as_ref()).await;let cut=capture(b.storage.as_ref(),&request).await;
-    assert!(b.storage.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await.unwrap());
+    assert!(async { b.storage.continuity()?.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await }.await.unwrap());
     let current=b.storage.get_instance(request.owner.current_instance_id).await.unwrap().unwrap();assert_eq!(current.state,InstanceState::Waiting);assert!(current.claimed_at.is_none());
-    let owner=b.storage.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await.unwrap().unwrap();assert_eq!(owner.state,OwnershipState::Owned);
+    let owner=async { b.storage.continuity()?.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await }.await.unwrap().unwrap();assert_eq!(owner.state,OwnershipState::Owned);
     let next=capture(b.storage.as_ref(),&request).await;assert_ne!(next.id,cut.id);
 });
 
 orch8_storage::backend_test!(async fn source_cut_never_accepts_unrecorded_or_stale_ownership(b) {
     let request=fixture(b.storage.as_ref()).await;
-    for case in 0..5 {let mut wrong=request.clone();match case {0=>wrong.owner.owner_runtime_id=RuntimeId::new(),1=>wrong.owner.epoch=wrong.owner.epoch.checked_next().unwrap(),2=>wrong.owner.continuity_id=ContinuityId::new(),3=>wrong.owner.current_instance_id=InstanceId::new(),_=>wrong.owner.tenant_id=TenantId::unchecked("foreign")}assert!(matches!(b.storage.capture_capsule_cut(&wrong).await.unwrap(),CapsuleCutCapture::Refused(_)));}
-    assert_eq!(b.storage.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await.unwrap().unwrap().state,OwnershipState::Owned);
+    for case in 0..5 {let mut wrong=request.clone();match case {0=>wrong.owner.owner_runtime_id=RuntimeId::new(),1=>wrong.owner.epoch=wrong.owner.epoch.checked_next().unwrap(),2=>wrong.owner.continuity_id=ContinuityId::new(),3=>wrong.owner.current_instance_id=InstanceId::new(),_=>wrong.owner.tenant_id=TenantId::unchecked("foreign")}assert!(matches!(async { b.storage.continuity()?.capture_capsule_cut(&wrong).await }.await.unwrap(),CapsuleCutCapture::Refused(_)));}
+    assert_eq!(async { b.storage.continuity()?.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await }.await.unwrap().unwrap().state,OwnershipState::Owned);
 });
 
 orch8_storage::backend_test!(async fn capture_recovers_after_a_lost_commit_acknowledgement(b) {
@@ -182,16 +201,16 @@ orch8_storage::backend_test!(async fn capture_recovers_after_a_lost_commit_ackno
     let request=fixture(b.storage.as_ref()).await;
     let (storage,faults)=FaultStorage::wrap(b.storage.clone());
     faults.on("capture_capsule_cut").times(1).fail_after_commit(StorageError::Connection("lost capture acknowledgement".into()));
-    assert!(matches!(storage.capture_capsule_cut(&request).await,Err(StorageError::Connection(_))));
+    assert!(matches!(async { storage.continuity()?.capture_capsule_cut(&request).await }.await,Err(StorageError::Connection(_))));
     let recovered=capture(storage.as_ref(),&request).await;
     assert!(recovered.snapshot.is_some());
     let count=b.raw.count("capsule_source_cuts","capsule_id",&recovered.id.to_string()).await;assert_eq!(count,1);
-    let owner=b.storage.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await.unwrap().unwrap();assert_eq!(owner.state,OwnershipState::Transferring);
+    let owner=async { b.storage.continuity()?.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await }.await.unwrap().unwrap();assert_eq!(owner.state,OwnershipState::Transferring);
 });
 
 orch8_storage::backend_test!(async fn concurrent_captures_converge_on_one_cut_after_retryable_conflicts(b) {
     let request=fixture(b.storage.as_ref()).await;
-    let tasks=(0..12).map(|_|{let storage=b.storage.clone();let request=request.clone();tokio::spawn(async move {storage.capture_capsule_cut(&request).await})}).collect::<Vec<_>>();
+    let tasks=(0..12).map(|_|{let storage=b.storage.clone();let request=request.clone();tokio::spawn(async move {async { storage.continuity()?.capture_capsule_cut(&request).await }.await})}).collect::<Vec<_>>();
     let mut ids=Vec::new();
     for task in tasks {match task.await.unwrap() {Ok(CapsuleCutCapture::Ready(cut))=>ids.push(cut.id),Ok(CapsuleCutCapture::Refused(reason))=>panic!("same request refused: {reason:?}"),Err(error)=>assert!(error.is_transient(),"unexpected capture error: {error}")}}
     assert!(!ids.is_empty());let first=ids[0];assert!(ids.iter().all(|id|*id==first));
@@ -208,9 +227,9 @@ orch8_storage::backend_test!(async fn cut_insert_failure_rolls_back_owner_and_or
         #[cfg(feature="postgres")]
         RawPool::Postgres(pool)=>{sqlx::raw_sql("CREATE FUNCTION fail_source_cut() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected cut failure'; END $$; CREATE TRIGGER fail_source_cut BEFORE INSERT ON capsule_source_cuts FOR EACH ROW EXECUTE FUNCTION fail_source_cut();").execute(pool).await.unwrap();}
     }
-    assert!(b.storage.capture_capsule_cut(&request).await.is_err());
+    assert!(async { b.storage.continuity()?.capture_capsule_cut(&request).await }.await.is_err());
     let after=b.storage.get_instance(before.id).await.unwrap().unwrap();assert_eq!(serde_json::to_value(after).unwrap(),serde_json::to_value(before).unwrap());
-    assert_eq!(b.storage.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await.unwrap().unwrap(),request.owner);
+    assert_eq!(async { b.storage.continuity()?.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await }.await.unwrap().unwrap(),request.owner);
     assert_eq!(b.raw.count("capsule_source_cuts","continuity_id",&request.owner.continuity_id.to_string()).await,0);
 });
 
@@ -218,13 +237,15 @@ orch8_storage::backend_test!(async fn active_cuts_pin_artifacts_and_terminal_sou
     let request=fixture(b.storage.as_ref()).await;let cut=capture(b.storage.as_ref(),&request).await;
     let id=request.owner.current_instance_id;
     b.storage.update_instance_state(id,InstanceState::Completed,None).await.unwrap();
+    // This fixture isolates retention ownership; terminal delivery is tested separately.
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(b.storage.as_ref()).await;
     let cutoff=Utc::now()+Duration::days(1);
-    assert!(!b.storage.list_artifact_gc_candidates(cutoff,100).await.unwrap().contains(&id));
-    assert!(!b.storage.list_instance_gc_candidates(cutoff,100).await.unwrap().contains(&id));
-    assert_eq!(b.storage.purge_terminal_instances(&[id]).await.unwrap(),0);
-    assert!(b.storage.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await.unwrap());
-    assert!(b.storage.list_instance_gc_candidates(cutoff,100).await.unwrap().contains(&id));
-    assert_eq!(b.storage.purge_terminal_instances(&[id]).await.unwrap(),1);
+    assert!(!async { b.storage.resources()?.list_artifact_gc_candidates(cutoff,100).await }.await.unwrap().contains(&id));
+    assert!(!async { b.storage.resources()?.list_instance_gc_candidates(cutoff,100).await }.await.unwrap().contains(&id));
+    assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[id]).await }.await.unwrap(),0);
+    assert!(async { b.storage.continuity()?.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await }.await.unwrap());
+    assert!(async { b.storage.resources()?.list_instance_gc_candidates(cutoff,100).await }.await.unwrap().contains(&id));
+    assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[id]).await }.await.unwrap(),1);
 });
 
 orch8_storage::backend_test!(async fn handoff_commit_requires_matching_sealed_source_cut(b) {
@@ -247,7 +268,7 @@ orch8_storage::backend_test!(async fn handoff_commit_requires_matching_sealed_so
         created_at: request.now,
         updated_at: request.now,
     };
-    b.storage.create_handoff(&quiescing).await.unwrap();
+    async { b.storage.continuity()?.create_handoff(&quiescing).await }.await.unwrap();
     let mut exported = quiescing.clone();
     exported.state = HandoffState::Exported;
     exported.capsule_id = Some(cut.id);
@@ -256,26 +277,26 @@ orch8_storage::backend_test!(async fn handoff_commit_requires_matching_sealed_so
     transferring.state = OwnershipState::Transferring;
     let tenant = &request.owner.tenant_id;
     // A captured snapshot alone does not authorize transport publication.
-    assert!(!b.storage.commit_handoff_export(tenant, &quiescing, &exported, &request.owner, &transferring).await.unwrap());
+    assert!(!async { b.storage.continuity()?.commit_handoff_export(tenant, &quiescing, &exported, &request.owner, &transferring).await }.await.unwrap());
     // A retry presenting the current transferring state still needs sealed proof.
-    assert!(!b.storage.commit_handoff_export(tenant, &quiescing, &exported, &transferring, &transferring).await.unwrap());
+    assert!(!async { b.storage.continuity()?.commit_handoff_export(tenant, &quiescing, &exported, &transferring, &transferring).await }.await.unwrap());
     let bytes = b"sealed handoff";
-    b.storage.seal_capsule_cut(tenant, cut.id, &manifest(&cut, bytes), bytes).await.unwrap();
+    async { b.storage.continuity()?.seal_capsule_cut(tenant, cut.id, &manifest(&cut, bytes), bytes).await }.await.unwrap();
     let mut substituted = exported.clone();
     substituted.capsule_id = Some(CapsuleId::new());
-    assert!(!b.storage.commit_handoff_export(tenant, &quiescing, &substituted, &request.owner, &transferring).await.unwrap());
+    assert!(!async { b.storage.continuity()?.commit_handoff_export(tenant, &quiescing, &substituted, &request.owner, &transferring).await }.await.unwrap());
     substituted = exported.clone();
     substituted.destination_runtime_id = RuntimeId::new();
-    assert!(!b.storage.commit_handoff_export(tenant, &quiescing, &substituted, &request.owner, &transferring).await.unwrap());
+    assert!(!async { b.storage.continuity()?.commit_handoff_export(tenant, &quiescing, &substituted, &request.owner, &transferring).await }.await.unwrap());
     let mut wrong_instance = request.owner.clone();
     wrong_instance.current_instance_id = InstanceId::new();
     let mut wrong_transferring = wrong_instance.clone();
     wrong_transferring.state = OwnershipState::Transferring;
-    assert!(!b.storage.commit_handoff_export(tenant, &quiescing, &exported, &wrong_instance, &wrong_transferring).await.unwrap());
-    assert!(b.storage.commit_handoff_export(tenant, &quiescing, &exported, &transferring, &transferring).await.unwrap());
+    assert!(!async { b.storage.continuity()?.commit_handoff_export(tenant, &quiescing, &exported, &wrong_instance, &wrong_transferring).await }.await.unwrap());
+    assert!(async { b.storage.continuity()?.commit_handoff_export(tenant, &quiescing, &exported, &transferring, &transferring).await }.await.unwrap());
     // Re-delivery cannot overwrite a later handoff transition.
-    assert!(!b.storage.commit_handoff_export(tenant, &quiescing, &exported, &request.owner, &transferring).await.unwrap());
-    assert_eq!(b.storage.get_handoff(tenant, quiescing.id).await.unwrap().unwrap(), exported);
+    assert!(!async { b.storage.continuity()?.commit_handoff_export(tenant, &quiescing, &exported, &request.owner, &transferring).await }.await.unwrap());
+    assert_eq!(async { b.storage.continuity()?.get_handoff(tenant, quiescing.id).await }.await.unwrap().unwrap(), exported);
 });
 
 #[allow(clippy::too_many_lines)] // one transaction scenario checks rollback and both ownership modes
@@ -285,15 +306,19 @@ async fn export_provenance_conflict(storage: &dyn StorageBackend, captured: bool
     let capsule_id = if captured {
         let cut = capture(storage, &request).await;
         let bytes = b"audited transport";
-        storage
-            .seal_capsule_cut(
-                &request.owner.tenant_id,
-                cut.id,
-                &manifest(&cut, bytes),
-                bytes,
-            )
-            .await
-            .unwrap();
+        async {
+            storage
+                .continuity()?
+                .seal_capsule_cut(
+                    &request.owner.tenant_id,
+                    cut.id,
+                    &manifest(&cut, bytes),
+                    bytes,
+                )
+                .await
+        }
+        .await
+        .unwrap();
         cut.id
     } else {
         orch8_types::continuity::CapsuleId::new()
@@ -315,17 +340,23 @@ async fn export_provenance_conflict(storage: &dyn StorageBackend, captured: bool
         updated_at: request.now,
     };
 
-    storage.create_handoff(&quiescing).await.unwrap();
+    async { storage.continuity()?.create_handoff(&quiescing).await }
+        .await
+        .unwrap();
     let mut exported = quiescing.clone();
     exported.state = HandoffState::Exported;
     exported.capsule_id = Some(capsule_id);
     exported.version += 1;
     let tenant = &request.owner.tenant_id;
-    let before = storage
-        .get_continuity_execution(tenant, request.owner.continuity_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let before = async {
+        storage
+            .continuity()?
+            .get_continuity_execution(tenant, request.owner.continuity_id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
     let mut transferring = before.clone();
     transferring.state = OwnershipState::Transferring;
     transferring.updated_at += Duration::seconds(1);
@@ -343,7 +374,9 @@ async fn export_provenance_conflict(storage: &dyn StorageBackend, captured: bool
         signature: None,
         created_at: request.now,
     };
-    storage.append_provenance(&genesis).await.unwrap();
+    async { storage.continuity()?.append_provenance(&genesis).await }
+        .await
+        .unwrap();
     let mut entry = ProvenanceEntry {
         id: uuid::Uuid::now_v7(),
         kind: "capsule_exported".into(),
@@ -353,81 +386,109 @@ async fn export_provenance_conflict(storage: &dyn StorageBackend, captured: bool
     // Another writer already consumed the genesis predecessor: neither owner nor
     // handoff may advance if the export audit insert cannot join the chain.
     assert!(
-        storage
-            .commit_handoff_export_with_provenance(
-                tenant,
-                &quiescing,
-                &exported,
-                &before,
-                &transferring,
-                &entry
-            )
-            .await
-            .is_err()
+        async {
+            storage
+                .continuity()?
+                .commit_handoff_export_with_provenance(
+                    tenant,
+                    &quiescing,
+                    &exported,
+                    &before,
+                    &transferring,
+                    &entry,
+                )
+                .await
+        }
+        .await
+        .is_err()
     );
     assert_eq!(
-        storage
-            .get_handoff(tenant, quiescing.id)
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .get_handoff(tenant, quiescing.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         quiescing
     );
     assert_eq!(
-        storage
-            .get_continuity_execution(tenant, request.owner.continuity_id)
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .get_continuity_execution(tenant, request.owner.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         before
     );
     entry.previous_sha256 = Some(genesis.entry_sha256.clone());
     let mut foreign = entry.clone();
     foreign.tenant_id = TenantId::new("foreign-export").unwrap();
     assert!(
-        storage
-            .commit_handoff_export_with_provenance(
-                tenant,
-                &quiescing,
-                &exported,
-                &before,
-                &transferring,
-                &foreign
-            )
-            .await
-            .is_err()
+        async {
+            storage
+                .continuity()?
+                .commit_handoff_export_with_provenance(
+                    tenant,
+                    &quiescing,
+                    &exported,
+                    &before,
+                    &transferring,
+                    &foreign,
+                )
+                .await
+        }
+        .await
+        .is_err()
     );
     assert!(
-        storage
-            .commit_handoff_export_with_provenance(
-                tenant,
-                &quiescing,
-                &exported,
-                &before,
-                &transferring,
-                &entry
-            )
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .commit_handoff_export_with_provenance(
+                    tenant,
+                    &quiescing,
+                    &exported,
+                    &before,
+                    &transferring,
+                    &entry,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     assert!(
-        !storage
-            .commit_handoff_export_with_provenance(
-                tenant,
-                &quiescing,
-                &exported,
-                &before,
-                &transferring,
-                &entry
-            )
-            .await
-            .unwrap()
+        !async {
+            storage
+                .continuity()?
+                .commit_handoff_export_with_provenance(
+                    tenant,
+                    &quiescing,
+                    &exported,
+                    &before,
+                    &transferring,
+                    &entry,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     assert_eq!(
-        storage
-            .list_provenance(tenant, request.owner.continuity_id, 100)
-            .await
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .list_provenance(tenant, request.owner.continuity_id, 100)
+                .await
+        }
+        .await
+        .unwrap(),
         vec![genesis, entry]
     );
 }
@@ -450,10 +511,10 @@ orch8_storage::backend_test!(async fn acknowledged_cut_compacts_payload_and_neve
     accepted.current_instance_id = InstanceId::new();
     accepted.state = OwnershipState::Owned;
     // No destination acknowledgement can retire a snapshot that was never sealed.
-    assert!(b.storage.acknowledge_capsule_cut(tenant, cut.id, &accepted).await.is_err());
+    assert!(async { b.storage.continuity()?.acknowledge_capsule_cut(tenant, cut.id, &accepted).await }.await.is_err());
     let bytes = vec![7; 1024 * 1024];
     let header = manifest(&cut, &bytes);
-    b.storage.seal_capsule_cut(tenant, cut.id, &header, &bytes).await.unwrap();
+    async { b.storage.continuity()?.seal_capsule_cut(tenant, cut.id, &header, &bytes).await }.await.unwrap();
     for bad in [
         ContinuityExecution { owner_runtime_id: RuntimeId::new(), ..accepted.clone() },
         ContinuityExecution { current_instance_id: request.owner.current_instance_id, ..accepted.clone() },
@@ -462,16 +523,16 @@ orch8_storage::backend_test!(async fn acknowledged_cut_compacts_payload_and_neve
         ContinuityExecution { continuity_id: ContinuityId::new(), ..accepted.clone() },
         ContinuityExecution { tenant_id: TenantId::new("other-account").unwrap(), ..accepted.clone() },
     ] {
-        assert!(b.storage.acknowledge_capsule_cut(tenant, cut.id, &bad).await.is_err());
+        assert!(async { b.storage.continuity()?.acknowledge_capsule_cut(tenant, cut.id, &bad).await }.await.is_err());
     }
     let (wrapped, faults) = FaultStorage::wrap(b.storage.clone());
     faults.on("acknowledge_capsule_cut").times(1).fail_after_commit(StorageError::Connection("lost destination acknowledgement".into()));
-    assert!(wrapped.acknowledge_capsule_cut(tenant, cut.id, &accepted).await.is_err());
-    assert_eq!(b.storage.get_continuity_execution(tenant, accepted.continuity_id).await.unwrap().unwrap(), accepted);
-    let receipt = wrapped.acknowledge_capsule_cut(tenant, cut.id, &accepted).await.unwrap();
+    assert!(wrapped.continuity().unwrap().acknowledge_capsule_cut(tenant, cut.id, &accepted).await.is_err());
+    assert_eq!(async { b.storage.continuity()?.get_continuity_execution(tenant, accepted.continuity_id).await }.await.unwrap().unwrap(), accepted);
+    let receipt = wrapped.continuity().unwrap().acknowledge_capsule_cut(tenant, cut.id, &accepted).await.unwrap();
     assert_eq!(receipt.manifest, header);
     assert_eq!(receipt.accepted_owner, accepted);
-    let locations = b.storage.list_continuity_locations(tenant, accepted.continuity_id, 100).await.unwrap();
+    let locations = async { b.storage.continuity()?.list_continuity_locations(tenant, accepted.continuity_id, 100).await }.await.unwrap();
     assert!(locations.iter().any(|location| location.epoch == accepted.epoch
         && location.runtime_id == accepted.owner_runtime_id && location.instance_id == accepted.current_instance_id));
 
@@ -482,48 +543,52 @@ orch8_storage::backend_test!(async fn acknowledged_cut_compacts_payload_and_neve
     };
     assert!(compact);
     assert_eq!(b.storage.get_instance(request.owner.current_instance_id).await.unwrap().unwrap().state, InstanceState::Paused);
-    assert!(b.storage.seal_capsule_cut(tenant, cut.id, &header, &bytes).await.is_err());
-    assert!(!b.storage.abort_preparing_capsule_cut(tenant, cut.id).await.unwrap());
-    assert!(matches!(b.storage.capture_capsule_cut(&request).await.unwrap(), CapsuleCutCapture::Refused(_)));
+    assert!(async { b.storage.continuity()?.seal_capsule_cut(tenant, cut.id, &header, &bytes).await }.await.is_err());
+    assert!(!async { b.storage.continuity()?.abort_preparing_capsule_cut(tenant, cut.id).await }.await.unwrap());
+    assert!(matches!(async { b.storage.continuity()?.capture_capsule_cut(&request).await }.await.unwrap(), CapsuleCutCapture::Refused(_)));
     let mut later = accepted.clone();
     later.epoch = later.epoch.checked_next().unwrap();
     later.owner_runtime_id = RuntimeId::new();
-    assert!(b.storage.cas_continuity_owner(tenant, accepted.continuity_id, accepted.epoch, accepted.owner_runtime_id, &later).await.unwrap());
-    assert_eq!(b.storage.acknowledge_capsule_cut(tenant, cut.id, &accepted).await.unwrap(), receipt);
-    assert_eq!(b.storage.get_continuity_execution(tenant, later.continuity_id).await.unwrap().unwrap(), later);
+    assert!(async { b.storage.continuity()?.cas_continuity_owner(tenant, accepted.continuity_id, accepted.epoch, accepted.owner_runtime_id, &later).await }.await.unwrap());
+    assert_eq!(async { b.storage.continuity()?.acknowledge_capsule_cut(tenant, cut.id, &accepted).await }.await.unwrap(), receipt);
+    assert_eq!(async { b.storage.continuity()?.get_continuity_execution(tenant, later.continuity_id).await }.await.unwrap().unwrap(), later);
     let changed = ContinuityExecution { current_instance_id: InstanceId::new(), ..accepted };
-    assert!(b.storage.acknowledge_capsule_cut(tenant, cut.id, &changed).await.is_err());
+    assert!(async { b.storage.continuity()?.acknowledge_capsule_cut(tenant, cut.id, &changed).await }.await.is_err());
 });
 
 orch8_storage::backend_test!(async fn cut_acknowledgement_preserves_already_completed_destination(b) {
     let request = fixture(b.storage.as_ref()).await;
     let cut = capture(b.storage.as_ref(), &request).await;
     let bytes = b"delayed acknowledgement";
-    b.storage.seal_capsule_cut(&request.owner.tenant_id, cut.id, &manifest(&cut, bytes), bytes).await.unwrap();
+    async { b.storage.continuity()?.seal_capsule_cut(&request.owner.tenant_id, cut.id, &manifest(&cut, bytes), bytes).await }.await.unwrap();
     let accepted = ContinuityExecution { epoch: request.owner.epoch.checked_next().unwrap(),
         owner_runtime_id: request.destination_runtime_id.unwrap(), current_instance_id: InstanceId::new(),
         state: OwnershipState::Owned, ..request.owner.clone() };
     let completed = ContinuityExecution { state: OwnershipState::Completed, ..accepted.clone() };
-    assert!(b.storage.cas_continuity_owner(&request.owner.tenant_id, request.owner.continuity_id,
-        request.owner.epoch, request.owner.owner_runtime_id, &completed).await.unwrap());
-    assert!(!b.storage.capsule_cut_publishable(&request.owner.tenant_id, cut.id).await.unwrap());
-    b.storage.acknowledge_capsule_cut(&request.owner.tenant_id, cut.id, &accepted).await.unwrap();
-    assert_eq!(b.storage.get_continuity_execution(&request.owner.tenant_id, request.owner.continuity_id).await.unwrap().unwrap(), completed);
+    assert!(async { b.storage.continuity()?.cas_continuity_owner(&request.owner.tenant_id, request.owner.continuity_id,
+        request.owner.epoch, request.owner.owner_runtime_id, &completed).await }.await.unwrap());
+    assert!(!async { b.storage.continuity()?.capsule_cut_publishable(&request.owner.tenant_id, cut.id).await }.await.unwrap());
+    async { b.storage.continuity()?.acknowledge_capsule_cut(&request.owner.tenant_id, cut.id, &accepted).await }.await.unwrap();
+    assert_eq!(async { b.storage.continuity()?.get_continuity_execution(&request.owner.tenant_id, request.owner.continuity_id).await }.await.unwrap().unwrap(), completed);
 });
 
 async fn delayed_first_acknowledgement(storage: &dyn StorageBackend, advanced: bool) {
     let request = fixture(storage).await;
     let cut = capture(storage, &request).await;
     let bytes = b"late first acknowledgement";
-    storage
-        .seal_capsule_cut(
-            &request.owner.tenant_id,
-            cut.id,
-            &manifest(&cut, bytes),
-            bytes,
-        )
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .seal_capsule_cut(
+                &request.owner.tenant_id,
+                cut.id,
+                &manifest(&cut, bytes),
+                bytes,
+            )
+            .await
+    }
+    .await
+    .unwrap();
     let accepted = ContinuityExecution {
         epoch: request.owner.epoch.checked_next().unwrap(),
         owner_runtime_id: request.destination_runtime_id.unwrap(),
@@ -536,16 +601,20 @@ async fn delayed_first_acknowledgement(storage: &dyn StorageBackend, advanced: b
         ..accepted.clone()
     };
     assert!(
-        storage
-            .cas_continuity_owner(
-                &request.owner.tenant_id,
-                request.owner.continuity_id,
-                request.owner.epoch,
-                request.owner.owner_runtime_id,
-                &latest
-            )
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .cas_continuity_owner(
+                    &request.owner.tenant_id,
+                    request.owner.continuity_id,
+                    request.owner.epoch,
+                    request.owner.owner_runtime_id,
+                    &latest,
+                )
+                .await
+        }
+        .await
+        .unwrap()
     );
     if advanced {
         let next = ContinuityExecution {
@@ -556,30 +625,42 @@ async fn delayed_first_acknowledgement(storage: &dyn StorageBackend, advanced: b
             ..latest.clone()
         };
         assert!(
-            storage
-                .cas_continuity_owner(
-                    &request.owner.tenant_id,
-                    latest.continuity_id,
-                    latest.epoch,
-                    latest.owner_runtime_id,
-                    &next
-                )
-                .await
-                .unwrap()
+            async {
+                storage
+                    .continuity()?
+                    .cas_continuity_owner(
+                        &request.owner.tenant_id,
+                        latest.continuity_id,
+                        latest.epoch,
+                        latest.owner_runtime_id,
+                        &next,
+                    )
+                    .await
+            }
+            .await
+            .unwrap()
         );
         latest = next;
     }
-    let receipt = storage
-        .acknowledge_capsule_cut(&request.owner.tenant_id, cut.id, &accepted)
-        .await
-        .unwrap();
+    let receipt = async {
+        storage
+            .continuity()?
+            .acknowledge_capsule_cut(&request.owner.tenant_id, cut.id, &accepted)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(receipt.accepted_owner, accepted);
     assert_eq!(
-        storage
-            .get_continuity_execution(&request.owner.tenant_id, latest.continuity_id)
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            storage
+                .continuity()?
+                .get_continuity_execution(&request.owner.tenant_id, latest.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         latest
     );
 }
@@ -596,13 +677,13 @@ orch8_storage::backend_test!(async fn artifact_retirement_tombstone_survives_cut
     let cut = capture(b.storage.as_ref(), &request).await;
     let bytes = b"retired transport";
     let header = manifest(&cut, bytes);
-    b.storage.seal_capsule_cut(&request.owner.tenant_id, cut.id, &header, bytes).await.unwrap();
-    assert!(b.storage.capsule_cut_publishable(&request.owner.tenant_id, cut.id).await.unwrap());
+    async { b.storage.continuity()?.seal_capsule_cut(&request.owner.tenant_id, cut.id, &header, bytes).await }.await.unwrap();
+    assert!(async { b.storage.continuity()?.capsule_cut_publishable(&request.owner.tenant_id, cut.id).await }.await.unwrap());
     let accepted = ContinuityExecution { epoch: request.owner.epoch.checked_next().unwrap(),
         owner_runtime_id: request.destination_runtime_id.unwrap(), current_instance_id: InstanceId::new(),
         state: OwnershipState::Owned, ..request.owner.clone() };
-    b.storage.acknowledge_capsule_cut(&request.owner.tenant_id, cut.id, &accepted).await.unwrap();
-    assert!(!b.storage.capsule_cut_publishable(&request.owner.tenant_id, cut.id).await.unwrap());
+    async { b.storage.continuity()?.acknowledge_capsule_cut(&request.owner.tenant_id, cut.id, &accepted).await }.await.unwrap();
+    assert!(!async { b.storage.continuity()?.capsule_cut_publishable(&request.owner.tenant_id, cut.id).await }.await.unwrap());
     match &b.raw {
         RawPool::Sqlite(pool) => { sqlx::query("DELETE FROM capsule_source_cuts WHERE capsule_id=?1").bind(cut.id.to_string()).execute(pool).await.unwrap(); }
         #[cfg(feature="postgres")]
@@ -610,11 +691,11 @@ orch8_storage::backend_test!(async fn artifact_retirement_tombstone_survives_cut
     }
     let now = Utc::now() + Duration::seconds(1);
     let retry = now + Duration::minutes(5);
-    assert!(b.storage.claim_retired_capsule_artifacts(now, retry, 0).await.unwrap().is_empty());
-    assert!(b.storage.claim_retired_capsule_artifacts(now, now, 1).await.is_err());
-    assert_eq!(b.storage.claim_retired_capsule_artifacts(now, retry, 1).await.unwrap(), vec![header.payload_artifact.key.clone()]);
-    assert!(b.storage.claim_retired_capsule_artifacts(now, retry, 1).await.unwrap().is_empty());
-    assert_eq!(b.storage.claim_retired_capsule_artifacts(retry, retry + Duration::minutes(5), 1).await.unwrap(), vec![header.payload_artifact.key]);
+    assert!(async { b.storage.continuity()?.claim_retired_capsule_artifacts(now, retry, 0).await }.await.unwrap().is_empty());
+    assert!(async { b.storage.continuity()?.claim_retired_capsule_artifacts(now, now, 1).await }.await.is_err());
+    assert_eq!(async { b.storage.continuity()?.claim_retired_capsule_artifacts(now, retry, 1).await }.await.unwrap(), vec![header.payload_artifact.key.clone()]);
+    assert!(async { b.storage.continuity()?.claim_retired_capsule_artifacts(now, retry, 1).await }.await.unwrap().is_empty());
+    assert_eq!(async { b.storage.continuity()?.claim_retired_capsule_artifacts(retry, retry + Duration::minutes(5), 1).await }.await.unwrap(), vec![header.payload_artifact.key]);
 });
 
 #[cfg(feature = "postgres")]
@@ -667,10 +748,14 @@ async fn postgres_source_cut_downgrade_preserves_recovery_and_retirement_evidenc
     assert!(sqlx::raw_sql(down).execute(pool).await.is_err());
     let bytes = b"recovery must survive a refused downgrade";
     let header = manifest(&cut, bytes);
-    b.storage
-        .seal_capsule_cut(&request.owner.tenant_id, cut.id, &header, bytes)
-        .await
-        .unwrap();
+    async {
+        b.storage
+            .continuity()?
+            .seal_capsule_cut(&request.owner.tenant_id, cut.id, &header, bytes)
+            .await
+    }
+    .await
+    .unwrap();
     assert!(sqlx::raw_sql(down).execute(pool).await.is_err());
     // A failed rollback leaves the sealed retry bytes available verbatim.
     assert_eq!(
@@ -688,17 +773,24 @@ async fn postgres_source_cut_downgrade_preserves_recovery_and_retirement_evidenc
         state: OwnershipState::Owned,
         ..request.owner.clone()
     };
-    let receipt = b
-        .storage
-        .acknowledge_capsule_cut(&request.owner.tenant_id, cut.id, &accepted)
-        .await
-        .unwrap();
-    assert!(sqlx::raw_sql(down).execute(pool).await.is_err());
-    assert_eq!(
+    let receipt = async {
         b.storage
+            .continuity()?
             .acknowledge_capsule_cut(&request.owner.tenant_id, cut.id, &accepted)
             .await
-            .unwrap(),
+    }
+    .await
+    .unwrap();
+    assert!(sqlx::raw_sql(down).execute(pool).await.is_err());
+    assert_eq!(
+        async {
+            b.storage
+                .continuity()?
+                .acknowledge_capsule_cut(&request.owner.tenant_id, cut.id, &accepted)
+                .await
+        }
+        .await
+        .unwrap(),
         receipt
     );
     // Even after an explicit history purge, the outbox must prevent downgrade:
@@ -709,15 +801,18 @@ async fn postgres_source_cut_downgrade_preserves_recovery_and_retirement_evidenc
         .await
         .unwrap();
     assert!(sqlx::raw_sql(down).execute(pool).await.is_err());
-    let keys = b
-        .storage
-        .claim_retired_capsule_artifacts(
-            Utc::now() + Duration::seconds(1),
-            Utc::now() + Duration::minutes(5),
-            1,
-        )
-        .await
-        .unwrap();
+    let keys = async {
+        b.storage
+            .continuity()?
+            .claim_retired_capsule_artifacts(
+                Utc::now() + Duration::seconds(1),
+                Utc::now() + Duration::minutes(5),
+                1,
+            )
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(keys, vec![header.payload_artifact.key.clone()]);
     // Artifact reconciliation cannot discard permanent physical retirement guards.
     sqlx::query("DELETE FROM capsule_artifact_retirements WHERE artifact_key=$1")
@@ -733,11 +828,15 @@ async fn postgres_source_cut_downgrade_preserves_recovery_and_retirement_evidenc
         .unwrap();
     assert_eq!(count, 0);
     assert_eq!(
-        b.storage
-            .get_continuity_execution(&accepted.tenant_id, accepted.continuity_id)
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            b.storage
+                .continuity()?
+                .get_continuity_execution(&accepted.tenant_id, accepted.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         accepted
     );
 }
@@ -748,7 +847,7 @@ orch8_storage::backend_test!(async fn generic_owner_cas_cannot_revive_a_frozen_c
         let cut = capture(b.storage.as_ref(), &request).await;
         if phase != "captured" {
             let bytes = b"generic CAS must preserve source authority";
-            b.storage.seal_capsule_cut(&request.owner.tenant_id, cut.id, &manifest(&cut, bytes), bytes).await.unwrap();
+            async { b.storage.continuity()?.seal_capsule_cut(&request.owner.tenant_id, cut.id, &manifest(&cut, bytes), bytes).await }.await.unwrap();
         }
         if phase == "retired" {
             // Model account retirement after a seal: transport bytes are gone,
@@ -761,19 +860,19 @@ orch8_storage::backend_test!(async fn generic_owner_cas_cannot_revive_a_frozen_c
                     .bind(cut.id.to_string()).execute(b.sqlite_pool()).await.unwrap();
             }
         }
-        let frozen = b.storage.get_continuity_execution(&request.owner.tenant_id, request.owner.continuity_id).await.unwrap().unwrap();
+        let frozen = async { b.storage.continuity()?.get_continuity_execution(&request.owner.tenant_id, request.owner.continuity_id).await }.await.unwrap().unwrap();
         assert_eq!(frozen.state, OwnershipState::Transferring);
         for state in [OwnershipState::Owned, OwnershipState::Completed] {
             let stale = ContinuityExecution { state, updated_at: Utc::now(), ..request.owner.clone() };
-            assert!(!b.storage.cas_continuity_owner(&frozen.tenant_id, frozen.continuity_id, frozen.epoch, frozen.owner_runtime_id, &stale).await.unwrap(),
+            assert!(!async { b.storage.continuity()?.cas_continuity_owner(&frozen.tenant_id, frozen.continuity_id, frozen.epoch, frozen.owner_runtime_id, &stale).await }.await.unwrap(),
                 "generic owner CAS revived a {phase} source as {state:?}");
-            assert_eq!(b.storage.get_continuity_execution(&frozen.tenant_id, frozen.continuity_id).await.unwrap().unwrap(), frozen);
+            assert_eq!(async { b.storage.continuity()?.get_continuity_execution(&frozen.tenant_id, frozen.continuity_id).await }.await.unwrap().unwrap(), frozen);
         }
         if phase == "captured" {
-            assert!(b.storage.abort_preparing_capsule_cut(&frozen.tenant_id, cut.id).await.unwrap());
-            let restored = b.storage.get_continuity_execution(&frozen.tenant_id, frozen.continuity_id).await.unwrap().unwrap();
+            assert!(async { b.storage.continuity()?.abort_preparing_capsule_cut(&frozen.tenant_id, cut.id).await }.await.unwrap());
+            let restored = async { b.storage.continuity()?.get_continuity_execution(&frozen.tenant_id, frozen.continuity_id).await }.await.unwrap().unwrap();
             assert_eq!(restored.state, OwnershipState::Owned);
-            assert!(b.storage.cas_continuity_owner(&restored.tenant_id, restored.continuity_id, restored.epoch, restored.owner_runtime_id, &restored).await.unwrap());
+            assert!(async { b.storage.continuity()?.cas_continuity_owner(&restored.tenant_id, restored.continuity_id, restored.epoch, restored.owner_runtime_id, &restored).await }.await.unwrap());
         }
     }
 });
@@ -802,8 +901,15 @@ async fn postgres_owner_cas_rechecks_cut_after_waiting_for_capture_commit() {
         .unwrap();
     let storage = b.storage.clone();
     let capture_request = request.clone();
-    let capture_task =
-        tokio::spawn(async move { storage.capture_capsule_cut(&capture_request).await });
+    let capture_task = tokio::spawn(async move {
+        async {
+            storage
+                .continuity()?
+                .capture_capsule_cut(&capture_request)
+                .await
+        }
+        .await
+    });
     let capture_pid = tokio::time::timeout(StdDuration::from_secs(10), async {
         loop {
             let pid: Option<i32> = sqlx::query_scalar("SELECT pid FROM pg_locks WHERE locktype='advisory' AND objid=$1::bigint::oid AND NOT granted LIMIT 1")
@@ -820,15 +926,19 @@ async fn postgres_owner_cas_rechecks_cut_after_waiting_for_capture_commit() {
     let storage = b.storage.clone();
     let stale = request.owner.clone();
     let cas_task = tokio::spawn(async move {
-        storage
-            .cas_continuity_owner(
-                &stale.tenant_id,
-                stale.continuity_id,
-                stale.epoch,
-                stale.owner_runtime_id,
-                &stale,
-            )
-            .await
+        async {
+            storage
+                .continuity()?
+                .cas_continuity_owner(
+                    &stale.tenant_id,
+                    stale.continuity_id,
+                    stale.epoch,
+                    stale.owner_runtime_id,
+                    &stale,
+                )
+                .await
+        }
+        .await
     });
     let cas_waited = tokio::time::timeout(StdDuration::from_secs(10), async {
         loop {
@@ -856,12 +966,16 @@ async fn postgres_owner_cas_rechecks_cut_after_waiting_for_capture_commit() {
         "CAS used a pre-capture snapshot to revive the source"
     );
     assert_eq!(
-        b.storage
-            .get_continuity_execution(&request.owner.tenant_id, request.owner.continuity_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
+        async {
+            b.storage
+                .continuity()?
+                .get_continuity_execution(&request.owner.tenant_id, request.owner.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap()
+        .state,
         OwnershipState::Transferring
     );
 }
@@ -872,10 +986,10 @@ orch8_storage::backend_test!(async fn generic_owner_cas_rejects_record_identity_
         ContinuityExecution { tenant_id: TenantId::new("foreign").unwrap(), ..request.owner.clone() },
         ContinuityExecution { continuity_id: ContinuityId::new(), ..request.owner.clone() },
     ] {
-        assert!(b.storage.cas_continuity_owner(&request.owner.tenant_id, request.owner.continuity_id,
-            request.owner.epoch, request.owner.owner_runtime_id, &foreign).await.is_err());
-        assert_eq!(b.storage.get_continuity_execution(&request.owner.tenant_id,
-            request.owner.continuity_id).await.unwrap().unwrap(), request.owner);
+        assert!(async { b.storage.continuity()?.cas_continuity_owner(&request.owner.tenant_id, request.owner.continuity_id,
+            request.owner.epoch, request.owner.owner_runtime_id, &foreign).await }.await.is_err());
+        assert_eq!(async { b.storage.continuity()?.get_continuity_execution(&request.owner.tenant_id,
+            request.owner.continuity_id).await }.await.unwrap().unwrap(), request.owner);
     }
 });
 
@@ -883,23 +997,23 @@ orch8_storage::backend_test!(async fn acknowledged_source_cannot_become_owner_ag
     let request=fixture(b.storage.as_ref()).await;
     let cut=capture(b.storage.as_ref(),&request).await;
     let bytes=b"permanently retired physical source";
-    b.storage.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await.unwrap();
+    async { b.storage.continuity()?.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await }.await.unwrap();
     let accepted=ContinuityExecution {
         current_instance_id:InstanceId::new(),owner_runtime_id:request.destination_runtime_id.unwrap(),
         epoch:request.owner.epoch.checked_next().unwrap(),state:OwnershipState::Owned,updated_at:Utc::now(),..request.owner.clone()
     };
-    b.storage.acknowledge_capsule_cut(&accepted.tenant_id,cut.id,&accepted).await.unwrap();
+    async { b.storage.continuity()?.acknowledge_capsule_cut(&accepted.tenant_id,cut.id,&accepted).await }.await.unwrap();
     for epoch in [accepted.epoch,accepted.epoch.checked_next().unwrap()] {
         for state in [OwnershipState::Owned,OwnershipState::Completed] {
             let revived=ContinuityExecution {current_instance_id:request.owner.current_instance_id,epoch,state,updated_at:Utc::now(),..accepted.clone()};
-            assert!(!b.storage.cas_continuity_owner(&accepted.tenant_id,accepted.continuity_id,accepted.epoch,accepted.owner_runtime_id,&revived).await.unwrap(),"acknowledged source was revived at {epoch:?} as {state:?}");
-            assert_eq!(b.storage.get_continuity_execution(&accepted.tenant_id,accepted.continuity_id).await.unwrap().unwrap(),accepted);
+            assert!(!async { b.storage.continuity()?.cas_continuity_owner(&accepted.tenant_id,accepted.continuity_id,accepted.epoch,accepted.owner_runtime_id,&revived).await }.await.unwrap(),"acknowledged source was revived at {epoch:?} as {state:?}");
+            assert_eq!(async { b.storage.continuity()?.get_continuity_execution(&accepted.tenant_id,accepted.continuity_id).await }.await.unwrap().unwrap(),accepted);
         }
     }
     let later=ContinuityExecution {current_instance_id:InstanceId::new(),epoch:accepted.epoch.checked_next().unwrap(),owner_runtime_id:RuntimeId::new(),updated_at:Utc::now(),..accepted.clone()};
-    assert!(b.storage.cas_continuity_owner(&accepted.tenant_id,accepted.continuity_id,accepted.epoch,accepted.owner_runtime_id,&later).await.unwrap(),"a fresh destination remains eligible");
+    assert!(async { b.storage.continuity()?.cas_continuity_owner(&accepted.tenant_id,accepted.continuity_id,accepted.epoch,accepted.owner_runtime_id,&later).await }.await.unwrap(),"a fresh destination remains eligible");
     let revived=ContinuityExecution {current_instance_id:request.owner.current_instance_id,epoch:later.epoch.checked_next().unwrap(),..later.clone()};
-    assert!(!b.storage.cas_continuity_owner(&later.tenant_id,later.continuity_id,later.epoch,later.owner_runtime_id,&revived).await.unwrap());
+    assert!(!async { b.storage.continuity()?.cas_continuity_owner(&later.tenant_id,later.continuity_id,later.epoch,later.owner_runtime_id,&revived).await }.await.unwrap());
     assert_eq!(b.storage.get_instance(request.owner.current_instance_id).await.unwrap().unwrap().state,InstanceState::Paused);
 });
 
@@ -910,7 +1024,7 @@ orch8_storage::backend_test!(async fn acknowledged_physical_source_cannot_be_rec
     let mut source = b.storage.get_instance(request.owner.current_instance_id).await.unwrap().unwrap();
     let cut = capture(b.storage.as_ref(), &request).await;
     let bytes = b"acknowledged source must never become a fresh execution";
-    b.storage.seal_capsule_cut(&request.owner.tenant_id, cut.id, &manifest(&cut, bytes), bytes).await.unwrap();
+    async { b.storage.continuity()?.seal_capsule_cut(&request.owner.tenant_id, cut.id, &manifest(&cut, bytes), bytes).await }.await.unwrap();
     let destination_id = InstanceId::new();
     let mut destination = source.clone();
     destination.id = destination_id;
@@ -925,11 +1039,13 @@ orch8_storage::backend_test!(async fn acknowledged_physical_source_cannot_be_rec
         updated_at: Utc::now(),
         ..request.owner.clone()
     };
-    b.storage.acknowledge_capsule_cut(&accepted.tenant_id, cut.id, &accepted).await.unwrap();
+    async { b.storage.continuity()?.acknowledge_capsule_cut(&accepted.tenant_id, cut.id, &accepted).await }.await.unwrap();
     b.storage.update_instance_state(source.id, InstanceState::Cancelled, None).await.unwrap();
-    assert_eq!(b.storage.purge_terminal_instances(&[source.id, destination_id]).await.unwrap(), 2);
+    // This fixture isolates retention ownership; terminal delivery is tested separately.
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(b.storage.as_ref()).await;
+    assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[source.id, destination_id]).await }.await.unwrap(), 2);
     assert!(b.storage.get_instance(source.id).await.unwrap().is_none());
-    assert!(b.storage.get_continuity_execution(&accepted.tenant_id, accepted.continuity_id).await.unwrap().is_none());
+    assert!(async { b.storage.continuity()?.get_continuity_execution(&accepted.tenant_id, accepted.continuity_id).await }.await.unwrap().is_none());
     source.state = InstanceState::Scheduled;
     source.claimed_at = None;
     source.next_fire_at = Some(Utc::now());
@@ -950,8 +1066,8 @@ orch8_storage::backend_test!(async fn acknowledged_physical_source_cannot_be_rec
             current_instance_id: source.id, epoch: ExecutionEpoch::initial(),
             owner_runtime_id: RuntimeId::new(), state: OwnershipState::Owned, updated_at: Utc::now(),
         };
-        assert!(b.storage.create_continuity_execution(&revived).await.is_err(), "retirement must cover every continuity and tenant");
-        assert!(b.storage.get_continuity_execution(&revived.tenant_id, revived.continuity_id).await.unwrap().is_none());
+        assert!(async { b.storage.continuity()?.create_continuity_execution(&revived).await }.await.is_err(), "retirement must cover every continuity and tenant");
+        assert!(async { b.storage.continuity()?.get_continuity_execution(&revived.tenant_id, revived.continuity_id).await }.await.unwrap().is_none());
     }
     // Retiring one identity must leave a genuinely fresh invocation usable.
     source.id = InstanceId::new();
@@ -1020,7 +1136,7 @@ async fn postgres_native_insert_rechecks_retirement_after_unique_wait() {
 
 #[tokio::test]
 async fn sqlite_retirement_upgrade_retries_failed_backfill_but_skips_completed_history() {
-    use orch8_storage::{ContinuityStore, InstanceStore, sqlite::SqliteStorage};
+    use orch8_storage::{InstanceStore, sqlite::SqliteStorage};
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("physical-lifetime.db");
     let path = path.to_str().unwrap();
@@ -1037,15 +1153,19 @@ async fn sqlite_retirement_upgrade_retries_failed_backfill_but_skips_completed_h
     let request = fixture(&storage).await;
     let cut = capture(&storage, &request).await;
     let bytes = b"old source cut requiring upgrade";
-    storage
-        .seal_capsule_cut(
-            &request.owner.tenant_id,
-            cut.id,
-            &manifest(&cut, bytes),
-            bytes,
-        )
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .seal_capsule_cut(
+                &request.owner.tenant_id,
+                cut.id,
+                &manifest(&cut, bytes),
+                bytes,
+            )
+            .await
+    }
+    .await
+    .unwrap();
     sqlx::raw_sql(
         "CREATE TRIGGER backfill_failure BEFORE INSERT ON physical_instance_retirements
         BEGIN SELECT RAISE(ABORT,'test interruption before retirement backfill completes'); END;",
@@ -1226,15 +1346,19 @@ async fn legacy_retired_source(
     destination.claimed_at = None;
     storage.create_instance(&destination).await.unwrap();
     let bytes = b"legacy writer must not resurrect acknowledged work";
-    storage
-        .seal_capsule_cut(
-            &request.owner.tenant_id,
-            cut.id,
-            &manifest(&cut, bytes),
-            bytes,
-        )
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .seal_capsule_cut(
+                &request.owner.tenant_id,
+                cut.id,
+                &manifest(&cut, bytes),
+                bytes,
+            )
+            .await
+    }
+    .await
+    .unwrap();
     let accepted = ContinuityExecution {
         current_instance_id: destination.id,
         epoch: request.owner.epoch.checked_next().unwrap(),
@@ -1243,36 +1367,56 @@ async fn legacy_retired_source(
         updated_at: Utc::now(),
         ..request.owner.clone()
     };
-    storage
-        .acknowledge_capsule_cut(&accepted.tenant_id, cut.id, &accepted)
-        .await
-        .unwrap();
-    assert_eq!(
+    async {
         storage
-            .purge_terminal_instances(&[destination.id])
+            .continuity()?
+            .acknowledge_capsule_cut(&accepted.tenant_id, cut.id, &accepted)
             .await
-            .unwrap(),
+    }
+    .await
+    .unwrap();
+    assert_eq!(
+        async {
+            storage
+                .resources()?
+                .purge_terminal_instances(&[destination.id])
+                .await
+        }
+        .await
+        .unwrap(),
         1
     );
     assert!(
-        storage
-            .get_continuity_execution(&accepted.tenant_id, accepted.continuity_id)
-            .await
-            .unwrap()
-            .is_none()
+        async {
+            storage
+                .continuity()?
+                .get_continuity_execution(&accepted.tenant_id, accepted.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .is_none()
     );
     restore_pre_guard_source_schedule(backend, request.owner.current_instance_id).await;
     assert!(
-        storage
-            .is_physical_instance_retired(request.owner.current_instance_id)
-            .await
-            .unwrap()
+        async {
+            storage
+                .continuity()?
+                .is_physical_instance_retired(request.owner.current_instance_id)
+                .await
+        }
+        .await
+        .unwrap()
     );
     assert!(
-        !storage
-            .is_physical_instance_retired(InstanceId::new())
-            .await
-            .unwrap()
+        !async {
+            storage
+                .continuity()?
+                .is_physical_instance_retired(InstanceId::new())
+                .await
+        }
+        .await
+        .unwrap()
     );
     (request, pending)
 }
@@ -1353,7 +1497,7 @@ orch8_storage::backend_test!(async fn permanently_retired_source_refuses_forward
     let request = fixture(b.storage.as_ref()).await;
     let cut = capture(b.storage.as_ref(), &request).await;
     let bytes = b"native forward mutation must remain fenced";
-    b.storage.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await.unwrap();
+    async { b.storage.continuity()?.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await }.await.unwrap();
     let frozen = b.storage.get_instance(request.owner.current_instance_id).await.unwrap().unwrap();
     for state in [InstanceState::Scheduled,InstanceState::Running,InstanceState::Waiting] {
         assert!(b.storage.update_instance_state(frozen.id,state,Some(Utc::now())).await.is_err(),"retired source accepted forward state {state:?}");
@@ -1393,8 +1537,8 @@ orch8_storage::backend_test!(async fn database_guard_blocks_legacy_captured_work
     assert!(try_legacy_worker_claim(&b,pending.id).await,"older worker UPDATE bypassed a captured source fence");
     let saved = b.storage.get_worker_task(pending.id).await.unwrap().unwrap();
     assert_eq!(saved.state,orch8_types::worker::WorkerTaskState::Pending); assert_eq!(saved.claim_epoch,0);
-    assert!(b.storage.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await.unwrap());
-    assert!(!b.storage.is_physical_instance_retired(request.owner.current_instance_id).await.unwrap());
+    assert!(async { b.storage.continuity()?.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await }.await.unwrap());
+    assert!(!async { b.storage.continuity()?.is_physical_instance_retired(request.owner.current_instance_id).await }.await.unwrap());
     let released = b.storage.claim_worker_tasks("captured-source","worker",1).await.unwrap();
     assert_eq!(released.iter().map(|t|t.id).collect::<Vec<_>>(),vec![pending.id],"explicit unsealed abort must preserve normal execution");
 });
@@ -1412,7 +1556,7 @@ orch8_storage::backend_test!(async fn mixed_batch_reschedule_preserves_frozen_so
         let cut = capture(b.storage.as_ref(),&request).await;
         if sealed {
             let bytes = b"bulk rescheduling must skip frozen sources";
-            b.storage.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await.unwrap();
+            async { b.storage.continuity()?.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await }.await.unwrap();
         }
         let frozen = b.storage.get_instance(request.owner.current_instance_id).await.unwrap().unwrap();
         let mut fresh = frozen.clone();fresh.id=InstanceId::new();
@@ -1508,7 +1652,9 @@ async fn postgres_capture_cannot_miss_worker_committed_while_waiting_for_parent(
         .execute(&mut *producer).await.unwrap();
     let storage = b.storage.clone();
     let attempt = request.clone();
-    let capture = tokio::spawn(async move { storage.capture_capsule_cut(&attempt).await });
+    let capture = tokio::spawn(async move {
+        async { storage.continuity()?.capture_capsule_cut(&attempt).await }.await
+    });
     let waited = tokio::time::timeout(StdDuration::from_secs(10),async {
         loop {
             let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%task_instances%FOR UPDATE%')")
@@ -1531,17 +1677,23 @@ async fn postgres_capture_cannot_miss_worker_committed_while_waiting_for_parent(
         "repeatable-read capture missed a worker committed while its parent lock waited"
     );
     assert!(matches!(
-        b.storage.capture_capsule_cut(&request).await.unwrap(),
+        async { b.storage.continuity()?.capture_capsule_cut(&request).await }
+            .await
+            .unwrap(),
         CapsuleCutCapture::Refused(
             orch8_storage::capsule_export::CapsuleCutRefusal::WorkerTasksInFlight(1)
         )
     ));
     assert_eq!(
-        b.storage
-            .get_continuity_execution(&request.owner.tenant_id, request.owner.continuity_id)
-            .await
-            .unwrap()
-            .unwrap(),
+        async {
+            b.storage
+                .continuity()?
+                .get_continuity_execution(&request.owner.tenant_id, request.owner.continuity_id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap(),
         request.owner
     );
     assert_eq!(
@@ -1556,16 +1708,16 @@ orch8_storage::backend_test!(async fn frozen_source_rejects_new_enqueue_but_unse
         let cut = capture(b.storage.as_ref(),&request).await;
         if sealed {
             let bytes=b"enqueue remains frozen after seal";
-            b.storage.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await.unwrap();
+            async { b.storage.continuity()?.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await }.await.unwrap();
         }
         let task: orch8_types::worker::WorkerTask=serde_json::from_value(json!({"id":uuid::Uuid::new_v4(),"instance_id":request.owner.current_instance_id,
             "block_id":"new-dispatch","handler_name":"new-after-cut","params":{},"context":{},"attempt":0,"state":"pending","created_at":Utc::now()})).unwrap();
         assert!(b.storage.create_worker_task(&task).await.is_err(),"frozen source accepted a new pending dispatch");
         assert!(b.storage.get_worker_task(task.id).await.unwrap().is_none(),"refusal must not publish partial dispatch state");
         if sealed {
-            assert!(!b.storage.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await.unwrap());
+            assert!(!async { b.storage.continuity()?.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await }.await.unwrap());
         } else {
-            assert!(b.storage.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await.unwrap());
+            assert!(async { b.storage.continuity()?.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await }.await.unwrap());
             b.storage.create_worker_task(&task).await.unwrap();
             assert!(b.storage.get_worker_task(task.id).await.unwrap().is_some());
         }
@@ -1702,7 +1854,7 @@ async fn postgres_worker_retry_and_duplicate_enqueue_keep_parent_before_worker_l
 
 #[tokio::test]
 async fn sqlite_quarantine_upgrade_is_atomic_and_not_repeated_on_reopen() {
-    use orch8_storage::{ContinuityStore, InstanceStore, sqlite::SqliteStorage};
+    use orch8_storage::{InstanceStore, sqlite::SqliteStorage};
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("quarantine-upgrade.db");
     let path = path.to_str().unwrap();
@@ -1710,15 +1862,19 @@ async fn sqlite_quarantine_upgrade_is_atomic_and_not_repeated_on_reopen() {
     let request = fixture(&storage).await;
     let cut = capture(&storage, &request).await;
     let bytes = b"quarantine upgrade preserves context";
-    storage
-        .seal_capsule_cut(
-            &request.owner.tenant_id,
-            cut.id,
-            &manifest(&cut, bytes),
-            bytes,
-        )
-        .await
-        .unwrap();
+    async {
+        storage
+            .continuity()?
+            .seal_capsule_cut(
+                &request.owner.tenant_id,
+                cut.id,
+                &manifest(&cut, bytes),
+                bytes,
+            )
+            .await
+    }
+    .await
+    .unwrap();
     // Retained schema-60 evidence with an inconsistent pre-quarantine native row.
     sqlx::raw_sql("DROP TRIGGER physical_retirement_native_update; DELETE FROM schema_versions WHERE version=61;
         CREATE TRIGGER fail_quarantine_completion BEFORE INSERT ON schema_versions WHEN NEW.version=61
@@ -1776,10 +1932,14 @@ async fn sqlite_quarantine_upgrade_is_atomic_and_not_repeated_on_reopen() {
         .await
         .expect("completed quarantine must not repeat on reopen");
     assert!(
-        reopened
-            .is_physical_instance_retired(request.owner.current_instance_id)
-            .await
-            .unwrap()
+        async {
+            reopened
+                .continuity()?
+                .is_physical_instance_retired(request.owner.current_instance_id)
+                .await
+        }
+        .await
+        .unwrap()
     );
     reopened.close().await;
 }
@@ -1793,7 +1953,7 @@ orch8_storage::backend_test!(async fn captured_native_writes_require_explicit_ab
         assert_eq!(b.storage.get_instance(id).await.unwrap().unwrap().state,InstanceState::Paused);
     }
     assert!(!matches!(b.storage.conditional_update_instance_state(id,InstanceState::Paused,InstanceState::Running,None).await,Ok(true)));
-    assert!(b.storage.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await.unwrap());
+    assert!(async { b.storage.continuity()?.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await }.await.unwrap());
     assert_eq!(b.storage.get_instance(id).await.unwrap().unwrap().state,InstanceState::Waiting);
     b.storage.update_instance_state(id,InstanceState::Running,None).await.unwrap();
 });
@@ -1803,14 +1963,14 @@ orch8_storage::backend_test!(async fn captured_owner_cannot_advance_to_a_fresh_d
     let cut=capture(b.storage.as_ref(),&request).await;
     let mut destination=b.storage.get_instance(request.owner.current_instance_id).await.unwrap().unwrap();
     destination.id=InstanceId::new();b.storage.create_instance(&destination).await.unwrap();
-    let frozen=b.storage.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await.unwrap().unwrap();
+    let frozen=async { b.storage.continuity()?.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await }.await.unwrap().unwrap();
     let next=ContinuityExecution {current_instance_id:destination.id,owner_runtime_id:request.destination_runtime_id.unwrap(),
         epoch:frozen.epoch.checked_next().unwrap(),state:OwnershipState::Owned,updated_at:Utc::now(),..frozen.clone()};
-    assert!(!b.storage.cas_continuity_owner(&frozen.tenant_id,frozen.continuity_id,frozen.epoch,frozen.owner_runtime_id,&next).await.unwrap(),"unsealed capture admitted a new owner");
-    assert_eq!(b.storage.get_continuity_execution(&frozen.tenant_id,frozen.continuity_id).await.unwrap().unwrap(),frozen);
+    assert!(!async { b.storage.continuity()?.cas_continuity_owner(&frozen.tenant_id,frozen.continuity_id,frozen.epoch,frozen.owner_runtime_id,&next).await }.await.unwrap(),"unsealed capture admitted a new owner");
+    assert_eq!(async { b.storage.continuity()?.get_continuity_execution(&frozen.tenant_id,frozen.continuity_id).await }.await.unwrap().unwrap(),frozen);
     let bytes=b"explicit publication precedes destination ownership";
-    b.storage.seal_capsule_cut(&frozen.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await.unwrap();
-    assert!(b.storage.cas_continuity_owner(&frozen.tenant_id,frozen.continuity_id,frozen.epoch,frozen.owner_runtime_id,&next).await.unwrap());
+    async { b.storage.continuity()?.seal_capsule_cut(&frozen.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await }.await.unwrap();
+    assert!(async { b.storage.continuity()?.cas_continuity_owner(&frozen.tenant_id,frozen.continuity_id,frozen.epoch,frozen.owner_runtime_id,&next).await }.await.unwrap());
 });
 
 async fn raw_owner_write(
@@ -1841,7 +2001,7 @@ async fn raw_owner_write(
 orch8_storage::backend_test!(async fn captured_database_owner_guard_blocks_old_writers_and_preserves_compensation(b) {
     let request=fixture(b.storage.as_ref()).await;
     let _cut=capture(b.storage.as_ref(),&request).await;
-    let frozen=b.storage.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await.unwrap().unwrap();
+    let frozen=async { b.storage.continuity()?.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await }.await.unwrap().unwrap();
     for variant in 0..5 {
         let mut next=frozen.clone();
         match variant {
@@ -1852,7 +2012,7 @@ orch8_storage::backend_test!(async fn captured_database_owner_guard_blocks_old_w
             _=>next.epoch=next.epoch.checked_next().unwrap(),
         }
         assert!(raw_owner_write(&b,&next).await.is_err(),"captured owner accepted old-writer variant {variant}");
-        assert_eq!(b.storage.get_continuity_execution(&frozen.tenant_id,frozen.continuity_id).await.unwrap().unwrap(),frozen);
+        assert_eq!(async { b.storage.continuity()?.get_continuity_execution(&frozen.tenant_id,frozen.continuity_id).await }.await.unwrap().unwrap(),frozen);
     }
     // Evidence timestamp refresh and a same-owner compensation fence admit no
     // new forward authority; compensation may still settle existing effects.
@@ -1865,14 +2025,14 @@ orch8_storage::backend_test!(async fn captured_source_cannot_be_assigned_to_anot
     let request=fixture(b.storage.as_ref()).await;
     let _cut=capture(b.storage.as_ref(),&request).await;
     let another=ContinuityExecution {continuity_id:ContinuityId::new(),..request.owner.clone()};
-    assert!(b.storage.create_continuity_execution(&another).await.is_err(),"new continuity adopted a captured physical source");
-    assert!(b.storage.get_continuity_execution(&another.tenant_id,another.continuity_id).await.unwrap().is_none());
+    assert!(async { b.storage.continuity()?.create_continuity_execution(&another).await }.await.is_err(),"new continuity adopted a captured physical source");
+    assert!(async { b.storage.continuity()?.get_continuity_execution(&another.tenant_id,another.continuity_id).await }.await.unwrap().is_none());
 });
 
 orch8_storage::backend_test!(async fn captured_terminal_outcome_is_preserved_by_abort(b) {
     let request=fixture(b.storage.as_ref()).await;let cut=capture(b.storage.as_ref(),&request).await;
     b.storage.update_instance_state(request.owner.current_instance_id,InstanceState::Completed,None).await.unwrap();
-    assert!(b.storage.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await.unwrap());
+    assert!(async { b.storage.continuity()?.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await }.await.unwrap());
     assert_eq!(b.storage.get_instance(request.owner.current_instance_id).await.unwrap().unwrap().state,InstanceState::Completed);
 });
 
@@ -1880,7 +2040,7 @@ orch8_storage::backend_test!(async fn active_cut_cannot_be_deleted_without_expli
     use orch8_storage::testing::backends::RawPool;
     for sealed in [false,true] {
         let request=fixture(b.storage.as_ref()).await;let cut=capture(b.storage.as_ref(),&request).await;
-        if sealed {let bytes=b"preserve active recovery point";b.storage.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await.unwrap();}
+        if sealed {let bytes=b"preserve active recovery point";async { b.storage.continuity()?.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await }.await.unwrap();}
         let refused=match &b.raw {
             RawPool::Sqlite(pool)=>sqlx::query("DELETE FROM capsule_source_cuts WHERE capsule_id=?1").bind(cut.id.to_string()).execute(pool).await.is_err(),
             #[cfg(feature="postgres")]
@@ -1889,7 +2049,7 @@ orch8_storage::backend_test!(async fn active_cut_cannot_be_deleted_without_expli
         assert!(refused,"active recovery point was deleted");
         assert_eq!(capture(b.storage.as_ref(),&request).await.id,cut.id);
         if !sealed {
-            assert!(b.storage.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await.unwrap());
+            assert!(async { b.storage.continuity()?.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await }.await.unwrap());
             match &b.raw {
                 RawPool::Sqlite(pool)=>{sqlx::query("DELETE FROM capsule_source_cuts WHERE capsule_id=?1").bind(cut.id.to_string()).execute(pool).await.unwrap();}
                 #[cfg(feature="postgres")]
@@ -1922,16 +2082,16 @@ orch8_storage::backend_test!(async fn failed_abort_rolls_back_cut_release_and_ow
         RawPool::Postgres(pool)=>{sqlx::raw_sql("CREATE FUNCTION fail_abort_restore() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test failed owner restoration'; END $$;
             CREATE TRIGGER fail_abort_restore BEFORE UPDATE ON continuity_executions FOR EACH ROW WHEN (NEW.state='owned') EXECUTE FUNCTION fail_abort_restore();").execute(pool).await.unwrap();},
     }
-    assert!(b.storage.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await.is_err());
+    assert!(async { b.storage.continuity()?.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await }.await.is_err());
     assert_eq!(capture(b.storage.as_ref(),&request).await.id,cut.id,"failed abort released the durable cut");
-    assert_eq!(b.storage.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await.unwrap().unwrap().state,OwnershipState::Transferring);
+    assert_eq!(async { b.storage.continuity()?.get_continuity_execution(&request.owner.tenant_id,request.owner.continuity_id).await }.await.unwrap().unwrap().state,OwnershipState::Transferring);
     assert!(b.storage.update_instance_state(request.owner.current_instance_id,InstanceState::Running,None).await.is_err());
     match &b.raw {
         RawPool::Sqlite(pool)=>{sqlx::query("DROP TRIGGER fail_abort_restore").execute(pool).await.unwrap();}
         #[cfg(feature="postgres")]
         RawPool::Postgres(pool)=>{sqlx::raw_sql("DROP TRIGGER fail_abort_restore ON continuity_executions; DROP FUNCTION fail_abort_restore();").execute(pool).await.unwrap();}
     }
-    assert!(b.storage.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await.unwrap());
+    assert!(async { b.storage.continuity()?.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await }.await.unwrap());
     assert_eq!(b.storage.get_instance(request.owner.current_instance_id).await.unwrap().unwrap().state,InstanceState::Waiting);
 });
 
@@ -2021,8 +2181,15 @@ async fn postgres_legacy_authority_writes_recheck_capture_after_parent_wait() {
             .unwrap();
         let storage = b.storage.clone();
         let capture_request = request.clone();
-        let capturing =
-            tokio::spawn(async move { storage.capture_capsule_cut(&capture_request).await });
+        let capturing = tokio::spawn(async move {
+            async {
+                storage
+                    .continuity()?
+                    .capture_capsule_cut(&capture_request)
+                    .await
+            }
+            .await
+        });
         let capture_pid=tokio::time::timeout(StdDuration::from_secs(10),async {loop {
             let pid:Option<i32>=sqlx::query_scalar("SELECT pid FROM pg_locks WHERE locktype='advisory' AND objid=$1::bigint::oid AND NOT granted LIMIT 1").bind(key).fetch_optional(b.pg_pool()).await.unwrap();
             if let Some(pid)=pid {break pid;} tokio::time::sleep(StdDuration::from_millis(10)).await;
@@ -2067,12 +2234,16 @@ async fn postgres_legacy_authority_writes_recheck_capture_after_parent_wait() {
             InstanceState::Paused
         );
         assert_eq!(
-            b.storage
-                .get_continuity_execution(&request.owner.tenant_id, request.owner.continuity_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
+            async {
+                b.storage
+                    .continuity()?
+                    .get_continuity_execution(&request.owner.tenant_id, request.owner.continuity_id)
+                    .await
+            }
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
             OwnershipState::Transferring
         );
     }
@@ -2203,21 +2374,23 @@ orch8_storage::backend_test!(async fn captured_source_cannot_be_adopted_by_raw_f
             .bind(another.continuity_id.into_uuid()).bind(another.tenant_id.as_str()).bind(another.owner_runtime_id.into_uuid()).bind(serde_json::to_value(&another).unwrap()).bind(Utc::now()).execute(pool).await.unwrap_err().to_string(),
     };
     assert!(error.contains("captured source"),"foreign-scope refusal did not use the captured authority guard: {error}");
-    assert!(b.storage.get_continuity_execution(&another.tenant_id,another.continuity_id).await.unwrap().is_none());
+    assert!(async { b.storage.continuity()?.get_continuity_execution(&another.tenant_id,another.continuity_id).await }.await.unwrap().is_none());
 });
 
 orch8_storage::backend_test!(async fn active_cut_native_cleanup_requires_explicit_abort_or_acknowledgement(b) {
     use orch8_storage::testing::backends::RawPool;
     for sealed in [false,true] {
         let request=fixture(b.storage.as_ref()).await;let cut=capture(b.storage.as_ref(),&request).await;
-        if sealed {let bytes=b"native evidence is not yet transport proof";b.storage.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await.unwrap();}
+        if sealed {let bytes=b"native evidence is not yet transport proof";async { b.storage.continuity()?.seal_capsule_cut(&request.owner.tenant_id,cut.id,&manifest(&cut,bytes),bytes).await }.await.unwrap();}
         // A late terminal outcome does not certify transport of local waits,
         // signals or independent callback evidence; generic GC must retain it.
         b.storage.update_instance_state(request.owner.current_instance_id,InstanceState::Completed,None).await.unwrap();
-        assert_eq!(b.storage.purge_terminal_instances(&[request.owner.current_instance_id]).await.unwrap(),0);
+    // This fixture isolates retention ownership; terminal delivery is tested separately.
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(b.storage.as_ref()).await;
+        assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[request.owner.current_instance_id]).await }.await.unwrap(),0);
         let mut healthy=b.storage.get_instance(request.owner.current_instance_id).await.unwrap().unwrap();
         healthy.id=InstanceId::new();b.storage.create_instance(&healthy).await.unwrap();
-        assert_eq!(b.storage.purge_terminal_instances(&[request.owner.current_instance_id,healthy.id]).await.unwrap(),1,"retained source must not block healthy history GC");
+        assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[request.owner.current_instance_id,healthy.id]).await }.await.unwrap(),1,"retained source must not block healthy history GC");
         assert!(b.storage.get_instance(healthy.id).await.unwrap().is_none());
         let refused=match &b.raw {
             RawPool::Sqlite(pool)=>sqlx::query("DELETE FROM task_instances WHERE id=?1").bind(request.owner.current_instance_id.to_string()).execute(pool).await.is_err(),
@@ -2230,11 +2403,11 @@ orch8_storage::backend_test!(async fn active_cut_native_cleanup_requires_explici
         if sealed {
             let accepted=ContinuityExecution {current_instance_id:InstanceId::new(),epoch:request.owner.epoch.checked_next().unwrap(),
                 owner_runtime_id:request.destination_runtime_id.unwrap(),state:OwnershipState::Owned,..request.owner.clone()};
-            b.storage.acknowledge_capsule_cut(&request.owner.tenant_id,cut.id,&accepted).await.unwrap();
+            async { b.storage.continuity()?.acknowledge_capsule_cut(&request.owner.tenant_id,cut.id,&accepted).await }.await.unwrap();
         } else {
-            assert!(b.storage.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await.unwrap());
+            assert!(async { b.storage.continuity()?.abort_preparing_capsule_cut(&request.owner.tenant_id,cut.id).await }.await.unwrap());
         }
-        assert_eq!(b.storage.purge_terminal_instances(&[request.owner.current_instance_id]).await.unwrap(),1,"explicit release must permit ordinary native GC");
+        assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[request.owner.current_instance_id]).await }.await.unwrap(),1,"explicit release must permit ordinary native GC");
     }
 });
 
@@ -2324,10 +2497,14 @@ async fn rejected_acknowledgement_releases_owner_lock_before_returning() {
     accepted.current_instance_id = InstanceId::new();
     accepted.owner_runtime_id = request.destination_runtime_id.unwrap();
     assert!(
-        b.storage
-            .acknowledge_capsule_cut(&accepted.tenant_id, cut.id, &accepted)
-            .await
-            .is_err(),
+        async {
+            b.storage
+                .continuity()?
+                .acknowledge_capsule_cut(&accepted.tenant_id, cut.id, &accepted)
+                .await
+        }
+        .await
+        .is_err(),
         "unsealed cut was acknowledged"
     );
     let unlocked = sqlx::query("SELECT continuity_id FROM continuity_executions WHERE tenant_id=$1 AND continuity_id=$2 FOR UPDATE NOWAIT")
@@ -2395,7 +2572,7 @@ orch8_storage::backend_test!(async fn pending_accepted_worker_result_blocks_capt
     let claim=WorkerClaim::new("worker",held.claim_epoch);
     assert!(storage.complete_worker_task(task.id,&claim,&json!({"accepted":true})).await.unwrap());
     storage.delete_worker_task(task.id).await.unwrap();
-    assert!(matches!(storage.capture_capsule_cut(&request).await.unwrap(),CapsuleCutCapture::Refused(CapsuleCutRefusal::UnsafeBoundary)));
+    assert!(matches!(async { storage.continuity()?.capture_capsule_cut(&request).await }.await.unwrap(),CapsuleCutCapture::Refused(CapsuleCutRefusal::UnsafeBoundary)));
     let error = match &b.raw {
         orch8_storage::testing::backends::RawPool::Sqlite(pool) => sqlx::query("INSERT INTO capsule_source_cuts(source_instance_id,state) VALUES(?1,'captured')")
             .bind(task.instance_id.to_string()).execute(pool).await.unwrap_err(),
@@ -2415,12 +2592,12 @@ orch8_storage::backend_test!(async fn lossless_native_json_survives_checkpoint_s
     instance.context.audit.push(orch8_types::context::AuditEntry{timestamp:Utc::now(),event:"audit\0λ".into(),details:payload.clone()});
     s.update_instance_context(instance.id,&instance.context).await.unwrap();
     let checkpoint=Checkpoint{id:uuid::Uuid::now_v7(),instance_id:instance.id,checkpoint_data:payload.clone(),created_at:Utc::now()+Duration::seconds(1)};
-    s.save_checkpoint(&checkpoint).await.unwrap();
-    assert_eq!(serde_json::to_string(&s.get_latest_checkpoint(instance.id).await.unwrap().unwrap().checkpoint_data).unwrap(),serde_json::to_string(&payload).unwrap());
-    assert_eq!(serde_json::to_string(&s.list_checkpoints(instance.id,1).await.unwrap()[0].checkpoint_data).unwrap(),serde_json::to_string(&payload).unwrap());
+    async { s.resources()?.save_checkpoint(&checkpoint).await }.await.unwrap();
+    assert_eq!(serde_json::to_string(&async { s.resources()?.get_latest_checkpoint(instance.id).await }.await.unwrap().unwrap().checkpoint_data).unwrap(),serde_json::to_string(&payload).unwrap());
+    assert_eq!(serde_json::to_string(&async { s.resources()?.list_checkpoints(instance.id,1).await }.await.unwrap()[0].checkpoint_data).unwrap(),serde_json::to_string(&payload).unwrap());
     s.save_block_output(&BlockOutput{id:uuid::Uuid::now_v7(),instance_id:instance.id,block_id:BlockId::new("lossless"),output:payload.clone(),output_ref:None,output_size:0,attempt:0,created_at:Utc::now()}).await.unwrap();
     let external=orch8_types::output::ExternalizedEntry{instance_id:instance.id,ref_key:format!("inst:{}:ctx:lossless",instance.id),payload:payload.clone(),created_at:Utc::now(),expires_at:None};
-    s.restore_externalized_entry(&external).await.unwrap();
+    async { s.resources()?.restore_externalized_entry(&external).await }.await.unwrap();
     let first=capture(s,&request).await;
     let snapshot=first.snapshot.as_ref().unwrap();
     assert_eq!(serde_json::to_string(&snapshot.instance.context).unwrap(),serde_json::to_string(&instance.context).unwrap());
@@ -2429,7 +2606,7 @@ orch8_storage::backend_test!(async fn lossless_native_json_survives_checkpoint_s
     assert!(snapshot.execution_state.payloads.iter().any(|entry|entry.ref_key==external.ref_key && serde_json::to_string(&entry.payload).unwrap()==serde_json::to_string(&payload).unwrap()));
     let replay=capture(s,&request).await;
     assert_eq!(serde_json::to_string(&replay.snapshot).unwrap(),serde_json::to_string(&first.snapshot).unwrap());
-    assert!(s.abort_preparing_capsule_cut(&request.owner.tenant_id,first.id).await.unwrap());
+    assert!(async { s.continuity()?.abort_preparing_capsule_cut(&request.owner.tenant_id,first.id).await }.await.unwrap());
     assert_eq!(serde_json::to_string(&s.get_instance(instance.id).await.unwrap().unwrap().context).unwrap(),serde_json::to_string(&instance.context).unwrap());
 });
 
@@ -2451,7 +2628,7 @@ orch8_storage::backend_test!(async fn pending_reported_worker_failure_blocks_cap
         action: orch8_types::worker::WorkerTaskResolutionAction::FailTaskOnly,
     }).await.unwrap());
     storage.delete_worker_task(task.id).await.unwrap();
-    assert!(matches!(storage.capture_capsule_cut(&request).await.unwrap(),CapsuleCutCapture::Refused(CapsuleCutRefusal::UnsafeBoundary)));
+    assert!(matches!(async { storage.continuity()?.capture_capsule_cut(&request).await }.await.unwrap(),CapsuleCutCapture::Refused(CapsuleCutRefusal::UnsafeBoundary)));
     let error = match &b.raw {
         orch8_storage::testing::backends::RawPool::Sqlite(pool) => sqlx::query("INSERT INTO capsule_source_cuts(source_instance_id,state) VALUES(?1,'captured')")
             .bind(task.instance_id.to_string()).execute(pool).await.unwrap_err(),

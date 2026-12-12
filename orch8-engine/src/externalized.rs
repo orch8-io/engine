@@ -38,7 +38,14 @@ pub async fn resolve_context_markers(
     });
     let mut fetched = std::collections::HashMap::with_capacity(references.len());
     for (key, versioned) in references {
-        if let Some(value) = storage.get_externalized_state(instance_id, &key).await? {
+        if let Some(value) = async {
+            storage
+                .resources()?
+                .get_externalized_state(instance_id, &key)
+                .await
+        }
+        .await?
+        {
             fetched.insert(key, prepare_fetched_context_payload(value, versioned));
         }
     }

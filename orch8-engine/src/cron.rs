@@ -205,13 +205,16 @@ async fn apply_overlap_policy(
                     created_at: now,
                     delivered_at: None,
                 };
-                if let Err(e) = storage.enqueue_signal_if_active(&signal).await {
-                    warn!(
-                        cron_id = %schedule.id,
-                        instance_id = %instance_id,
-                        error = %e,
-                        "cancel_previous: failed to signal-cancel still-active run"
-                    );
+                match storage.enqueue_signal_if_active(&signal).await {
+                    Ok(()) => crate::scheduler_wake::notify_borrowed(storage),
+                    Err(e) => {
+                        warn!(
+                            cron_id = %schedule.id,
+                            instance_id = %instance_id,
+                            error = %e,
+                            "cancel_previous: failed to signal-cancel still-active run"
+                        );
+                    }
                 }
             }
             info!(
@@ -280,6 +283,7 @@ async fn trigger_cron_schedule(
 
     match storage.create_instance(&instance).await {
         Ok(()) => {
+            crate::scheduler_wake::notify_borrowed(storage);
             info!(
                 cron_id = %schedule.id,
                 instance_id = %instance.id,

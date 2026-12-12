@@ -1,3 +1,6 @@
+mod terminal;
+pub(crate) use terminal::{on_terminal, wake_parent_run};
+
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
@@ -113,11 +116,11 @@ pub async fn transition_claimed_instance_with_webhook(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn transition_instance_inner(
     storage: &dyn StorageBackend,
     instance_id: InstanceId,
-    _tenant_id: Option<&TenantId>,
+    tenant_id: Option<&TenantId>,
     claim_token: Option<DateTime<Utc>>,
     from: InstanceState,
     to: InstanceState,
@@ -141,16 +144,100 @@ async fn transition_instance_inner(
         });
     }
 
-    let updated = storage
-        .commit_lifecycle_transition(orch8_storage::LifecycleTransition {
-            instance_id,
-            claim_token,
-            from,
-            to,
-            next_fire_at,
-            webhooks: outbox_entries,
-        })
+    let snapshot = storage.get_instance(instance_id).await?.ok_or_else(|| {
+        orch8_types::error::StorageError::NotFound {
+            entity: "instance",
+            id: instance_id.to_string(),
+        }
+    })?;
+    if tenant_id.is_some_and(|tenant| tenant != &snapshot.tenant_id) {
+        return Err(orch8_types::error::StorageError::NotFound {
+            entity: "instance",
+            id: instance_id.to_string(),
+        }
+        .into());
+    }
+    // Permanent retirement authorizes only halting this physical row. Native
+    // forward-authority predicates deliberately hide it from InstanceTx.
+    let retired_halt = to == InstanceState::Paused
+        && async {
+            storage
+                .continuity()?
+                .is_physical_instance_retired(instance_id)
+                .await
+        }
         .await?;
+    // Cancelling a relay controls its proxy row; native workflow effects stay
+    // forbidden, and terminal delivery recognizes the proxy and skips hooks.
+    let relay_cancel = to == InstanceState::Cancelled
+        && orch8_storage::delegation_publication::is_proxy_instance(storage, instance_id).await?;
+    let updated = if relay_resume || relay_cancel || retired_halt {
+        storage
+            .commit_lifecycle_transition(orch8_storage::LifecycleTransition {
+                instance_id,
+                claim_token,
+                from,
+                to,
+                next_fire_at,
+                webhooks: outbox_entries,
+            })
+            .await?
+    } else {
+        use orch8_types::instance_tx::{
+            InstanceChange, InstanceEventKind, InstanceTx, TxExpectation,
+        };
+        let mut changes = vec![InstanceChange::State {
+            state: to,
+            next_fire_at,
+        }];
+        if to == InstanceState::Waiting {
+            let sequence = storage
+                .get_sequence(snapshot.sequence_id)
+                .await?
+                .ok_or_else(|| orch8_types::error::StorageError::NotFound {
+                    entity: "sequence",
+                    id: snapshot.sequence_id.to_string(),
+                })?;
+            changes.push(InstanceChange::Deadlines(
+                crate::scheduler::deadlines::registrations_for(storage, &snapshot, &sequence)
+                    .await?,
+            ));
+        }
+        changes.push(InstanceChange::Audit(AuditLogEntry {
+            id: uuid::Uuid::now_v7(),
+            instance_id,
+            tenant_id: snapshot.tenant_id.clone(),
+            event_type: "state_transition".into(),
+            from_state: Some(from.to_string()),
+            to_state: Some(to.to_string()),
+            block_id: None,
+            details: serde_json::Value::Null,
+            created_at: Utc::now(),
+        }));
+        if !outbox_entries.is_empty() {
+            changes.push(InstanceChange::Webhooks(outbox_entries.to_vec()));
+        }
+        match storage
+            .apply_instance_tx(&InstanceTx {
+                instance_id,
+                tenant_id: snapshot.tenant_id,
+                operation_id: uuid::Uuid::now_v7(),
+                expect: TxExpectation::State(from),
+                expected_updated_at: Some(snapshot.updated_at),
+                claim_token,
+                changes,
+                events: vec![(
+                    InstanceEventKind::StateChanged,
+                    serde_json::json!({"from":from,"to":to}),
+                )],
+            })
+            .await
+        {
+            Ok(_) => true,
+            Err(orch8_types::error::StorageError::Conflict(_)) => false,
+            Err(error) => return Err(error.into()),
+        }
+    };
     if !updated {
         warn!(
             instance_id = %instance_id,
@@ -172,6 +259,7 @@ async fn transition_instance_inner(
         "instance state transitioned"
     );
 
+    crate::scheduler_wake::notify_borrowed(storage);
     crate::cloud_observability::record_transition(instance_id, to, None);
     Ok(())
 }
@@ -330,7 +418,7 @@ pub async fn audit_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch8_storage::{AdminStore, InstanceStore, WorkerStore};
+    use orch8_storage::{AdminStore, InstanceStore, SequenceStore, WorkerStore};
 
     use chrono::Utc;
     use orch8_types::context::{ExecutionContext, RuntimeContext};
@@ -367,6 +455,20 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    async fn mk_claimed_instance(storage: &orch8_storage::sqlite::SqliteStorage) -> TaskInstance {
+        use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder};
+        let sequence = SequenceBuilder::new("t").build();
+        storage.create_sequence(&sequence).await.unwrap();
+        let instance = InstanceBuilder::for_sequence(&sequence).due_now().build();
+        storage.create_instance(&instance).await.unwrap();
+        storage
+            .claim_due_instances(Utc::now() + chrono::Duration::seconds(1), 1, 0)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
     }
 
     #[test]
@@ -462,18 +564,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transition_instance_rejects_a_foreign_tenant_without_state_or_audit_changes() {
+        let storage = orch8_storage::sqlite::SqliteStorage::in_memory()
+            .await
+            .unwrap();
+        let instance = mk_scheduled_instance();
+        storage.create_instance(&instance).await.unwrap();
+        assert!(
+            transition_instance(
+                &storage,
+                instance.id,
+                Some(&TenantId::unchecked("foreign")),
+                InstanceState::Scheduled,
+                InstanceState::Paused,
+                None
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            storage
+                .get_instance(instance.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            InstanceState::Scheduled
+        );
+        assert!(
+            storage
+                .list_audit_log(instance.id, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn transition_instance_running_to_completed() {
         let storage = orch8_storage::sqlite::SqliteStorage::in_memory()
             .await
             .unwrap();
-        let mut inst = mk_scheduled_instance();
-        inst.state = InstanceState::Running;
-        storage.create_instance(&inst).await.unwrap();
+        let inst = mk_claimed_instance(&storage).await;
 
-        transition_instance(
+        transition_claimed_instance(
             &storage,
             inst.id,
             Some(&inst.tenant_id),
+            inst.claimed_at.unwrap(),
             InstanceState::Running,
             InstanceState::Completed,
             None,
@@ -489,9 +627,7 @@ mod tests {
         let storage = orch8_storage::sqlite::SqliteStorage::in_memory()
             .await
             .unwrap();
-        let mut inst = mk_scheduled_instance();
-        inst.state = InstanceState::Running;
-        storage.create_instance(&inst).await.unwrap();
+        let inst = mk_claimed_instance(&storage).await;
         let config = WebhookConfig {
             urls: vec![
                 "https://hooks.example.com/a".into(),
@@ -508,10 +644,11 @@ mod tests {
             json!({"run_id": "run-1"}),
         );
 
-        transition_instance_with_webhook(
+        transition_claimed_instance_with_webhook(
             &storage,
             inst.id,
             Some(&inst.tenant_id),
+            inst.claimed_at.unwrap(),
             InstanceState::Running,
             InstanceState::Completed,
             None,
@@ -704,15 +841,14 @@ mod tests {
         let storage = orch8_storage::sqlite::SqliteStorage::in_memory()
             .await
             .unwrap();
-        let mut inst = mk_scheduled_instance();
-        inst.state = InstanceState::Running;
-        storage.create_instance(&inst).await.unwrap();
+        let inst = mk_claimed_instance(&storage).await;
 
         let fire = Utc::now() + chrono::Duration::seconds(42);
-        transition_instance(
+        transition_claimed_instance(
             &storage,
             inst.id,
             Some(&inst.tenant_id),
+            inst.claimed_at.unwrap(),
             InstanceState::Running,
             InstanceState::Scheduled,
             Some(fire),

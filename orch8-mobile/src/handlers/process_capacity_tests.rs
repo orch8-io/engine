@@ -92,15 +92,23 @@ async fn scheduler_capacity(tree: bool, straggler: bool) {
                     + chrono::Duration::milliseconds(250)
             )
         );
-        let ledger = backend
-            .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
-            .await
-            .unwrap()
-            .unwrap();
-        let receipts = backend
-            .list_effect_receipts(&instance.tenant_id, ledger.continuity_id, 10)
-            .await
-            .unwrap();
+        let ledger = async {
+            backend
+                .continuity()?
+                .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
+                .await
+        }
+        .await
+        .unwrap()
+        .unwrap();
+        let receipts = async {
+            backend
+                .continuity()?
+                .list_effect_receipts(&instance.tenant_id, ledger.continuity_id, 10)
+                .await
+        }
+        .await
+        .unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].state, EffectState::Prepared);
         assert_eq!(receipts[0].attempt, 0);
@@ -141,15 +149,23 @@ async fn scheduler_capacity(tree: bool, straggler: bool) {
         InstanceState::Completed
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let ledger = backend
-        .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
-        .await
-        .unwrap()
-        .unwrap();
-    let receipts = backend
-        .list_effect_receipts(&instance.tenant_id, ledger.continuity_id, 10)
-        .await
-        .unwrap();
+    let ledger = async {
+        backend
+            .continuity()?
+            .get_continuity_execution_by_instance(&instance.tenant_id, instance.id)
+            .await
+    }
+    .await
+    .unwrap()
+    .unwrap();
+    let receipts = async {
+        backend
+            .continuity()?
+            .list_effect_receipts(&instance.tenant_id, ledger.continuity_id, 10)
+            .await
+    }
+    .await
+    .unwrap();
     assert_eq!(receipts.len(), 1);
     assert_eq!(Some(receipts[0].id), receipt_id);
     assert_eq!(receipts[0].state, EffectState::Committed);
