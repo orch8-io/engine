@@ -597,6 +597,8 @@ async fn parallel_in_process_dispatch_is_bounded_to_two() {
     let (storage, seq, inst) = setup(vec![par]).await;
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(AtomicUsize::new(0));
+    let first_pair = Arc::new(tokio::sync::Barrier::new(2));
     let mut reg = registry();
     reg.register("tracked", {
         let active = Arc::clone(&active);
@@ -604,17 +606,28 @@ async fn parallel_in_process_dispatch_is_bounded_to_two() {
         move |_ctx| {
             let active = Arc::clone(&active);
             let peak = Arc::clone(&peak);
+            let started = Arc::clone(&started);
+            let first_pair = Arc::clone(&first_pair);
             async move {
                 let in_flight = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(in_flight, Ordering::SeqCst);
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                if started.fetch_add(1, Ordering::SeqCst) < 2 {
+                    first_pair.wait().await;
+                } else {
+                    assert_eq!(in_flight, 1, "the third handler must follow the first pair");
+                }
                 active.fetch_sub(1, Ordering::SeqCst);
                 Ok(json!({"completed": true}))
             }
         }
     });
 
-    drive(&storage, &reg, inst.id, &seq).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        drive(&storage, &reg, inst.id, &seq),
+    )
+    .await
+    .expect("the first two handlers must overlap and all three must complete");
 
     assert_eq!(peak.load(Ordering::SeqCst), 2);
     let tree = storage.get_execution_tree(inst.id).await.unwrap();
