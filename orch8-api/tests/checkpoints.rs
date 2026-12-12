@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // The same checkpoint fixtures exercise all write authorization outcomes.
 async fn authenticated_checkpoint_writes_require_the_observed_ownership_epoch() {
     const ROOT: &str = "checkpoint-test-root-key";
     const TENANT: &str = "checkpoint-owner";

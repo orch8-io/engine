@@ -216,7 +216,7 @@ async fn exercise_conditional_rate_budget_changes(backend: &TestBackend) {
         let response: Value = response.json().await.unwrap();
         assert_eq!(response["error"]["code"], "rate_budget_not_applied");
     };
-    let initial = json!({"capacity":10,"refill_per_sec":0.30000000000000004});
+    let initial = json!({"capacity":10,"refill_per_sec":0.300_000_000_000_000_04});
     let reduced = json!({"capacity":5,"refill_per_sec":2});
     let another = json!({"capacity":20,"refill_per_sec":3});
     let create = json!({"operation":"create","settings":initial});

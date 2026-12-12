@@ -8,6 +8,7 @@ use reqwest::StatusCode;
 use serde_json::Value;
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // The full inspection and revoke scenario uses the same issued key.
 async fn root_can_inspect_and_revoke_an_old_key_only_in_its_selected_tenant() {
     const ROOT: &str = "api-key-lookup-test-root";
     let storage = Arc::new(SqliteStorage::in_memory().await.unwrap());
@@ -138,6 +139,7 @@ async fn root_can_inspect_and_revoke_an_old_key_only_in_its_selected_tenant() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // The inventory and denied reads share the same key fixtures.
 async fn key_inventory_reaches_older_keys_with_root_only_redacted_pages() {
     const ROOT: &str = "api-key-inventory-test-root";
     let contract = orch8_api::client_contract::validate_contract().unwrap();
