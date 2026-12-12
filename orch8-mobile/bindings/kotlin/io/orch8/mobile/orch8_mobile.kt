@@ -100,7 +100,15 @@ internal open class ForeignBytes : Structure() {
     class ByValue : ForeignBytes(), Structure.ByValue
 }
 
-// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+// Converter for `&[u8]` / `[ByRef] bytes` AND `&mut [u8]` / `[ByMutRef] bytes`
+// arguments.
+//
+// Both take the identical zero-copy path: a direct `ByteBuffer`'s native
+// address is handed to Rust as a borrow for the duration of the (synchronous)
+// call. For `&mut [u8]` arguments Rust may WRITE through this pointer, and the
+// writes land directly in the caller's `ByteBuffer` — there is no read-only
+// direct-buffer distinction at the JNA layer, so callers that pass a buffer
+// they expect to stay unmodified must not use a `&mut [u8]` function.
 //
 // Only `lower` is valid — zero-copy byte buffers only flow foreign -> Rust,
 // and only in argument position. `lift`, `read`, `write`, and
@@ -110,6 +118,7 @@ internal open class ForeignBytes : Structure() {
 //
 // The provided `ByteBuffer` MUST be direct — only direct buffers have a
 // stable native address that JNA can expose via `getDirectBufferPointer`.
+// Rust borrows [position, limit); position and limit are not changed.
 // The returned `ForeignBytes.ByValue` is only valid for the duration of
 // the FFI call; the Rust side treats it as a borrow.
 internal object FfiConverterByRefBytes : FfiConverter<java.nio.ByteBuffer, ForeignBytes.ByValue> {
@@ -120,7 +129,8 @@ internal object FfiConverterByRefBytes : FfiConverter<java.nio.ByteBuffer, Forei
         fb.len = remaining
         // Zero-length direct buffers: skip getDirectBufferPointer (platform-variable behavior)
         // and pass null. The Rust side treats (null, 0) as &[].
-        fb.data = if (remaining == 0) null else com.sun.jna.Native.getDirectBufferPointer(value)
+        // getDirectBufferPointer ignores position(), so offset the pointer by it.
+        fb.data = if (remaining == 0) null else com.sun.jna.Native.getDirectBufferPointer(value)?.share(value.position().toLong())
         return fb
     }
 
@@ -262,23 +272,71 @@ interface UniffiRustCallStatusErrorHandler<E> {
     fun lift(error_buf: RustBuffer.ByValue): E;
 }
 
+/**
+ * Reusable native memory for the `RustCallStatus` out-parameter of Kotlin -> Rust calls.
+ *
+ * Every FFI function that can fail takes a pointer to a `RustCallStatus`, which Rust writes to
+ * only when the call fails. Passing a `UniffiRustCallStatus` JNA `Structure` for it means
+ * allocating the Structure (and its nested `RustBuffer` and native `Memory`) on every call, and
+ * JNA copying it to and from native memory by reflection before and after the call. That costs
+ * far more than the call itself. Instead, FFI functions take the status as a plain `Pointer` to
+ * this buffer, and a `Structure` is only built when Rust reports an error.
+ *
+ * Rust expects the caller to have set the status to success before the call, and leaves it alone
+ * when the call succeeds. One buffer per thread is enough, even when a call re-enters Rust from a
+ * callback interface on the same thread, as long as whoever reads a failure also resets the
+ * buffer (`takeFailure`). The buffer is then all zeros at every moment except between Rust
+ * writing a failure and the caller reading it, so an inner call's failure can't become the
+ * result of the call it's nested in, and a successful call reads the zeros Rust left untouched.
+ *
+ * Thread safety: each thread has its own buffer (a `ThreadLocal`), and Rust only writes to the
+ * status during the call, on the calling thread, so a buffer is never shared between threads.
+ *
+ * @suppress
+ */
+internal object UniffiRustCallStatusBuffer {
+    private val size: Int = UniffiRustCallStatus().size()
+
+    // Not `ThreadLocal.withInitial`, which needs Android API level 26.
+    private val buffer = object : ThreadLocal<com.sun.jna.Memory>() {
+        override fun initialValue() = com.sun.jna.Memory(size.toLong()).also { it.clear() }
+    }
+
+    // get() is nullable on some platforms (Android) and not on others (JDK).
+    // `!!` ensures it works in both environments.
+    // `get()` never returns a null value since we implement `initialValue()`.
+    fun get(): Pointer = buffer.get()!!
+
+    /** Copy a failed call's status out for the error handlers and reset the buffer to success. */
+    fun takeFailure(buffer: Pointer): UniffiRustCallStatus {
+        val status = UniffiRustCallStatus()
+        status.pointer.write(0, buffer.getByteArray(0, size), 0, size)
+        status.read()
+        buffer.setByte(0, UNIFFI_CALL_SUCCESS)
+        return status
+    }
+}
+
 // Helpers for calling Rust
 // In practice we usually need to be synchronized to call this safely, so it doesn't
 // synchronize itself
 
 // Call a rust function that returns a Result<>.  Pass in the Error class companion that corresponds to the Err
-private inline fun <U, E: kotlin.Exception> uniffiRustCallWithError(errorHandler: UniffiRustCallStatusErrorHandler<E>, callback: (UniffiRustCallStatus) -> U): U {
-    var status = UniffiRustCallStatus()
+//
+// `callback` receives a pointer to the `RustCallStatus` to pass to the FFI function.
+private inline fun <U, E: kotlin.Exception> uniffiRustCallWithError(errorHandler: UniffiRustCallStatusErrorHandler<E>, callback: (Pointer) -> U): U {
+    val status = UniffiRustCallStatusBuffer.get()
     val return_value = callback(status)
-    uniffiCheckCallStatus(errorHandler, status)
+    // `code` is the first field, a single byte.
+    if (status.getByte(0) != UNIFFI_CALL_SUCCESS) {
+        uniffiHandleCallError(errorHandler, UniffiRustCallStatusBuffer.takeFailure(status))
+    }
     return return_value
 }
 
-// Check UniffiRustCallStatus and throw an error if the call wasn't successful
-private fun<E: kotlin.Exception> uniffiCheckCallStatus(errorHandler: UniffiRustCallStatusErrorHandler<E>, status: UniffiRustCallStatus) {
-    if (status.isSuccess()) {
-        return
-    } else if (status.isError()) {
+// Throw the exception for a failed call's UniffiRustCallStatus
+private fun<E: kotlin.Exception> uniffiHandleCallError(errorHandler: UniffiRustCallStatusErrorHandler<E>, status: UniffiRustCallStatus): Nothing {
+    if (status.isError()) {
         throw errorHandler.lift(status.error_buf)
     } else if (status.isPanic()) {
         // when the rust code sees a panic, it tries to construct a rustbuffer
@@ -290,7 +348,7 @@ private fun<E: kotlin.Exception> uniffiCheckCallStatus(errorHandler: UniffiRustC
             throw InternalException("Rust panic")
         }
     } else {
-        throw InternalException("Unknown rust call status: $status.code")
+        throw InternalException("Unknown rust call status: ${status.code}")
     }
 }
 
@@ -307,7 +365,7 @@ object UniffiNullRustCallStatusErrorHandler: UniffiRustCallStatusErrorHandler<In
 }
 
 // Call a rust function that returns a plain value
-private inline fun <U> uniffiRustCall(callback: (UniffiRustCallStatus) -> U): U {
+private inline fun <U> uniffiRustCall(callback: (Pointer) -> U): U {
     return uniffiRustCallWithError(UniffiNullRustCallStatusErrorHandler, callback)
 }
 
@@ -318,7 +376,7 @@ internal inline fun<T> uniffiTraitInterfaceCall(
 ) {
     try {
         writeReturn(makeCall())
-    } catch(e: kotlin.Exception) {
+    } catch(e: kotlin.Throwable) {
         val err = try { e.stackTraceToString() } catch(_: Throwable) { "" }
         callStatus.code = UNIFFI_CALL_UNEXPECTED_ERROR
         callStatus.error_buf = FfiConverterString.lower(err)
@@ -333,7 +391,7 @@ internal inline fun<T, reified E: Throwable> uniffiTraitInterfaceCallWithError(
 ) {
     try {
         writeReturn(makeCall())
-    } catch(e: kotlin.Exception) {
+    } catch(e: kotlin.Throwable) {
         if (e is E) {
             callStatus.code = UNIFFI_CALL_ERROR
             callStatus.error_buf = lowerError(e)
@@ -997,6 +1055,7 @@ internal object UniffiLib {
 
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "orch8_mobile"))
+        uniffiEnsureInitialized()
         uniffiCallbackInterfaceCapsuleSigner.register(this)
         uniffiCallbackInterfaceEngineListener.register(this)
         uniffiCallbackInterfaceMobileCatalogStepHandler.register(this)
@@ -1006,229 +1065,229 @@ internal object UniffiLib {
     }
 
     internal fun ensureInitialized() = Unit
-    external fun uniffi_orch8_mobile_fn_clone_mobileengine(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_clone_mobileengine(`handle`: Long,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_free_mobileengine(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_free_mobileengine(`handle`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_constructor_mobileengine_new(`dbPath`: RustBuffer.ByValue,`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_constructor_mobileengine_new(`dbPath`: RustBuffer.ByValue,`config`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_activate_continuity_capsule(`ptr`: Long,`capsuleId`: RustBuffer.ByValue,`destinationRuntimeId`: RustBuffer.ByValue,`destinationInstanceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_activate_continuity_capsule(`ptr`: Long,`capsuleId`: RustBuffer.ByValue,`destinationRuntimeId`: RustBuffer.ByValue,`destinationInstanceId`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_active_instances(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_active_instances(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_begin_token_provider_installation(`ptr`: Long,`provider`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_begin_token_provider_installation(`ptr`: Long,`provider`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_cancel_instance(`ptr`: Long,`instanceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_cancel_instance(`ptr`: Long,`instanceId`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_cancel_token_provider_installation(`ptr`: Long,`installationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_cancel_token_provider_installation(`ptr`: Long,`installationId`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Byte
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_complete_step(`ptr`: Long,`instanceId`: RustBuffer.ByValue,`stepName`: RustBuffer.ByValue,`output`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_complete_step(`ptr`: Long,`instanceId`: RustBuffer.ByValue,`stepName`: RustBuffer.ByValue,`output`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_complete_token_provider_installation(`ptr`: Long,`installationId`: RustBuffer.ByValue,`token`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_complete_token_provider_installation(`ptr`: Long,`installationId`: RustBuffer.ByValue,`token`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Byte
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_delegate(`ptr`: Long,`request`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_delegate(`ptr`: Long,`request`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_delegation_stats(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_delegation_stats(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_delegation_status(`ptr`: Long,`delegationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_delegation_status(`ptr`: Long,`delegationId`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_enable_builtin(`ptr`: Long,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_enable_builtin(`ptr`: Long,`name`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_export_continuity_capsule(`ptr`: Long,`instanceId`: RustBuffer.ByValue,`destinationRuntimeId`: RustBuffer.ByValue,`payloadKeyBase64`: RustBuffer.ByValue,`expiresInSeconds`: Int,`signer`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_export_continuity_capsule(`ptr`: Long,`instanceId`: RustBuffer.ByValue,`destinationRuntimeId`: RustBuffer.ByValue,`payloadKeyBase64`: RustBuffer.ByValue,`expiresInSeconds`: Int,`signer`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_flush_telemetry(`ptr`: Long,`endpointUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_flush_telemetry(`ptr`: Long,`endpointUrl`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_get_instance(`ptr`: Long,`instanceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_get_instance(`ptr`: Long,`instanceId`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_import_continuity_capsule(`ptr`: Long,`capsuleJson`: RustBuffer.ByValue,`payloadBase64`: RustBuffer.ByValue,`payloadKeyBase64`: RustBuffer.ByValue,`destinationRuntimeId`: RustBuffer.ByValue,`destinationInstanceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_import_continuity_capsule(`ptr`: Long,`capsuleJson`: RustBuffer.ByValue,`payloadBase64`: RustBuffer.ByValue,`payloadKeyBase64`: RustBuffer.ByValue,`destinationRuntimeId`: RustBuffer.ByValue,`destinationInstanceId`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_install_bundled_catalog(`ptr`: Long,`packageJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_install_bundled_catalog(`ptr`: Long,`packageJson`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Int
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_install_bundled_catalog_with_result(`ptr`: Long,`packageJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_install_bundled_catalog_with_result(`ptr`: Long,`packageJson`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_list_delegations(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_list_delegations(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_load_sequence_from_json(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_load_sequence_from_json(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_load_sequences_from_url(`ptr`: Long,`url`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_load_sequences_from_url(`ptr`: Long,`url`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Int
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_loaded_sequences(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_loaded_sequences(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_node_runtime_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_node_runtime_id(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_on_push_received(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_on_push_received(`ptr`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_on_push_wake(`ptr`: Long,`envelopeJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_on_push_wake(`ptr`: Long,`envelopeJson`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Byte
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_pause(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_pause(`ptr`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_register_handler(`ptr`: Long,`name`: RustBuffer.ByValue,`handler`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_register_handler(`ptr`: Long,`name`: RustBuffer.ByValue,`handler`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_register_node(`ptr`: Long,`capabilities`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_register_node(`ptr`: Long,`capabilities`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_report_power_state(`ptr`: Long,`state`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_report_power_state(`ptr`: Long,`state`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_resume(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_resume(`ptr`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_run_until_idle(`ptr`: Long,`maxTicks`: Int,`timeBudgetMs`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_run_until_idle(`ptr`: Long,`maxTicks`: Int,`timeBudgetMs`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_run_worker_window(`ptr`: Long,`timeBudgetMs`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_run_worker_window(`ptr`: Long,`timeBudgetMs`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_set_device_context(`ptr`: Long,`ctx`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_set_device_context(`ptr`: Long,`ctx`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_set_listener(`ptr`: Long,`listener`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_set_listener(`ptr`: Long,`listener`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_set_token_provider(`ptr`: Long,`provider`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_set_token_provider(`ptr`: Long,`provider`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_shutdown(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_shutdown(`ptr`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_start(`ptr`: Long,`sequenceName`: RustBuffer.ByValue,`input`: RustBuffer.ByValue,`dedupKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_start(`ptr`: Long,`sequenceName`: RustBuffer.ByValue,`input`: RustBuffer.ByValue,`dedupKey`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_start_delegation(`ptr`: Long,`options`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_start_delegation(`ptr`: Long,`options`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_start_worker(`ptr`: Long,`options`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_start_worker(`ptr`: Long,`options`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_stop_delegation(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_stop_delegation(`ptr`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_stop_worker(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_stop_worker(`ptr`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_sync(`ptr`: Long,`manifestUrl`: RustBuffer.ByValue,`tokenProvider`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_sync(`ptr`: Long,`manifestUrl`: RustBuffer.ByValue,`tokenProvider`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_tick_once(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_tick_once(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_unregister_node(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_unregister_node(`ptr`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_update_node_status(`ptr`: Long,`connectivity`: RustBuffer.ByValue,`batteryPercent`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_update_node_status(`ptr`: Long,`connectivity`: RustBuffer.ByValue,`batteryPercent`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_worker_stats(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_worker_stats(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileengine_open_account(`ptr`: Long,`identity`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileengine_open_account(`ptr`: Long,`identity`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_clone_capsulesigner(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_clone_capsulesigner(`handle`: Long,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_free_capsulesigner(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_free_capsulesigner(`handle`: Long,uniffi_out_err: Pointer,
     ): Unit
     external fun uniffi_orch8_mobile_fn_init_callback_vtable_capsulesigner(`vtable`: UniffiVTableCallbackInterfaceCapsuleSigner,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_capsulesigner_key_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_capsulesigner_key_id(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_capsulesigner_public_key_base64(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_capsulesigner_public_key_base64(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_capsulesigner_sign_manifest_sha256(`ptr`: Long,`digest`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_capsulesigner_sign_manifest_sha256(`ptr`: Long,`digest`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_clone_tokenprovider(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_clone_tokenprovider(`handle`: Long,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_free_tokenprovider(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_free_tokenprovider(`handle`: Long,uniffi_out_err: Pointer,
     ): Unit
     external fun uniffi_orch8_mobile_fn_init_callback_vtable_tokenprovider(`vtable`: UniffiVTableCallbackInterfaceTokenProvider,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_tokenprovider_current_token(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_tokenprovider_current_token(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_tokenprovider_refresh_token(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_tokenprovider_refresh_token(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_clone_enginelistener(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_clone_enginelistener(`handle`: Long,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_free_enginelistener(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_free_enginelistener(`handle`: Long,uniffi_out_err: Pointer,
     ): Unit
     external fun uniffi_orch8_mobile_fn_init_callback_vtable_enginelistener(`vtable`: UniffiVTableCallbackInterfaceEngineListener,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_enginelistener_on_instance_completed(`ptr`: Long,`instanceId`: RustBuffer.ByValue,`output`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_enginelistener_on_instance_completed(`ptr`: Long,`instanceId`: RustBuffer.ByValue,`output`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_enginelistener_on_instance_failed(`ptr`: Long,`instanceId`: RustBuffer.ByValue,`error`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_enginelistener_on_instance_failed(`ptr`: Long,`instanceId`: RustBuffer.ByValue,`error`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_enginelistener_on_step_pending(`ptr`: Long,`instanceId`: RustBuffer.ByValue,`stepName`: RustBuffer.ByValue,`handler`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_enginelistener_on_step_pending(`ptr`: Long,`instanceId`: RustBuffer.ByValue,`stepName`: RustBuffer.ByValue,`handler`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_clone_stephandler(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_clone_stephandler(`handle`: Long,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_free_stephandler(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_free_stephandler(`handle`: Long,uniffi_out_err: Pointer,
     ): Unit
     external fun uniffi_orch8_mobile_fn_init_callback_vtable_stephandler(`vtable`: UniffiVTableCallbackInterfaceStepHandler,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_stephandler_execute(`ptr`: Long,`stepName`: RustBuffer.ByValue,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_stephandler_execute(`ptr`: Long,`stepName`: RustBuffer.ByValue,`input`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_clone_mobilecataloghistorycursor(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_clone_mobilecataloghistorycursor(`handle`: Long,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_free_mobilecataloghistorycursor(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_free_mobilecataloghistorycursor(`handle`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_clone_mobilecatalogstephandler(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_clone_mobilecatalogstephandler(`handle`: Long,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_free_mobilecatalogstephandler(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_free_mobilecatalogstephandler(`handle`: Long,uniffi_out_err: Pointer,
     ): Unit
     external fun uniffi_orch8_mobile_fn_init_callback_vtable_mobilecatalogstephandler(`vtable`: UniffiVTableCallbackInterfaceMobileCatalogStepHandler,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalogstephandler_execute(`ptr`: Long,`context`: RustBuffer.ByValue,`stepName`: RustBuffer.ByValue,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalogstephandler_execute(`ptr`: Long,`context`: RustBuffer.ByValue,`stepName`: RustBuffer.ByValue,`input`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_clone_mobileaccount(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_clone_mobileaccount(`handle`: Long,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_free_mobileaccount(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_free_mobileaccount(`handle`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileaccount_account_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileaccount_account_id(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobileaccount_close_view(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileaccount_close_view(`ptr`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileaccount_open_catalog(`ptr`: Long,`configuration`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileaccount_open_catalog(`ptr`: Long,`configuration`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_method_mobileaccount_retire(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileaccount_retire(`ptr`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobileaccount_session_epoch(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobileaccount_session_epoch(`ptr`: Long,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_clone_mobilecatalog(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_clone_mobilecatalog(`handle`: Long,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_free_mobilecatalog(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_free_mobilecatalog(`handle`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_account_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_account_id(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_catalog_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_catalog_id(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_close_view(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_close_view(`ptr`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_history(`ptr`: Long,`cursor`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_history(`ptr`: Long,`cursor`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_prepare_run(`ptr`: Long,`request`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_prepare_run(`ptr`: Long,`request`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_register_handler(`ptr`: Long,`name`: RustBuffer.ByValue,`handler`: Long,`timeoutMs`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_register_handler(`ptr`: Long,`name`: RustBuffer.ByValue,`handler`: Long,`timeoutMs`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_run(`ptr`: Long,`instanceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_run(`ptr`: Long,`instanceId`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_session_epoch(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_session_epoch(`ptr`: Long,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_sync(`ptr`: Long,`tokenProvider`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalog_sync(`ptr`: Long,`tokenProvider`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_clone_mobilecatalogrun(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_clone_mobilecatalogrun(`handle`: Long,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_free_mobilecatalogrun(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_free_mobilecatalogrun(`handle`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_account_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_account_id(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_archive_after_acknowledgement(`ptr`: Long,`acknowledgement`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_archive_after_acknowledgement(`ptr`: Long,`acknowledgement`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_cancel(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_cancel(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_catalog_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_catalog_id(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_close_view(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_close_view(`ptr`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_complete_step(`ptr`: Long,`expectedUpdatedAt`: RustBuffer.ByValue,`stepName`: RustBuffer.ByValue,`outputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_complete_step(`ptr`: Long,`expectedUpdatedAt`: RustBuffer.ByValue,`stepName`: RustBuffer.ByValue,`outputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Byte
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_forget_cancelled_request(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_forget_cancelled_request(`ptr`: Long,uniffi_out_err: Pointer,
     ): Byte
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_instance_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_instance_id(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_session_epoch(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_session_epoch(`ptr`: Long,uniffi_out_err: Pointer,
     ): Long
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_snapshot(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_snapshot(`ptr`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_start(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_method_mobilecatalogrun_start(`ptr`: Long,uniffi_out_err: Pointer,
     ): Unit
-    external fun uniffi_orch8_mobile_fn_func_mobile_callback_contract_v2(uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_orch8_mobile_fn_func_mobile_callback_contract_v2(uniffi_out_err: Pointer,
     ): Int
-    external fun ffi_orch8_mobile_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rustbuffer_alloc(`size`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun ffi_orch8_mobile_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
-    external fun ffi_orch8_mobile_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): Unit
-    external fun ffi_orch8_mobile_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
     external fun ffi_orch8_mobile_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1236,7 +1295,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_orch8_mobile_rust_future_free_u8(`handle`: Long,
     ): Unit
-    external fun ffi_orch8_mobile_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rust_future_complete_u8(`handle`: Long,uniffi_out_err: Pointer,
     ): Int
     external fun ffi_orch8_mobile_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1244,7 +1303,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_orch8_mobile_rust_future_free_i8(`handle`: Long,
     ): Unit
-    external fun ffi_orch8_mobile_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rust_future_complete_i8(`handle`: Long,uniffi_out_err: Pointer,
     ): Byte
     external fun ffi_orch8_mobile_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1252,7 +1311,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_orch8_mobile_rust_future_free_u16(`handle`: Long,
     ): Unit
-    external fun ffi_orch8_mobile_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rust_future_complete_u16(`handle`: Long,uniffi_out_err: Pointer,
     ): Int
     external fun ffi_orch8_mobile_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1260,7 +1319,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_orch8_mobile_rust_future_free_i16(`handle`: Long,
     ): Unit
-    external fun ffi_orch8_mobile_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rust_future_complete_i16(`handle`: Long,uniffi_out_err: Pointer,
     ): Short
     external fun ffi_orch8_mobile_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1268,7 +1327,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_orch8_mobile_rust_future_free_u32(`handle`: Long,
     ): Unit
-    external fun ffi_orch8_mobile_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rust_future_complete_u32(`handle`: Long,uniffi_out_err: Pointer,
     ): Int
     external fun ffi_orch8_mobile_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1276,7 +1335,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_orch8_mobile_rust_future_free_i32(`handle`: Long,
     ): Unit
-    external fun ffi_orch8_mobile_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rust_future_complete_i32(`handle`: Long,uniffi_out_err: Pointer,
     ): Int
     external fun ffi_orch8_mobile_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1284,7 +1343,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_orch8_mobile_rust_future_free_u64(`handle`: Long,
     ): Unit
-    external fun ffi_orch8_mobile_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rust_future_complete_u64(`handle`: Long,uniffi_out_err: Pointer,
     ): Long
     external fun ffi_orch8_mobile_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1292,7 +1351,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_orch8_mobile_rust_future_free_i64(`handle`: Long,
     ): Unit
-    external fun ffi_orch8_mobile_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rust_future_complete_i64(`handle`: Long,uniffi_out_err: Pointer,
     ): Long
     external fun ffi_orch8_mobile_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1300,7 +1359,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_orch8_mobile_rust_future_free_f32(`handle`: Long,
     ): Unit
-    external fun ffi_orch8_mobile_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rust_future_complete_f32(`handle`: Long,uniffi_out_err: Pointer,
     ): Float
     external fun ffi_orch8_mobile_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1308,7 +1367,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_orch8_mobile_rust_future_free_f64(`handle`: Long,
     ): Unit
-    external fun ffi_orch8_mobile_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rust_future_complete_f64(`handle`: Long,uniffi_out_err: Pointer,
     ): Double
     external fun ffi_orch8_mobile_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1316,7 +1375,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_orch8_mobile_rust_future_free_rust_buffer(`handle`: Long,
     ): Unit
-    external fun ffi_orch8_mobile_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
     external fun ffi_orch8_mobile_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1324,7 +1383,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_orch8_mobile_rust_future_free_void(`handle`: Long,
     ): Unit
-    external fun ffi_orch8_mobile_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_orch8_mobile_rust_future_complete_void(`handle`: Long,uniffi_out_err: Pointer,
     ): Unit
 
 
@@ -1332,7 +1391,7 @@ internal object UniffiLib {
 
 private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
     // Get the bindings contract version from our ComponentInterface
-    val bindings_contract_version = 30
+    val bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     val scaffolding_contract_version = lib.ffi_orch8_mobile_uniffi_contract_version()
     if (bindings_contract_version != scaffolding_contract_version) {
@@ -1341,253 +1400,253 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
-    if ((lib.uniffi_orch8_mobile_checksum_func_mobile_callback_contract_v2() and 0xFFFF) != 4123) {
+    if ((lib.uniffi_orch8_mobile_checksum_func_mobile_callback_contract_v2() and 0xFFFF) != 49296) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_activate_continuity_capsule() and 0xFFFF) != 961) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_activate_continuity_capsule() and 0xFFFF) != 19739) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_active_instances() and 0xFFFF) != 27619) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_active_instances() and 0xFFFF) != 12975) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_begin_token_provider_installation() and 0xFFFF) != 58364) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_begin_token_provider_installation() and 0xFFFF) != 44262) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_cancel_instance() and 0xFFFF) != 42878) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_cancel_instance() and 0xFFFF) != 602) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_cancel_token_provider_installation() and 0xFFFF) != 41246) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_cancel_token_provider_installation() and 0xFFFF) != 5304) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_complete_step() and 0xFFFF) != 37083) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_complete_step() and 0xFFFF) != 22092) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_complete_token_provider_installation() and 0xFFFF) != 46407) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_complete_token_provider_installation() and 0xFFFF) != 50843) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_delegate() and 0xFFFF) != 27416) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_delegate() and 0xFFFF) != 59998) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_delegation_stats() and 0xFFFF) != 23865) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_delegation_stats() and 0xFFFF) != 49062) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_delegation_status() and 0xFFFF) != 39993) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_delegation_status() and 0xFFFF) != 64405) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_enable_builtin() and 0xFFFF) != 55786) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_enable_builtin() and 0xFFFF) != 54855) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_export_continuity_capsule() and 0xFFFF) != 28196) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_export_continuity_capsule() and 0xFFFF) != 23207) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_flush_telemetry() and 0xFFFF) != 19645) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_flush_telemetry() and 0xFFFF) != 18004) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_get_instance() and 0xFFFF) != 17633) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_get_instance() and 0xFFFF) != 35179) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_import_continuity_capsule() and 0xFFFF) != 19841) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_import_continuity_capsule() and 0xFFFF) != 33637) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_install_bundled_catalog() and 0xFFFF) != 16051) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_install_bundled_catalog() and 0xFFFF) != 395) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_install_bundled_catalog_with_result() and 0xFFFF) != 12659) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_install_bundled_catalog_with_result() and 0xFFFF) != 53613) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_list_delegations() and 0xFFFF) != 23937) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_list_delegations() and 0xFFFF) != 20317) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_load_sequence_from_json() and 0xFFFF) != 44133) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_load_sequence_from_json() and 0xFFFF) != 18537) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_load_sequences_from_url() and 0xFFFF) != 44585) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_load_sequences_from_url() and 0xFFFF) != 33965) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_loaded_sequences() and 0xFFFF) != 59070) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_loaded_sequences() and 0xFFFF) != 30285) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_node_runtime_id() and 0xFFFF) != 72) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_node_runtime_id() and 0xFFFF) != 42119) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_on_push_received() and 0xFFFF) != 6849) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_on_push_received() and 0xFFFF) != 15229) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_on_push_wake() and 0xFFFF) != 35857) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_on_push_wake() and 0xFFFF) != 19430) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_pause() and 0xFFFF) != 32240) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_pause() and 0xFFFF) != 44898) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_register_handler() and 0xFFFF) != 16855) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_register_handler() and 0xFFFF) != 4157) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_register_node() and 0xFFFF) != 6344) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_register_node() and 0xFFFF) != 18010) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_report_power_state() and 0xFFFF) != 30406) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_report_power_state() and 0xFFFF) != 3306) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_resume() and 0xFFFF) != 52748) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_resume() and 0xFFFF) != 64539) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_run_until_idle() and 0xFFFF) != 59390) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_run_until_idle() and 0xFFFF) != 4779) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_run_worker_window() and 0xFFFF) != 64477) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_run_worker_window() and 0xFFFF) != 58346) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_set_device_context() and 0xFFFF) != 20572) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_set_device_context() and 0xFFFF) != 35062) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_set_listener() and 0xFFFF) != 6834) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_set_listener() and 0xFFFF) != 3727) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_set_token_provider() and 0xFFFF) != 808) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_set_token_provider() and 0xFFFF) != 35021) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_shutdown() and 0xFFFF) != 38962) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_shutdown() and 0xFFFF) != 9707) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_start() and 0xFFFF) != 15754) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_start() and 0xFFFF) != 41586) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_start_delegation() and 0xFFFF) != 65279) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_start_delegation() and 0xFFFF) != 10751) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_start_worker() and 0xFFFF) != 51564) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_start_worker() and 0xFFFF) != 410) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_stop_delegation() and 0xFFFF) != 947) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_stop_delegation() and 0xFFFF) != 53072) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_stop_worker() and 0xFFFF) != 30469) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_stop_worker() and 0xFFFF) != 41974) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_sync() and 0xFFFF) != 63648) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_sync() and 0xFFFF) != 26328) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_tick_once() and 0xFFFF) != 40919) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_tick_once() and 0xFFFF) != 31056) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_unregister_node() and 0xFFFF) != 24105) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_unregister_node() and 0xFFFF) != 16556) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_update_node_status() and 0xFFFF) != 43143) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_update_node_status() and 0xFFFF) != 47279) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_worker_stats() and 0xFFFF) != 54173) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_worker_stats() and 0xFFFF) != 19940) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_open_account() and 0xFFFF) != 44476) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_open_account() and 0xFFFF) != 51414) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_capsulesigner_key_id() and 0xFFFF) != 14959) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_capsulesigner_key_id() and 0xFFFF) != 25165) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_capsulesigner_public_key_base64() and 0xFFFF) != 19094) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_capsulesigner_public_key_base64() and 0xFFFF) != 25899) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_capsulesigner_sign_manifest_sha256() and 0xFFFF) != 12400) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_capsulesigner_sign_manifest_sha256() and 0xFFFF) != 48202) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_tokenprovider_current_token() and 0xFFFF) != 2726) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_tokenprovider_current_token() and 0xFFFF) != 40021) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_tokenprovider_refresh_token() and 0xFFFF) != 20427) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_tokenprovider_refresh_token() and 0xFFFF) != 49050) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_enginelistener_on_instance_completed() and 0xFFFF) != 8200) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_enginelistener_on_instance_completed() and 0xFFFF) != 63433) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_enginelistener_on_instance_failed() and 0xFFFF) != 20475) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_enginelistener_on_instance_failed() and 0xFFFF) != 8633) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_enginelistener_on_step_pending() and 0xFFFF) != 53831) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_enginelistener_on_step_pending() and 0xFFFF) != 25122) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_stephandler_execute() and 0xFFFF) != 17601) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_stephandler_execute() and 0xFFFF) != 2638) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogstephandler_execute() and 0xFFFF) != 39433) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogstephandler_execute() and 0xFFFF) != 23965) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileaccount_account_id() and 0xFFFF) != 20870) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileaccount_account_id() and 0xFFFF) != 24078) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileaccount_close_view() and 0xFFFF) != 55620) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileaccount_close_view() and 0xFFFF) != 3323) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileaccount_open_catalog() and 0xFFFF) != 49710) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileaccount_open_catalog() and 0xFFFF) != 23386) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileaccount_retire() and 0xFFFF) != 12695) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileaccount_retire() and 0xFFFF) != 46892) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileaccount_session_epoch() and 0xFFFF) != 1888) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileaccount_session_epoch() and 0xFFFF) != 31191) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_account_id() and 0xFFFF) != 18928) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_account_id() and 0xFFFF) != 11527) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_catalog_id() and 0xFFFF) != 34151) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_catalog_id() and 0xFFFF) != 38958) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_close_view() and 0xFFFF) != 20986) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_close_view() and 0xFFFF) != 65508) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_history() and 0xFFFF) != 58153) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_history() and 0xFFFF) != 46861) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_prepare_run() and 0xFFFF) != 4260) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_prepare_run() and 0xFFFF) != 32470) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_register_handler() and 0xFFFF) != 4286) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_register_handler() and 0xFFFF) != 43357) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_run() and 0xFFFF) != 11884) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_run() and 0xFFFF) != 26739) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_session_epoch() and 0xFFFF) != 12775) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_session_epoch() and 0xFFFF) != 1411) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_sync() and 0xFFFF) != 64677) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalog_sync() and 0xFFFF) != 49592) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_account_id() and 0xFFFF) != 12243) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_account_id() and 0xFFFF) != 58633) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_archive_after_acknowledgement() and 0xFFFF) != 44965) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_archive_after_acknowledgement() and 0xFFFF) != 26344) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_cancel() and 0xFFFF) != 20162) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_cancel() and 0xFFFF) != 18215) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_catalog_id() and 0xFFFF) != 9197) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_catalog_id() and 0xFFFF) != 25801) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_close_view() and 0xFFFF) != 22144) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_close_view() and 0xFFFF) != 22584) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_complete_step() and 0xFFFF) != 48670) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_complete_step() and 0xFFFF) != 20664) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_forget_cancelled_request() and 0xFFFF) != 25481) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_forget_cancelled_request() and 0xFFFF) != 39933) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_instance_id() and 0xFFFF) != 62611) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_instance_id() and 0xFFFF) != 46185) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_session_epoch() and 0xFFFF) != 53800) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_session_epoch() and 0xFFFF) != 52178) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_snapshot() and 0xFFFF) != 44233) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_snapshot() and 0xFFFF) != 15068) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_start() and 0xFFFF) != 16895) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobilecatalogrun_start() and 0xFFFF) != 9836) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_constructor_mobileengine_new() and 0xFFFF) != 21007) {
+    if ((lib.uniffi_orch8_mobile_checksum_constructor_mobileengine_new() and 0xFFFF) != 9598) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -2190,7 +2249,12 @@ open class CapsuleSignerImpl: Disposable, AutoCloseable, CapsuleSigner
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_orch8_mobile_fn_clone_capsulesigner(handle, status)
+            UniffiLib.uniffi_orch8_mobile_fn_clone_capsulesigner(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -2579,7 +2643,12 @@ open class EngineListenerImpl: Disposable, AutoCloseable, EngineListener
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_orch8_mobile_fn_clone_enginelistener(handle, status)
+            UniffiLib.uniffi_orch8_mobile_fn_clone_enginelistener(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -2967,7 +3036,12 @@ open class MobileAccount: Disposable, AutoCloseable, MobileAccountInterface
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_orch8_mobile_fn_clone_mobileaccount(handle, status)
+            UniffiLib.uniffi_orch8_mobile_fn_clone_mobileaccount(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -3317,7 +3391,12 @@ open class MobileCatalog: Disposable, AutoCloseable, MobileCatalogInterface
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_orch8_mobile_fn_clone_mobilecatalog(handle, status)
+            UniffiLib.uniffi_orch8_mobile_fn_clone_mobilecatalog(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -3710,7 +3789,12 @@ open class MobileCatalogHistoryCursor: Disposable, AutoCloseable, MobileCatalogH
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_orch8_mobile_fn_clone_mobilecataloghistorycursor(handle, status)
+            UniffiLib.uniffi_orch8_mobile_fn_clone_mobilecataloghistorycursor(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -3999,7 +4083,12 @@ open class MobileCatalogRun: Disposable, AutoCloseable, MobileCatalogRunInterfac
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_orch8_mobile_fn_clone_mobilecatalogrun(handle, status)
+            UniffiLib.uniffi_orch8_mobile_fn_clone_mobilecatalogrun(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -4419,7 +4508,12 @@ open class MobileCatalogStepHandlerImpl: Disposable, AutoCloseable, MobileCatalo
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_orch8_mobile_fn_clone_mobilecatalogstephandler(handle, status)
+            UniffiLib.uniffi_orch8_mobile_fn_clone_mobilecatalogstephandler(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -5083,7 +5177,12 @@ open class MobileEngine: Disposable, AutoCloseable, MobileEngineInterface
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_orch8_mobile_fn_clone_mobileengine(handle, status)
+            UniffiLib.uniffi_orch8_mobile_fn_clone_mobileengine(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -6214,7 +6313,12 @@ open class StepHandlerImpl: Disposable, AutoCloseable, StepHandler
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_orch8_mobile_fn_clone_stephandler(handle, status)
+            UniffiLib.uniffi_orch8_mobile_fn_clone_stephandler(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -6551,7 +6655,12 @@ open class TokenProviderImpl: Disposable, AutoCloseable, TokenProvider
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_orch8_mobile_fn_clone_tokenprovider(handle, status)
+            UniffiLib.uniffi_orch8_mobile_fn_clone_tokenprovider(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
