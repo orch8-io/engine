@@ -15,6 +15,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Jobs that install system packages pin Ubuntu 24.04. The Ubuntu 26.04
+  # runner image can fail apt-get update on its bundled Microsoft repository.
   node-native-musl:
     uses: ./.github/workflows/node-native-musl.yml
     permissions:
@@ -22,7 +24,7 @@ jobs:
 
   msrv:
     name: MSRV (1.97)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       SQLX_OFFLINE: true
@@ -65,7 +67,7 @@ jobs:
 
   check:
     name: Check & Lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # A cold workspace/native build plus Clippy, docs and all three lockfile
     # audits exceeded 20 minutes on hosted runners (run 39724677904).
     timeout-minutes: 30
@@ -164,7 +166,7 @@ jobs:
 
   test:
     name: Unit Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Cold run 40794849657 spent 35 minutes building before the full suite;
     # tests were still progressing without assertion failures at the 70m cutoff.
     timeout-minutes: 100
@@ -261,7 +263,7 @@ jobs:
 
   previews:
     name: Preview Parity
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
       SQLX_OFFLINE: true
@@ -346,7 +348,7 @@ jobs:
 
   runtime-smoke:
     name: Local Runtime Examples
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
       SQLX_OFFLINE: true
@@ -383,7 +385,7 @@ jobs:
 
   benchmark-smoke:
     name: Benchmark Smoke
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
       SQLX_OFFLINE: true
@@ -494,7 +496,7 @@ jobs:
 
   e2e:
     name: E2E Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     services:
       postgres:
@@ -626,7 +628,7 @@ jobs:
   # sqlite backend executes workflows end to end.
   sqlite-smoke:
     name: SQLite Smoke
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs: [check]
     steps:
@@ -721,7 +723,7 @@ jobs:
   # localhost:8080 with mobile sync enabled. Boots one on SQLite and runs it.
   mobile-sync-smoke:
     name: Mobile Sync Smoke
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs: [check]
     steps:
