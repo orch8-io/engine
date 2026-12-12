@@ -101,6 +101,69 @@ mod tests {
     }
 
     #[test]
+    fn weekend_skip_keeps_local_time_across_dst_change() {
+        // Sat 2026-10-31 10:00 New York (EDT). US clocks go back on Sun 2026-11-01,
+        // so the next business day at 10:00 local is Mon 2026-11-02 10:00 EST = 15:00 UTC.
+        let sat = chrono::NaiveDate::from_ymd_opt(2026, 10, 31)
+            .unwrap()
+            .and_hms_opt(14, 0, 0)
+            .unwrap()
+            .and_utc();
+        let delay = DelaySpec {
+            duration: StdDuration::from_secs(0),
+            business_days_only: true,
+            jitter: None,
+            holidays: vec![],
+            fire_at_local: None,
+            timezone: None,
+        };
+        let result = calculate_next_fire_at(sat, &delay, "America/New_York", None);
+        let expected = chrono::NaiveDate::from_ymd_opt(2026, 11, 2)
+            .unwrap()
+            .and_hms_opt(15, 0, 0)
+            .unwrap()
+            .and_utc();
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn skipped_local_date_cannot_schedule_on_a_weekend() {
+        // Samoa skipped Friday 2011-12-30. A Thursday holiday should
+        // move the local 12:00 deadline to Monday, January 2.
+        let from = "2011-12-29T22:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let delay = DelaySpec {
+            duration: StdDuration::ZERO,
+            business_days_only: true,
+            jitter: None,
+            holidays: vec!["2011-12-29".to_owned()],
+            fire_at_local: None,
+            timezone: None,
+        };
+        let expected = "2012-01-01T22:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(
+            calculate_next_fire_at(from, &delay, "Pacific/Apia", None),
+            expected
+        );
+    }
+
+    #[test]
+    fn long_holiday_calendar_keeps_the_bounded_deadline() {
+        let from = "2024-01-08T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let delay = DelaySpec {
+            duration: StdDuration::ZERO,
+            business_days_only: true,
+            jitter: None,
+            holidays: (0..45)
+                .map(|days| (from + Duration::days(days)).date_naive().to_string())
+                .collect(),
+            fire_at_local: None,
+            timezone: None,
+        };
+        let expected = "2024-02-12T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(calculate_next_fire_at(from, &delay, "UTC", None), expected);
+    }
+
+    #[test]
     fn sunday_skips_to_monday() {
         // 2024-01-07 is a Sunday
         let sun = chrono::NaiveDate::from_ymd_opt(2024, 1, 7)

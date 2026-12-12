@@ -1,5 +1,8 @@
 //! Pure calendar arithmetic for durable scheduling and dry runs.
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Timelike, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike, Days, Duration, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike, Utc,
+    Weekday,
+};
 use orch8_types::sequence::DelaySpec;
 
 /// Turn a resolved ASL wait parameter into an absolute scheduler deadline.
@@ -154,22 +157,41 @@ fn skip_non_business_days(
         tracing::warn!(timezone = %timezone, "invalid timezone, falling back to UTC");
         chrono_tz::UTC
     });
-    let mut current = dt;
+    let offset = dt.with_timezone(&tz).offset().fix();
+    let Some(local) = dt.naive_utc().checked_add_offset(offset) else {
+        return dt;
+    };
+    let mut date = local.date();
+    let resolve = |date: NaiveDate| {
+        let candidate = date.and_time(local.time());
+        tz.from_local_datetime(&candidate)
+            .earliest()
+            .or_else(|| chrono_tz::GapInfo::new(&candidate, &tz).and_then(|gap| gap.end))
+    };
 
-    // Advance past weekends and holidays (max 30 days to avoid infinite loop).
+    // Advance in local calendar days so the target keeps its wall-clock time
+    // across offset changes. Bound the search over long holiday calendars.
     for _ in 0..30 {
-        let local = current.with_timezone(&tz);
-        let weekday = local.weekday();
-        let local_date = local.date_naive();
-
-        if weekday == Weekday::Sat {
-            current = add_duration_clamped(current, std::time::Duration::from_secs(172_800));
-        } else if weekday == Weekday::Sun || holidays.contains(&local_date) {
-            current = add_duration_clamped(current, std::time::Duration::from_secs(86_400));
-        } else {
-            break;
-        }
+        let days = match date.weekday() {
+            Weekday::Sat => 2,
+            Weekday::Sun => 1,
+            _ if holidays.contains(&date) => 1,
+            _ if date == local.date() => return dt,
+            _ => {
+                if let Some(valid) = resolve(date).filter(|valid| valid.date_naive() == date) {
+                    return valid.with_timezone(&Utc);
+                }
+                // An offset change can skip the rest of a day. Check the
+                // next date against the business calendar before scheduling.
+                1
+            }
+        };
+        let Some(next) = date.checked_add_days(Days::new(days)) else {
+            return DateTime::<Utc>::MAX_UTC;
+        };
+        date = next;
     }
 
-    current
+    // Preserve the finite deadline reached after the bounded search.
+    resolve(date).map_or(DateTime::<Utc>::MAX_UTC, |valid| valid.with_timezone(&Utc))
 }
