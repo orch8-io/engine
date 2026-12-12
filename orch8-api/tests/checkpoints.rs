@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use orch8_api::test_harness::{TestServerOptions, spawn_test_server, spawn_test_server_with};
-use orch8_storage::{CheckpointStore, ContinuityStore, sqlite::SqliteStorage};
+use orch8_storage::{ContinuityStore, ResourceStore, sqlite::SqliteStorage};
 use orch8_types::{
     continuity::{ContinuityExecution, ContinuityId, ExecutionEpoch, OwnershipState, RuntimeId},
     ids::{InstanceId, TenantId},
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // The same checkpoint fixtures exercise all write authorization outcomes.
 async fn authenticated_checkpoint_writes_require_the_observed_ownership_epoch() {
     const ROOT: &str = "checkpoint-test-root-key";
     const TENANT: &str = "checkpoint-owner";

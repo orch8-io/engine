@@ -111,6 +111,7 @@ async fn redeliver_unknown_id_returns_404() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // One scenario exercises the same parked row across reads and discard.
 async fn exact_outbox_reads_find_old_parked_rows_and_guard_discard() {
     use orch8_api::test_harness::spawn_test_server_on;
     use orch8_storage::{AdminStore, sqlite::SqliteStorage};

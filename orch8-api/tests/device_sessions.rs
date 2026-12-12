@@ -249,6 +249,7 @@ async fn mobile_routes_flag_operator_keys_but_not_scoped_credentials() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // The older live session is checked against both tenant scopes and the list.
 async fn exact_runtime_read_reaches_old_live_registrations_and_keeps_tenant_scope() {
     use orch8_types::continuity::RuntimeKind;
     use orch8_types::ids::TenantId;
