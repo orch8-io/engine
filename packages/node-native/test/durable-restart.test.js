@@ -67,7 +67,7 @@ test('transactional batch keeps positions and idempotency after reopen', withDir
   }
 }))
 
-test('observer deadline returns while a single durable attempt is still running', { timeout: 6000 }, withDir(async (dir) => {
+test('observer deadline returns while a single durable attempt is still running', { timeout: 30000 }, withDir(async (dir) => {
   const engine = await Engine.open(join(dir, 'observer.db'))
   let calls = 0
   let entered
@@ -83,13 +83,14 @@ test('observer deadline returns while a single durable attempt is still running'
     })
     await engine.deploy({ name: 'observed', blocks: [{ type: 'step', id: 'one', handler: 'host' }] })
     const id = await engine.start('observed')
-    const observed = engine.run(id, { observerTimeoutMs: 500 })
-    await Promise.all([
-      started,
-      assert.rejects(observed, /run observer deadline elapsed/),
-    ])
+    await assert.rejects(engine.run(id, { observerTimeoutMs: 0 }), /run observer deadline elapsed/)
+    assert.equal(calls, 0)
+    const driving = engine.run(id, { timeoutMs: 20000 })
+    await Promise.race([started, driving.then(() => assert.fail('run ended before host entry'))])
+    await assert.rejects(engine.run(id, { observerTimeoutMs: 500 }), /run observer deadline elapsed/)
+    assert.equal((await engine.get(id)).state, 'running')
     release()
-    const finished = await engine.run(id, { timeoutMs: 5000 })
+    const finished = await driving
     assert.deepEqual(finished.outputs.one, { value: 42 })
     assert.equal(calls, 1)
   } finally {

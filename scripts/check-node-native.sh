@@ -14,3 +14,11 @@ tar -xzf "$work/dist/"*.tgz -C "$work/runtime"
 test -s "$work/runtime/package/index.d.ts"
 cp -R "$root/packages/node-native/test" "$work/runtime/package/test"
 node --test "$work/runtime/package/test/"*.test.js
+
+# Repeat only the load-sensitive admission paths on the very same packed addon.
+for ((attempt=2; attempt<=${ORCH8_NATIVE_STRESS_RUNS:-1}; attempt++)); do
+  echo "Packed runtime stress pass $attempt"
+  node --test --test-name-pattern='observer deadline returns|physical promise capacity' \
+    "$work/runtime/package/test/durable-restart.test.js" \
+    "$work/runtime/package/test/physical-capacity.test.js"
+done
