@@ -105,11 +105,25 @@ backend_test!(async fn terminal_webhook_enqueue_and_ack_commit_once(b) {
 });
 
 backend_test!(async fn pending_terminal_policies_retain_native_rows_and_artifacts_until_acknowledged(b) {
-    let seq=SequenceBuilder::new("terminal-gc-retention").build();b.storage.create_sequence(&seq).await.unwrap();let instance=InstanceBuilder::for_sequence(&seq).state(InstanceState::Waiting).build();b.storage.create_instance(&instance).await.unwrap();b.storage.conditional_update_instance_state(instance.id,InstanceState::Waiting,InstanceState::Cancelled,None).await.unwrap();let cutoff=Utc::now()+chrono::Duration::hours(1);
+    let seq=SequenceBuilder::new("terminal-gc-retention").build();b.storage.create_sequence(&seq).await.unwrap();let instance=InstanceBuilder::for_sequence(&seq).state(InstanceState::Waiting).build();b.storage.create_instance(&instance).await.unwrap();
+    let output = orch8_types::output::BlockOutput {
+        id: uuid::Uuid::now_v7(), instance_id: instance.id, block_id: orch8_types::ids::BlockId::new("step"),
+        output: serde_json::json!({"example":"evidence"}), output_ref: None, output_size: 22, attempt: 0, created_at: Utc::now(),
+    };
+    b.storage.save_block_output(&output).await.unwrap();
+    b.storage.conditional_update_instance_state(instance.id,InstanceState::Waiting,InstanceState::Cancelled,None).await.unwrap();let cutoff=Utc::now()+chrono::Duration::hours(1);
     assert!(!async { b.storage.resources()?.list_artifact_gc_candidates(cutoff,100).await }.await.unwrap().contains(&instance.id));assert!(!async { b.storage.resources()?.list_instance_gc_candidates(cutoff,100).await }.await.unwrap().contains(&instance.id));assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[instance.id]).await }.await.unwrap(),0);assert!(b.storage.delete_sequence(seq.id).await.is_err());
+    assert_eq!(b.raw.count("terminal_snapshot_outputs", "instance_id", &instance.id.to_string()).await, 1);
     let now=Utc::now();let leased=b.storage.claim_terminal_intents(now,now+chrono::Duration::minutes(5),64).await.unwrap();assert!(!leased.is_empty());assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[instance.id]).await }.await.unwrap(),0,"leased policy still requires its source row");
     for claim in leased {assert!(b.storage.settle_terminal_intent(&claim,false,None).await.unwrap());}orch8_storage::testing::fixtures::acknowledge_terminal_policies(b.storage.as_ref()).await;
     assert!(async { b.storage.resources()?.list_artifact_gc_candidates(cutoff,100).await }.await.unwrap().contains(&instance.id));assert!(async { b.storage.resources()?.list_instance_gc_candidates(cutoff,100).await }.await.unwrap().contains(&instance.id));assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[instance.id]).await }.await.unwrap(),1);assert!(b.storage.get_instance(instance.id).await.unwrap().is_none());
+    let key = instance.id.to_string();
+    for table in ["terminal_intents", "terminal_snapshots", "terminal_snapshot_outputs", "instance_events", "instance_tx_receipts"] {
+        assert_eq!(b.raw.count(table, "instance_id", &key).await, 0, "{table}");
+    }
+    assert_eq!(b.raw.count("retired_instance_ids", "instance_id", &key).await, 1);
+    assert!(b.storage.create_instance(&instance).await.is_err());
+
 });
 
 backend_test!(async fn terminal_payload_evidence_survives_live_rewrite_and_deletion(b) {
@@ -474,3 +488,15 @@ async fn restore_version_99_terminal_capture(path: &str) {
     tx.commit().await.unwrap();
     raw.close().await.unwrap();
 }
+
+backend_test!(async fn ambiguous_terminal_work_survives_retention(b) {
+    let seq = SequenceBuilder::new("ambiguous-retention").build();
+    b.storage.create_sequence(&seq).await.unwrap();
+    let instance = InstanceBuilder::for_sequence(&seq).state(InstanceState::Waiting).build();
+    b.storage.create_instance(&instance).await.unwrap();
+    b.storage.conditional_update_instance_state(instance.id, InstanceState::Waiting, InstanceState::Completed,None).await.unwrap();
+    let key = instance.id.to_string();
+    b.raw.set_text("terminal_intents","status","instance_id",&key,"ambiguous").await;
+    assert_eq!(b.storage.resources().unwrap().purge_terminal_instances(&[instance.id]).await.unwrap(),0);
+    assert_eq!(b.raw.count("terminal_snapshots","instance_id",&key).await,1);
+});

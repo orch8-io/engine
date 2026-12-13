@@ -654,7 +654,8 @@ pub(super) async fn list_artifact_gc_candidates(
            AND updated_at < $1 \
            AND (metadata->>'_artifacts_gced') IS NULL \
            AND NOT EXISTS (SELECT 1 FROM worker_accepted_outcomes accepted WHERE accepted.tenant_id=task_instances.tenant_id AND accepted.instance_id=task_instances.id AND NOT EXISTS(SELECT 1 FROM worker_outcome_integrations applied WHERE applied.task_id=accepted.task_id)) \
-           AND NOT EXISTS (SELECT 1 FROM terminal_intents ti WHERE ti.tenant_id=task_instances.tenant_id AND ti.instance_id=task_instances.id AND ti.status IN ('pending','claimed')) \
+           AND NOT EXISTS (SELECT 1 FROM terminal_intents ti WHERE ti.tenant_id=task_instances.tenant_id AND ti.instance_id=task_instances.id AND ti.status <> 'done') \
+           AND NOT EXISTS (SELECT 1 FROM terminal_dispatches td WHERE td.tenant_id=task_instances.tenant_id AND td.instance_id=task_instances.id AND td.status <> 'done') \
            AND NOT EXISTS (SELECT 1 FROM worker_report_intents r WHERE r.tenant_id=task_instances.tenant_id AND NOT r.acked AND (r.instance_id=task_instances.id OR r.continuity_id IN (SELECT ce.continuity_id FROM continuity_executions ce WHERE ce.tenant_id=task_instances.tenant_id AND ce.record->>'current_instance_id'=task_instances.id::text))) \
            AND NOT EXISTS (SELECT 1 FROM capsule_source_cuts cut WHERE cut.tenant_id=task_instances.tenant_id AND cut.source_instance_id=task_instances.id AND cut.state IN ('captured','sealed')) \
            AND NOT EXISTS (SELECT 1 FROM continuity_executions ce JOIN capsule_source_cuts cut ON cut.tenant_id=ce.tenant_id AND cut.continuity_id=ce.continuity_id WHERE ce.tenant_id=task_instances.tenant_id AND ce.record->>'current_instance_id'=task_instances.id::text AND cut.state IN ('captured','sealed')) \
@@ -695,7 +696,8 @@ pub(super) async fn list_instance_gc_candidates(
                SELECT 1 FROM task_instances c \
                WHERE c.parent_instance_id = t.id) \
            AND NOT EXISTS (SELECT 1 FROM worker_accepted_outcomes accepted WHERE accepted.tenant_id=t.tenant_id AND accepted.instance_id=t.id AND NOT EXISTS(SELECT 1 FROM worker_outcome_integrations applied WHERE applied.task_id=accepted.task_id)) \
-           AND NOT EXISTS (SELECT 1 FROM terminal_intents ti WHERE ti.tenant_id=t.tenant_id AND ti.instance_id=t.id AND ti.status IN ('pending','claimed')) \
+           AND NOT EXISTS (SELECT 1 FROM terminal_intents ti WHERE ti.tenant_id=t.tenant_id AND ti.instance_id=t.id AND ti.status <> 'done') \
+           AND NOT EXISTS (SELECT 1 FROM terminal_dispatches td WHERE td.tenant_id=t.tenant_id AND td.instance_id=t.id AND td.status <> 'done') \
            AND NOT EXISTS (SELECT 1 FROM worker_report_intents r WHERE r.tenant_id=t.tenant_id AND NOT r.acked AND (r.instance_id=t.id OR r.continuity_id IN (SELECT ce.continuity_id FROM continuity_executions ce WHERE ce.tenant_id=t.tenant_id AND ce.record->>'current_instance_id'=t.id::text))) \
            AND NOT EXISTS (SELECT 1 FROM capsule_source_cuts cut WHERE cut.tenant_id=t.tenant_id AND cut.source_instance_id=t.id AND cut.state IN ('captured','sealed')) \
            AND NOT EXISTS (SELECT 1 FROM continuity_executions ce JOIN capsule_source_cuts cut ON cut.tenant_id=ce.tenant_id AND cut.continuity_id=ce.continuity_id WHERE ce.tenant_id=t.tenant_id AND ce.record->>'current_instance_id' = t.id::text AND cut.state IN ('captured','sealed')) \
@@ -788,7 +790,8 @@ async fn lock_gc_effects_and_filter_candidates(
     let rows: Vec<(uuid::Uuid, String)> = sqlx::query_as(
         "SELECT t.id, t.tenant_id FROM task_instances t WHERE t.id = ANY($1) \
            AND NOT EXISTS (SELECT 1 FROM worker_accepted_outcomes accepted WHERE accepted.tenant_id=t.tenant_id AND accepted.instance_id=t.id AND NOT EXISTS(SELECT 1 FROM worker_outcome_integrations applied WHERE applied.task_id=accepted.task_id)) \
-           AND NOT EXISTS (SELECT 1 FROM terminal_intents ti WHERE ti.tenant_id=t.tenant_id AND ti.instance_id=t.id AND ti.status IN ('pending','claimed')) \
+           AND NOT EXISTS (SELECT 1 FROM terminal_intents ti WHERE ti.tenant_id=t.tenant_id AND ti.instance_id=t.id AND ti.status <> 'done') \
+           AND NOT EXISTS (SELECT 1 FROM terminal_dispatches td WHERE td.tenant_id=t.tenant_id AND td.instance_id=t.id AND td.status <> 'done') \
            AND NOT EXISTS (SELECT 1 FROM worker_report_intents r WHERE r.tenant_id=t.tenant_id AND NOT r.acked AND (r.instance_id=t.id OR r.continuity_id IN (SELECT ce.continuity_id FROM continuity_executions ce WHERE ce.tenant_id=t.tenant_id AND ce.record->>'current_instance_id'=t.id::text))) \
            AND NOT EXISTS (SELECT 1 FROM capsule_source_cuts cut WHERE cut.tenant_id=t.tenant_id AND cut.source_instance_id=t.id AND cut.state IN ('captured','sealed')) \
            AND NOT EXISTS (SELECT 1 FROM continuity_executions ce JOIN capsule_source_cuts cut ON cut.tenant_id=ce.tenant_id AND cut.continuity_id=ce.continuity_id WHERE ce.tenant_id=t.tenant_id AND ce.record->>'current_instance_id' = t.id::text AND cut.state IN ('captured','sealed')) \
@@ -820,7 +823,8 @@ pub(super) async fn lock_gc_native_candidates(
     let candidates: Vec<(uuid::Uuid, String)> = sqlx::query_as(
         "SELECT t.id,t.tenant_id FROM task_instances t WHERE t.id=ANY($1) \
          AND t.state IN ('completed','failed','cancelled') \
-         AND NOT EXISTS(SELECT 1 FROM terminal_intents ti WHERE ti.tenant_id=t.tenant_id AND ti.instance_id=t.id AND ti.status IN ('pending','claimed')) \
+         AND NOT EXISTS(SELECT 1 FROM terminal_intents ti WHERE ti.tenant_id=t.tenant_id AND ti.instance_id=t.id AND ti.status <> 'done') \
+         AND NOT EXISTS(SELECT 1 FROM terminal_dispatches td WHERE td.tenant_id=t.tenant_id AND td.instance_id=t.id AND td.status <> 'done') \
          AND NOT EXISTS(SELECT 1 FROM task_instances p WHERE p.id=t.parent_instance_id \
              AND p.state NOT IN ('completed','failed','cancelled')) \
          ORDER BY t.tenant_id,t.id",
@@ -847,7 +851,8 @@ pub(super) async fn lock_gc_native_candidates(
     let rows: Vec<(uuid::Uuid, String)> = sqlx::query_as(
         "SELECT t.id,t.tenant_id FROM task_instances t WHERE t.id=ANY($1) \
          AND t.state IN ('completed','failed','cancelled') \
-         AND NOT EXISTS(SELECT 1 FROM terminal_intents ti WHERE ti.tenant_id=t.tenant_id AND ti.instance_id=t.id AND ti.status IN ('pending','claimed')) \
+         AND NOT EXISTS(SELECT 1 FROM terminal_intents ti WHERE ti.tenant_id=t.tenant_id AND ti.instance_id=t.id AND ti.status <> 'done') \
+         AND NOT EXISTS(SELECT 1 FROM terminal_dispatches td WHERE td.tenant_id=t.tenant_id AND td.instance_id=t.id AND td.status <> 'done') \
          AND NOT EXISTS(SELECT 1 FROM task_instances p WHERE p.id=t.parent_instance_id \
              AND p.state NOT IN ('completed','failed','cancelled')) \
          ORDER BY t.tenant_id,t.id FOR UPDATE OF t SKIP LOCKED",

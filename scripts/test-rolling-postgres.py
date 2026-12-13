@@ -66,7 +66,7 @@ def ports():
 
 
 @contextlib.contextmanager
-def server(binary, workdir, database_url, *, label, migrate, startup_error=None, stale_secs=8):
+def server(binary, workdir, database_url, *, label, migrate, startup_error=None, stale_secs=8, invalid_rotation=False):
     http_port, grpc_port = ports()
     config = workdir / f"{label}.toml"
     config.write_text(
@@ -84,6 +84,8 @@ def server(binary, workdir, database_url, *, label, migrate, startup_error=None,
         ORCH8_WORKER_REAPER_TICK_SECS="1",
         ORCH8_WORKER_REAPER_STALE_SECS=str(stale_secs),
     )
+    if invalid_rotation:
+        environment.update(ORCH8_ENCRYPTION_KEY="11" * 32, ORCH8_OLD_ENCRYPTION_KEY="invalid")
     log = workdir / f"{label}.log"
     with log.open("w") as output:
         process = subprocess.Popen(
@@ -218,6 +220,24 @@ def qualify(previous, candidate, workdir, database_url):
                 expected=(200, 204))
         eventually("previous worker completion after DDL",
                    lambda: instance(old, held_run)["state"] == "completed")
+
+    # Exercise a rejected boot *after* drain, when activation would otherwise
+    # succeed. Close the inspection connection between boots.
+    def activation_state():
+        return subprocess.check_output([
+            "psql", database_url, "-XAt", "-v", "ON_ERROR_STOP=1", "-c",
+            "SELECT active FROM engine_release_activation WHERE singleton; "
+            "SELECT status, count(*) FROM terminal_intents GROUP BY status ORDER BY status",
+        ], text=True).splitlines()
+
+    before = activation_state()
+    if not before or before[0] != "f":
+        raise RuntimeError("preparation should leave the legacy writer active")
+    with server(candidate, workdir, database_url, label="invalid-rotation", migrate=False,
+                invalid_rotation=True, startup_error="Invalid old encryption key"):
+        pass
+    if activation_state() != before:
+        raise RuntimeError("rejected startup changed activation or terminal work")
 
     # Schema preparation already committed. This verifies activation on the
     # prepared database without silently retrying its migrations.

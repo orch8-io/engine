@@ -275,3 +275,42 @@ async fn concurrent_activation_does_not_quarantine_intents_created_after_cutover
     );
     fixture.drop_database().await;
 }
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_activation_checks_full_history_even_when_active() {
+    let Some(pg) = orch8_storage::testing::backends::TestPostgres::fresh().await else {
+        return;
+    };
+    let store = &pg.storage;
+    store.activate_release().await.unwrap();
+    sqlx::query("CREATE TABLE saved_history AS TABLE _sqlx_migrations")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    for sql in [
+        "UPDATE _sqlx_migrations SET checksum='bad' WHERE version=185",
+        "UPDATE _sqlx_migrations SET success=false WHERE version=184",
+        "DELETE FROM _sqlx_migrations WHERE version > 184",
+        "DELETE FROM _sqlx_migrations WHERE version > 180",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.activate_release().await,
+            Err(orch8_types::error::StorageError::Migration(_))
+        ));
+        // Restore the isolated fixture for the next independent corruption.
+        sqlx::query("DELETE FROM _sqlx_migrations")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO _sqlx_migrations SELECT * FROM saved_history")
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+    store.activate_release().await.unwrap();
+}

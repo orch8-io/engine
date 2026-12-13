@@ -889,6 +889,25 @@ impl SqliteStorage {
         }
         sqlx::raw_sql("CREATE TRIGGER IF NOT EXISTS task_instances_mutation_version AFTER UPDATE ON task_instances WHEN NEW.mutation_version = OLD.mutation_version BEGIN UPDATE task_instances SET mutation_version=OLD.mutation_version+1 WHERE id=NEW.id; END;")
             .execute(&mut *retirement).await?;
+        let retention_installed: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schema_versions WHERE version=101)")
+                .fetch_one(&mut *retirement)
+                .await?;
+        if !retention_installed {
+            sqlx::query("INSERT OR IGNORE INTO retired_instance_ids(instance_id)
+                SELECT evidence.instance_id FROM (
+                    SELECT instance_id FROM instance_events
+                    UNION ALL SELECT instance_id FROM instance_tx_receipts
+                    UNION ALL SELECT instance_id FROM terminal_snapshots
+                ) evidence WHERE NOT EXISTS (SELECT 1 FROM task_instances WHERE id=evidence.instance_id)")
+                .execute(&mut *retirement).await?;
+            sqlx::query("INSERT INTO schema_versions(version) VALUES(101)")
+                .execute(&mut *retirement)
+                .await?;
+        }
+        sqlx::raw_sql(include_str!("instance_retention.sql"))
+            .execute(&mut *retirement)
+            .await?;
         sqlx::raw_sql(include_str!("instance_event_bridge.sql"))
             .execute(&mut *retirement)
             .await?;

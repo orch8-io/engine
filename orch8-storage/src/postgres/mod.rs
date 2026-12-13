@@ -159,6 +159,8 @@ pub struct PostgresStorage {
     artifact_store: Option<std::sync::Arc<crate::artifacts::ObjectArtifactStore>>,
 }
 
+static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../migrations");
+
 impl PostgresStorage {
     /// Attach a durable artifact backend (builder-style).
     #[must_use]
@@ -367,7 +369,7 @@ impl PostgresStorage {
         // `run` makes every future that (transitively) awaits this one fail
         // the "`Acquire` is not general enough" Send check — e.g. the axum
         // handlers that build an engine. Same behaviour (lock, apply, unlock).
-        sqlx::migrate!("../migrations")
+        MIGRATIONS
             .run_direct(None, &mut conn, false)
             .await
             .map_err(|e| StorageError::Migration(e.to_string()))?;

@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS instance_awaits (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_instance_awaits_active ON instance_awaits(tenant_id,instance_id,block_id) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS idx_instance_awaits_due ON instance_awaits(deadline_at,instance_id) WHERE status='pending' AND deadline_at IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS retired_instance_ids (instance_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS instance_tx_active (
     instance_id TEXT PRIMARY KEY REFERENCES task_instances(id) ON DELETE CASCADE
 );
@@ -1964,7 +1965,7 @@ CREATE INDEX IF NOT EXISTS idx_capsule_source_cut_instance
 /// Current bundled schema version. Bump when the `SCHEMA` string above is
 /// edited in a non-idempotent way (e.g. adding a new column whose default
 /// matters for code that reads the column).
-pub(super) const SCHEMA_VERSION: i64 = 100;
+pub(super) const SCHEMA_VERSION: i64 = 101;
 
 pub(super) const WASM_RETIREMENT_TRIGGERS: &str = "
 CREATE TRIGGER IF NOT EXISTS guard_sequence_wasm_artifacts

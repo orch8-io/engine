@@ -321,8 +321,9 @@ async fn run() -> anyhow::Result<()> {
     print_startup_banner(&config, insecure_auth, insecure_storage);
 
     // Connect to storage backend.
-    let storage = init_storage(&config).await?;
-    let storage = wrap_encryption(storage, &config, insecure_storage)?;
+    // Validate keys and vault before storage can permanently fence legacy writers.
+    let wrap = prepare_encryption(&config, insecure_storage)?;
+    let storage = wrap(init_storage(&config).await?);
 
     // Wire the step-log sink: in-process handler logs captured by StepLogLayer
     // are persisted here when their `orch8.step` span closes.
@@ -677,7 +678,7 @@ fn build_app_state(
         match orch8_api::ContinuityCrypto::from_master_key(master_key) {
             Ok(crypto) => Some(Arc::new(crypto)),
             Err(error) => {
-                // `wrap_encryption` already validated this key during startup,
+                // `prepare_encryption` already validated this key during startup,
                 // so this is unreachable today — but the two key-resolution
                 // sites are independent; degrade to "continuity disabled"
                 // instead of panicking if they ever diverge.
@@ -1016,7 +1017,7 @@ async fn init_storage(config: &EngineConfig) -> anyhow::Result<Arc<dyn StorageBa
                 .context("Failed to run migrations")?;
             tracing::info!("Migrations applied");
         }
-        pg.activate_release().await.context("Release activation refused: schema180 and a drained old fleet/database-session maintenance window are required")?;
+        pg.activate_release().await.context("Release activation refused: a complete verified migration history and a drained old fleet/database-session maintenance window are required")?;
         if let Some(store) = artifacts {
             pg = pg.with_artifact_store(store);
         }
@@ -1024,18 +1025,18 @@ async fn init_storage(config: &EngineConfig) -> anyhow::Result<Arc<dyn StorageBa
     }
 }
 
-fn wrap_encryption(
-    storage: Arc<dyn StorageBackend>,
+fn prepare_encryption(
     config: &EngineConfig,
     insecure_storage: bool,
-) -> anyhow::Result<Arc<dyn StorageBackend>> {
+) -> anyhow::Result<impl FnOnce(Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> + use<>> {
     let env_key = std::env::var("ORCH8_ENCRYPTION_KEY").unwrap_or_default();
     let key = if config.engine.encryption_key.is_empty() {
         &env_key
     } else {
         config.engine.encryption_key.expose()
     };
-    if key.is_empty() {
+    let vault = federation_wiring::payload_vault_from_env()?;
+    let encryptor = if key.is_empty() {
         // Fail closed: without a key, credentials (API keys, OAuth tokens) and
         // context.data are persisted in PLAINTEXT. A DB dump or replica leak
         // would then expose every secret. Mirror the API-key contract — refuse
@@ -1049,7 +1050,7 @@ fn wrap_encryption(
                  only)."
             );
         }
-        if federation_wiring::payload_vault_from_env()?.is_some() {
+        if vault.is_some() {
             anyhow::bail!(
                 "ORCH8_BYOK_* is configured but encryption at rest is disabled; the BYOK vault \
                  is attached to the encrypting storage layer and requires ORCH8_ENCRYPTION_KEY"
@@ -1059,37 +1060,45 @@ fn wrap_encryption(
             "Running with --insecure-storage (or --insecure): encryption at rest is DISABLED — \
              credentials and context.data are stored in plaintext. Never use this in production."
         );
-        return Ok(storage);
-    }
+        None
+    } else {
+        let mut encryptor = orch8_types::encryption::FieldEncryptor::from_hex_key(key)
+            .context("Invalid encryption key (expected 64 hex chars for AES-256-GCM)")?;
 
-    let mut encryptor = orch8_types::encryption::FieldEncryptor::from_hex_key(key)
-        .context("Invalid encryption key (expected 64 hex chars for AES-256-GCM)")?;
-
-    // Support key rotation: when ORCH8_OLD_ENCRYPTION_KEY is set, the
-    // encryptor will try the old key as a fallback during decryption,
-    // allowing reads of rows encrypted with the previous key.
-    let old_env_key = std::env::var("ORCH8_OLD_ENCRYPTION_KEY").unwrap_or_default();
-    if !old_env_key.is_empty() {
-        encryptor = encryptor
-            .with_old_key(&old_env_key)
-            .context("Invalid old encryption key (expected 64 hex chars for AES-256-GCM)")?;
-        tracing::info!(
-            "Encryption key rotation enabled: new writes use primary key, \
+        // Support key rotation: when ORCH8_OLD_ENCRYPTION_KEY is set, the
+        // encryptor will try the old key as a fallback during decryption,
+        // allowing reads of rows encrypted with the previous key.
+        let old_env_key = std::env::var("ORCH8_OLD_ENCRYPTION_KEY").unwrap_or_default();
+        if !old_env_key.is_empty() {
+            encryptor = encryptor
+                .with_old_key(&old_env_key)
+                .context("Invalid old encryption key (expected 64 hex chars for AES-256-GCM)")?;
+            tracing::info!(
+                "Encryption key rotation enabled: new writes use primary key, \
              old key retained for decryption"
-        );
-    }
+            );
+        }
 
-    if !config.engine.allow_legacy_unbound_encryption {
-        encryptor = encryptor.require_aad();
-        tracing::info!("Strict AAD encryption enabled; legacy enc:v1 context rows are rejected");
-    }
+        if !config.engine.allow_legacy_unbound_encryption {
+            encryptor = encryptor.require_aad();
+            tracing::info!(
+                "Strict AAD encryption enabled; legacy enc:v1 context rows are rejected"
+            );
+        }
 
-    tracing::info!("Encryption at rest enabled for context.data and credentials");
-    let mut encrypting = orch8_storage::encrypting::EncryptingStorage::new(storage, encryptor);
-    if let Some(vault) = federation_wiring::payload_vault_from_env()? {
-        encrypting = encrypting.with_vault(vault);
-    }
-    Ok(Arc::new(encrypting))
+        tracing::info!("Encryption at rest enabled for context.data and credentials");
+        Some(encryptor)
+    };
+    Ok(move |storage| {
+        let Some(encryptor) = encryptor else {
+            return storage;
+        };
+        let mut encrypting = orch8_storage::encrypting::EncryptingStorage::new(storage, encryptor);
+        if let Some(vault) = vault {
+            encrypting = encrypting.with_vault(vault);
+        }
+        Arc::new(encrypting) as Arc<dyn StorageBackend>
+    })
 }
 
 fn init_prometheus() -> anyhow::Result<MetricsState> {
@@ -2861,9 +2870,10 @@ mod tests {
         let config = EngineConfig::default();
         assert!(config.engine.encryption_key.is_empty());
 
-        assert!(wrap_encryption(storage.clone(), &config, true).is_ok());
+        let wrapped = prepare_encryption(&config, true).unwrap()(storage.clone());
+        assert!(Arc::ptr_eq(&storage, &wrapped));
         assert!(
-            wrap_encryption(storage, &config, false).is_err(),
+            prepare_encryption(&config, false).is_err(),
             "without insecure_storage and without an encryption key, startup must fail"
         );
     }

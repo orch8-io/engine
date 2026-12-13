@@ -341,7 +341,20 @@ row shapes change. The release fixture applies this setting to the previous
 server and verifies that a worker can complete an effect under the lease it
 still owns after migration.
 
-For the 0.8.0 cutover, take an offline backup, drain and stop every old Orch8
+With automatic migrations disabled, apply the complete migration set for the
+candidate using SQLx. Startup checks every migration version, checksum and
+success flag even on an activated database. Check both encryption keys and
+vault settings before the maintenance window.
+
+Settled terminal evidence follows `instance_retention_secs`. Purging an
+instance removes frozen data, event history and transaction receipts together.
+Pending, claimed or ambiguous work holds the evidence until reconciliation.
+A permanent UUID tombstone prevents a restored instance from replaying an old
+identity. Restore a consistent backup into an empty database or assign new IDs
+when importing purged runs. The migration leaves previously orphaned records
+for operator review.
+
+For the 0.8.x cutover, take an offline backup, drain and stop every old Orch8
 node, and close its database connections and any unmarked administrative
 sessions before starting the current fleet. The first current server activates
 writer protocol 1. The database then fences writes from the previous binary.

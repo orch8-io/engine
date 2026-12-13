@@ -59,6 +59,26 @@ impl crate::InstanceStore for PostgresStorage {
         let store = self;
 
         let mut tx = store.pool.begin().await?;
+        // Check the entire history even on the already-active fast path.
+        // An external migrator may have stopped after installing the writer floor.
+        sqlx::query("LOCK TABLE _sqlx_migrations IN SHARE MODE")
+            .execute(&mut *tx)
+            .await?;
+        let applied: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(
+            "SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let expected = super::MIGRATIONS
+            .iter()
+            .map(|m| (m.version, true, m.checksum.as_ref()));
+        if !applied
+            .iter()
+            .map(|(v, ok, hash)| (*v, *ok, hash.as_slice()))
+            .eq(expected)
+        {
+            return Err(StorageError::Migration("incomplete or incompatible migration history; apply this release's migrations before activation".into()));
+        }
         let active: Option<(bool, i32)> = sqlx::query_as(
             "SELECT active,min_writer_protocol FROM engine_release_activation WHERE singleton=TRUE",
         )
