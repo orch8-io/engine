@@ -36,8 +36,10 @@ def verify(directory, tag):
     for asset in assets:
         path = directory / asset
         checksum = directory / f"{asset}.sha256"
-        if not path.is_file() or not checksum.is_file():
+        if any(file.is_symlink() or not file.is_file() for file in (path, checksum)):
             raise ValueError(f"expected regular asset and checksum files for {asset}")
+        if not path.stat().st_size:
+            raise ValueError(f"empty release asset: {asset}")
         record = re.fullmatch(r"([0-9a-fA-F]{64}) [ *](.+)", checksum.read_text().strip())
         if record is None or record[2] != asset:
             raise ValueError(f"invalid SHA-256 record for {asset}")

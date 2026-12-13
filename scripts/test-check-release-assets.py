@@ -56,5 +56,61 @@ class CheckReleaseAssets(unittest.TestCase):
             release.verify(self.directory, TAG)
 
 
+    def test_prerelease_names_and_windows_line_endings(self):
+        tag = "v0.8.0-rc.1"
+        expected = {
+            f"orch8-{tag}-x86_64-unknown-linux-gnu.tar.gz",
+            f"orch8-{tag}-aarch64-unknown-linux-gnu.tar.gz",
+            f"orch8-{tag}-x86_64-apple-darwin.tar.gz",
+            f"orch8-{tag}-aarch64-apple-darwin.tar.gz",
+            f"orch8-{tag}-x86_64-pc-windows-msvc.zip",
+            f"orch8-mobile-{tag}.aar",
+            f"Orch8Mobile-{tag}.xcframework.zip",
+            f"orch8-bindings-{tag}.zip",
+            f"Orch8KmpBridge-{tag}.swift",
+            "orch8-engine-native-0.8.0-rc.1-linux-arm64-musl.tar.gz",
+            "orch8-engine-native-0.8.0-rc.1-linux-x64-musl.tar.gz",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in expected:
+                data = name.encode()
+                (root / name).write_bytes(data)
+                line = f"{hashlib.sha256(data).hexdigest()}  {name}\r\n"
+                (root / (name + ".sha256")).write_bytes(line.encode())
+            self.assertEqual(release.verify(root, tag), 11)
+            with self.assertRaisesRegex(ValueError, "missing"):
+                release.verify(root, TAG)
+
+    def test_missing_checksum(self):
+        (self.directory / f"{WINDOWS}.sha256").unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            release.verify(self.directory, TAG)
+
+    def test_extra_checksum_record(self):
+        sidecar = self.directory / f"{WINDOWS}.sha256"
+        sidecar.write_text(sidecar.read_text() * 2)
+        with self.assertRaisesRegex(ValueError, "invalid SHA-256 record"):
+            release.verify(self.directory, TAG)
+
+    def test_empty_asset_with_matching_checksum(self):
+        (self.directory / WINDOWS).write_bytes(b"")
+        digest = hashlib.sha256(b"").hexdigest()
+        (self.directory / f"{WINDOWS}.sha256").write_text(f"{digest}  {WINDOWS}\n")
+        with self.assertRaisesRegex(ValueError, "empty"):
+            release.verify(self.directory, TAG)
+
+    def test_symlinked_asset_or_checksum(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for name in (WINDOWS, f"{WINDOWS}.sha256"):
+                with self.subTest(name=name):
+                    source = self.directory / name
+                    target = source.rename(Path(temp) / name)
+                    source.symlink_to(target)
+                    with self.assertRaisesRegex(ValueError, "regular"):
+                        release.verify(self.directory, TAG)
+                    target.replace(source)
+
+
 if __name__ == "__main__":
     unittest.main()
