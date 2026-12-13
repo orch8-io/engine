@@ -379,6 +379,7 @@ export default function InstanceDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const [instance, setInstance] = useState<TaskInstance | null>(null);
+  const [panelErrors, setPanelErrors] = useState<string[]>([]);
   const [tree, setTree] = useState<ExecutionNode[]>([]);
   const [outputs, setOutputs] = useState<BlockOutput[]>([]);
   const [tasks, setTasks] = useState<WorkerTask[]>([]);
@@ -427,23 +428,27 @@ export default function InstanceDetail() {
     if (!id) return;
     try {
       const inst = await getInstance(id);
-      const [t, o, failed, kids, logsData] = await Promise.all([
+      const [treeResult, outputResult, taskResult, childResult, logResult] = await Promise.allSettled([
         getExecutionTree(id),
-        getInstanceOutputs(id).catch(() => [] as BlockOutput[]),
-        // The tasks endpoint doesn't support filtering by instance_id, so we
-        // fetch a batch of failed tasks for the same tenant and filter client-side.
-        listWorkerTasks({ state: "failed", tenant_id: inst.tenant_id, limit: "200" }).catch(
-          () => [] as WorkerTask[],
-        ),
-        getInstanceChildren(id).catch(() => [] as TaskInstance[]),
-        getInstanceLogs(id).catch(() => [] as StepLog[]),
+        getInstanceOutputs(id),
+        listWorkerTasks({ state: "failed", tenant_id: inst.tenant_id, limit: "200" }),
+        getInstanceChildren(id),
+        getInstanceLogs(id),
       ]);
+      const errors: string[] = [];
+      function rows<T>(label: string, result: PromiseSettledResult<T[]>): T[] {
+        if (result.status === "fulfilled") return result.value;
+        const denied = result.reason instanceof ApiRequestError && [401, 403].includes(result.reason.status);
+        errors.push(denied ? `Access denied for ${label}.` : `Could not load ${label}.`);
+        return [];
+      }
       setInstance(inst);
-      setTree(t);
-      setOutputs(o);
-      setTasks(failed.filter((t2) => t2.instance_id === id));
-      setChildren(kids);
-      setLogs(logsData);
+      setTree(rows("execution tree", treeResult));
+      setOutputs(rows("outputs", outputResult));
+      setTasks(rows("failed tasks", taskResult).filter((task) => task.instance_id === id));
+      setChildren(rows("child executions", childResult));
+      setLogs(rows("step logs", logResult));
+      setPanelErrors(errors);
       setError(null);
       setNotFound(false);
     } catch (e) {
@@ -830,6 +835,12 @@ export default function InstanceDetail() {
       ) : (
         <>
           {error && <div className="notice notice-warn">{error}</div>}
+          {panelErrors.length > 0 && (
+            <div role="alert" className="notice notice-warn">
+              {panelErrors.map((message) => <p key={message}>{message}</p>)}
+              <button type="button" className="underline" onClick={refresh}>Retry execution data</button>
+            </div>
+          )}
           {toast && <div className="notice notice-ok">{toast}</div>}
 
           {(instance?.state === "waiting" || instance?.state === "paused") && (
@@ -1415,6 +1426,7 @@ export default function InstanceDetail() {
                 {(["tree", "timeline", "events", "runtimes", "artifacts", "audit"] as DetailTab[]).map((tab) => (
                   <button
                     key={tab}
+                    aria-pressed={activeTab === tab}
                     onClick={() => setActiveTab(tab)}
                     className={`px-4 py-2 text-[12px] font-medium uppercase tracking-wider border-b-2 transition-colors ${
                       activeTab === tab

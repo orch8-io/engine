@@ -38,6 +38,7 @@ try {
     globalThis.localStorage.setItem("orch8_tenant_id", "fixture-team");
   }, { oldEngine, fixtureKey });
   const requests = [];
+  let partialFailure = true;
   await page.route("**/*", async (route) => {
     const request = route.request();
     const { origin, pathname } = new URL(request.url());
@@ -55,8 +56,19 @@ try {
     };
     if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
     requests.push({ origin, pathname, headers: request.headers() });
+    if (partialFailure && [`/instances/${runId}/outputs`, `/instances/${runId}/logs`].includes(pathname)) {
+      return route.fulfill({ status: pathname.endsWith("/logs") ? 500 : 403, json: {}, headers });
+    }
+    if (pathname === `/instances/${runId}/events`) {
+      const after = Number(new URL(request.url()).searchParams.get("after_seq"));
+      const json = Array.from({ length: 26 - after }, (_, i) => ({
+        instance_id: runId, operation_id: runId, sequence: after + i + 1,
+        schema_version: 1, created_at: timestamp, kind: "state_changed", payload: {},
+      }));
+      return route.fulfill({ json, headers });
+    }
     const json = pathname === "/instances" ? { items: [instance], has_more: false }
-      : pathname === `/instances/${runId}` ? instance : {};
+      : pathname === `/instances/${runId}` ? instance : [];
     return route.fulfill({ json, headers });
   });
 
@@ -84,6 +96,21 @@ try {
   const listing = requests.find(({ origin, pathname }) => origin === newEngine && pathname === "/instances");
   assert.equal(listing?.headers["x-api-key"], "fixture-new-operator-key");
   assert.ok(!requests.some(({ origin, headers }) => origin === newEngine && headers["x-api-key"] === fixtureKey));
+  await page.getByText("Access denied for outputs.").waitFor();
+  await page.getByText("Could not load step logs.").waitFor();
+  partialFailure = false;
+  const retry = page.getByRole("button", { name: "Retry execution data" });
+  await retry.click();
+  await retry.waitFor({ state: "hidden" });
+  const events = page.getByRole("button", { name: /^events$/i });
+  await events.focus();
+  await page.keyboard.press("Enter");
+  await page.getByText("Inspect event #25", { exact: true }).waitFor();
+  assert.equal(await events.getAttribute("aria-pressed"), "true");
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await page.getByText("Inspect event #26", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Previous", exact: true }).click();
+  await page.getByText("Inspect event #1", { exact: true }).waitFor();
   await page.reload();
   assert.equal(await page.evaluate(() => globalThis.localStorage.getItem("orch8_api_key")), null);
   log("Operator dashboard credential and keyboard browser regression passed.");

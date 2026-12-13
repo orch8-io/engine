@@ -74,6 +74,14 @@ pub(crate) async fn list_instance_events(
         ));
     }
     let limit = query.limit.unwrap_or(100);
+    let permit = stream
+        .then(|| {
+            crate::stream_limits::acquire(&state.stream_limiter, instance.tenant_id.as_str())
+                .map_err(|_| {
+                    ApiError::RateLimited("concurrent instance event stream limit reached".into())
+                })
+        })
+        .transpose()?;
     // Subscribe before replay so a commit between the initial page and the
     // producer's first wait is retained. All clients share backend hints.
     let commit_hints =
@@ -86,10 +94,6 @@ pub(crate) async fn list_instance_events(
     if !stream {
         return Ok(([("cache-control", "no-store")], Json(first)).into_response());
     }
-    let permit = crate::stream_limits::acquire(&state.stream_limiter, instance.tenant_id.as_str())
-        .map_err(|_| {
-            ApiError::RateLimited("concurrent instance event stream limit reached".into())
-        })?;
     let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(16);
     tokio::spawn(async move {
         let _permit = permit;
@@ -146,7 +150,12 @@ pub(crate) async fn list_instance_events(
                     tokio::select! {
                         () = shutdown.cancelled() => return,
                         () = sender.closed() => return,
-                        changed = hints.changed() => if changed.is_err() { return; },
+                        changed = hints.changed() => {
+                            if changed.is_err() { return; }
+                            // Collapse unrelated backend bursts into one read per
+                            // 200 ms window. Never delay draining full pages.
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        },
                         // Hints are best effort. Remote/older SQLite writers or
                         // a missed database hint still converge through replay.
                         () = tokio::time::sleep(Duration::from_secs(5)) => {},

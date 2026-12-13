@@ -135,6 +135,13 @@ async fn idle_clients_stop_polling_and_share_one_backend_commit_subscription() {
         1,
         "clients on one backend share one notification listener"
     );
+    // Unrelated backend activity must not produce a query per hint.
+    for _ in 0..20 {
+        orch8_engine::scheduler_wake::notify(&storage);
+        tokio::time::sleep(Duration::from_millis(4)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(faults.calls("list_instance_events") <= reads + 4);
     transition(
         storage.as_ref(),
         &instance,
