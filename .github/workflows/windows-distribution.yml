@@ -20,7 +20,7 @@ jobs:
   build-windows:
     name: Build x86_64-pc-windows-msvc
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
@@ -50,13 +50,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "target/x86_64-pc-windows-msvc/release/orch8-server.exe" --version
 
-      - name: Package
-        if: inputs.tag != ''
+      - name: Package and verify Windows archive
         shell: pwsh
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           $tag = $env:RELEASE_TAG
+          if (-not $tag) {
+            $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $version = ($metadata.packages | Where-Object name -eq "orch8-server").version
+            if (-not $version) { throw "Could not find the workspace release version" }
+            $tag = "v$version"
+          }
           $target = "x86_64-pc-windows-msvc"
           $dir = "orch8-$tag-$target"
           New-Item -ItemType Directory $dir | Out-Null
@@ -65,12 +71,21 @@ jobs:
           Copy-Item LICENSE $dir
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
           $hash = (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $dir.zip" | Set-Content "$dir.zip.sha256"
+          "$hash  $dir.zip" | Set-Content -Encoding utf8NoBOM "$dir.zip.sha256"
+          $expected = (Get-Content "$dir.zip.sha256" -Raw).Trim()
+          if ($expected -cne "$hash  $dir.zip") { throw "Invalid archive checksum record" }
+          Expand-Archive -LiteralPath "$dir.zip" -DestinationPath archive-smoke
+          foreach ($name in "orch8.exe", "orch8-server.exe", "LICENSE") {
+            $sourceHash = (Get-FileHash "$dir/$name" -Algorithm SHA256).Hash
+            $archiveHash = (Get-FileHash "archive-smoke/$dir/$name" -Algorithm SHA256).Hash
+            if ($sourceHash -ne $archiveHash) { throw "Archive did not preserve $name" }
+          }
       - name: Upload artifacts
         if: inputs.tag != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binaries-x86_64-pc-windows-msvc
+          if-no-files-found: error
           path: |
             orch8-*.zip
             orch8-*.zip.sha256

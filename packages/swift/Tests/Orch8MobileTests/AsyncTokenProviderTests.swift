@@ -10,14 +10,29 @@ final class AsyncTokenProviderTests: XCTestCase {
         }
     }
 
-    func testServesInitialTokenAndRefreshesThroughTheClosure() throws {
+    private func refreshOnHostQueue(_ provider: AsyncTokenProvider) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            // The UniFFI callback blocks a host thread while the Swift fetch runs.
+            DispatchQueue.global().async {
+                continuation.resume(with: Result { try provider.refreshToken() })
+            }
+        }
+    }
+
+    func testServesInitialTokenAndRefreshesThroughTheClosure() async throws {
         let tokens = Tokens()
         let provider = AsyncTokenProvider(initialToken: "dst_first", timeout: 30, budget: TokenFetchBudget(capacity: 2)) { try await tokens.pop() }
         XCTAssertEqual(provider.currentToken(), "dst_first")
-        XCTAssertEqual(try provider.refreshToken(), "dst_second")
+        let refreshed = try await refreshOnHostQueue(provider)
+        XCTAssertEqual(refreshed, "dst_second")
         XCTAssertEqual(provider.currentToken(), "dst_second")
         // The closure throws: the refresh fails and the cached token stays.
-        XCTAssertThrowsError(try provider.refreshToken())
+        do {
+            _ = try await refreshOnHostQueue(provider)
+            XCTFail("a failed fetch must not return a token")
+        } catch MobileError.Engine(let detail) {
+            XCTAssertEqual(detail, "token provider failed")
+        }
         XCTAssertEqual(provider.currentToken(), "dst_second")
     }
 
@@ -142,12 +157,18 @@ final class AsyncTokenProviderTests: XCTestCase {
             do { _ = try await provider.fetchInitialToken(); return false }
             catch { return String(describing: error).contains("token provider timed out") }
         }
-        await fulfillment(of: [entered, armed], timeout: 30)
+        // This watchdog only allows the simulator to schedule host entry.
+        // The ManualClock controls the provider deadline below.
+        await fulfillment(of: [entered, armed], timeout: 90)
+        guard gate.calls() == 1 else {
+            XCTFail("retirement requires one physical host fetch in flight")
+            initial?.cancel()
+            return
+        }
         clock.expire()
         let expired = await initial!.value
         initial = nil
         XCTAssertTrue(expired, "retire the logical waiter while host work remains blocked")
-        XCTAssertEqual(gate.calls(), 1, "retirement must be tested with physical host work in flight")
         provider = nil
         XCTAssertNil(retired, "a detached fetch must not keep the provider alive")
         XCTAssertEqual(budget.availablePermits, 0, "retirement retains live physical admission")
@@ -319,7 +340,12 @@ final class AsyncTokenProviderTests: XCTestCase {
         defer { gate.release() }
         let provider = AsyncTokenProvider(initialToken: "", timeout: 30, budget: budget, clock: clock) { await gate.fetch() }
         let initial = Task { try await provider.fetchInitialToken() }
-        await fulfillment(of: [entered, firstArmed], timeout: 30)
+        await fulfillment(of: [entered, firstArmed], timeout: 90)
+        guard gate.calls() == 1 else {
+            XCTFail("deadline expiry requires one physical host fetch in flight")
+            initial.cancel()
+            return
+        }
         clock.expire()
         do { _ = try await initial.value; XCTFail("held initial fetch must time out") }
         catch { XCTAssertTrue(String(describing: error).contains("token provider timed out")) }
