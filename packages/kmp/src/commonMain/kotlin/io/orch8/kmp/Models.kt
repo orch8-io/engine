@@ -125,7 +125,7 @@ data class ContinuityExportResult(
 }
 
 /** Version of the Orch8 engine the KMP wrapper was released against. */
-const val ORCH8_KMP_VERSION: String = "0.8.0"
+const val ORCH8_KMP_VERSION: String = "0.8.1"
 
 internal val lenientJson: Json = Json {
     ignoreUnknownKeys = true

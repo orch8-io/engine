@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 0.8.1 candidate
+
+- Validate storage encryption and PostgreSQL migration history before writer activation.
+- Remove settled terminal evidence on purge and reserve retired instance IDs.
+- Bound event replay reads during commit bursts and surface partial failures in execution details.
+- Qualify release archives on main before tagging. Promote the stable container after installation checks.
+
 ## [0.8.0] — 2026-12-12
 
 ### Execution and storage

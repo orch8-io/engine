@@ -6,7 +6,18 @@ installing the SDK, see [Mobile SDK](MOBILE_SDK.md#10-minute-install).
 
 ## Pipeline
 
-Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`:
+Run **Release** manually on `main` before creating a tag. The workflow
+checks CI for that commit, builds the candidate from the workspace version,
+verifies the asset inventory and rehearses the PostgreSQL upgrade from the
+previous stable release. Check the run summary for the baseline, commit and
+checksums. Manual runs leave distribution channels untouched.
+
+Tag the qualified commit as `vX.Y.Z` only after the manual run succeeds.
+Tag publication downloads the same archives by run ID. If the artifacts
+expire, qualify again before publishing. The stable Docker alias moves only
+after GitHub publication and both installer smoke tests succeed.
+
+The mobile stages run in this order.
 
 1. `ios`, `android`, `bindings` build `liborch8_mobile` for every target and
    generate the UniFFI Swift and Kotlin bindings.
