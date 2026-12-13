@@ -226,7 +226,7 @@ def qualify(previous, candidate, workdir, database_url):
     def activation_state():
         return subprocess.check_output([
             "psql", database_url, "-XAt", "-v", "ON_ERROR_STOP=1", "-c",
-            "SELECT active FROM engine_release_activation WHERE singleton; "
+            "SELECT active FROM engine_release_activation WHERE singleton", "-c",
             "SELECT status, count(*) FROM terminal_intents GROUP BY status ORDER BY status",
         ], text=True).splitlines()
 
