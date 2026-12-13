@@ -37,6 +37,7 @@ import {
   type Checkpoint,
   type ForkPreview,
 } from "../api";
+import { InstanceEvents } from "../components/InstanceEvents";
 import { RuntimeTimeline, WaitReason } from "../components/RuntimeTimeline";
 import { TimeScrubber } from "../components/TimeScrubber";
 import { CopyAsMenu } from "../components/CopyAsMenu";
@@ -133,7 +134,7 @@ const PAGE_GLOSSARY: GlossaryItem[] = [
   },
 ];
 
-type DetailTab = "tree" | "timeline" | "runtimes" | "artifacts" | "audit";
+type DetailTab = "tree" | "timeline" | "events" | "runtimes" | "artifacts" | "audit";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -1410,8 +1411,8 @@ export default function InstanceDetail() {
             description="Switch between views of the execution's runtime data."
           >
             <div>
-              <div className="flex gap-0 border-b border-rule mb-6">
-                {(["tree", "timeline", "runtimes", "artifacts", "audit"] as DetailTab[]).map((tab) => (
+              <div className="flex flex-wrap gap-0 border-b border-rule mb-6">
+                {(["tree", "timeline", "events", "runtimes", "artifacts", "audit"] as DetailTab[]).map((tab) => (
                   <button
                     key={tab}
                     onClick={() => setActiveTab(tab)}
@@ -1474,6 +1475,8 @@ export default function InstanceDetail() {
                   }}
                 />
               )}
+
+              {activeTab === "events" && <InstanceEvents key={id} instanceId={id} />}
 
               {activeTab === "runtimes" && <RuntimeTimeline key={id} instanceId={id} />}
 

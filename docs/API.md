@@ -448,6 +448,12 @@ A cursor ahead of committed history returns HTTP 400. If its required history
 has expired, HTTP 410 returns `error.code: event_cursor_expired` and
 `error.details.resume_after` gives the earliest usable cursor.
 
+In the dashboard, open an execution and select **Execution data → Events**.
+The tab shows 25 committed events per page, oldest first. Expand an event
+to inspect its operation ID, schema version, and payload. **Refresh events**
+reloads the current page. If history has expired, **Show retained events**
+starts a new page at the earliest available event.
+
 ---
 
 ### Batch Action

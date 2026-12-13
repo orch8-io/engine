@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Commit instance state, output and signal changes, and typed events atomically
   with tenant and execution-claim checks. Add resumable instance events with
   sequence cursors and an explicit response when replay history has expired.
+- Inspect committed events, payloads, and operation IDs in the dashboard’s
+  execution detail view. Resume from the earliest retained event after expiry.
 - Retry dead-letter runs atomically, preserving completed outputs while
   clearing the failed run's execution tree and provisional outputs.
 - Persist human-input awaits, scheduler deadlines, and terminal follow-up work

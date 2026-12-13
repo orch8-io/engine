@@ -1,5 +1,6 @@
 import type { ConnectionInfo } from "./lib/copyAs";
 import { engineUrl, readEngineConnection, saveEngineConnection, type EngineConnection } from "./lib/connection";
+import { decodeEventPage, pageSize as eventPageSize } from "./lib/instanceEvents";
 import { decodeInstancePage } from "./lib/instancePage";
 import type { TimelineEntryDto, TimelineTransitionDto } from "./lib/timeTravel";
 import {
@@ -1608,6 +1609,15 @@ export interface TimelineResponse {
   offset: number;
   limit: number;
   has_more: boolean;
+}
+
+export async function getInstanceEvents(id: string, after: number, signal?: AbortSignal) {
+  const rows = await request<unknown>(
+    `/instances/${encodeURIComponent(id)}/events`,
+    { after_seq: String(after), limit: String(eventPageSize + 1) },
+    signal,
+  );
+  return decodeEventPage(rows, id, after);
 }
 
 export function getInstanceTimeline(
