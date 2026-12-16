@@ -108,16 +108,44 @@ backend_test!(async fn concurrent_legacy_delete_and_append_have_no_inverse_paren
     let events=b.storage.list_instance_events(&instance.tenant_id,instance.id,0,100).await.unwrap();assert_eq!(events.len(),3);assert_eq!(events.iter().filter(|event|event.kind==InstanceEventKind::OutputRemoved).count(),1);
 });
 
+async fn reject_output_removal_events(raw: &RawPool) {
+    match raw {
+        RawPool::Sqlite(pool) => {
+            sqlx::raw_sql("CREATE TRIGGER reject_removed_event BEFORE INSERT ON instance_events WHEN json_extract(NEW.record,'$.kind')='output_removed' BEGIN SELECT RAISE(ABORT,'injected removal event failure'); END;").execute(pool).await.unwrap();
+        }
+        #[cfg(feature = "postgres")]
+        RawPool::Postgres(pool) => {
+            sqlx::raw_sql("CREATE FUNCTION reject_removed_event() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.record->>'kind'='output_removed' THEN RAISE EXCEPTION 'injected removal event failure'; END IF;RETURN NEW;END $$;CREATE TRIGGER reject_removed_event BEFORE INSERT ON instance_events FOR EACH ROW EXECUTE FUNCTION reject_removed_event();").execute(pool).await.unwrap();
+        }
+    }
+}
+
 backend_test!(async fn aggregate_purge_and_sequence_delete_do_not_synthesize_output_removal_events(b) {
-    let sequence=SequenceBuilder::new("purge-output-events").build();b.storage.create_sequence(&sequence).await.unwrap();let instance=InstanceBuilder::for_sequence(&sequence).state(InstanceState::Completed).build();b.storage.create_instance(&instance).await.unwrap();b.storage.save_block_output(&output(instance.id)).await.unwrap();
-    assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[instance.id]).await }.await.unwrap(),1);let events=b.storage.list_instance_events(&instance.tenant_id,instance.id,0,100).await.unwrap();assert_eq!(events.len(),1);assert_eq!(events[0].kind,InstanceEventKind::OutputSaved);
-    let other=InstanceBuilder::for_sequence(&sequence).state(InstanceState::Completed).build();b.storage.create_instance(&other).await.unwrap();b.storage.save_block_output(&output(other.id)).await.unwrap();b.storage.delete_sequence(sequence.id).await.unwrap();let events=b.storage.list_instance_events(&other.tenant_id,other.id,0,100).await.unwrap();assert_eq!(events.len(),1);assert_eq!(events[0].kind,InstanceEventKind::OutputSaved);
+    let sequence = SequenceBuilder::new("purge-output-events").build();
+    b.storage.create_sequence(&sequence).await.unwrap();
+    // Retention erases the event stream. Reject spurious events at insertion
+    // so a later cascade cannot hide them.
+    reject_output_removal_events(&b.raw).await;
+    for delete_sequence in [false, true] {
+        let instance = InstanceBuilder::for_sequence(&sequence).state(InstanceState::Completed).build();
+        b.storage.create_instance(&instance).await.unwrap();
+        b.storage.save_block_output(&output(instance.id)).await.unwrap();
+        let events = b.storage.list_instance_events(&instance.tenant_id, instance.id, 0, 100).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, InstanceEventKind::OutputSaved);
+        if delete_sequence {
+            b.storage.delete_sequence(sequence.id).await.unwrap();
+        } else {
+            assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[instance.id]).await }.await.unwrap(), 1);
+        }
+        assert!(b.storage.list_instance_events(&instance.tenant_id, instance.id, 0, 100).await.unwrap().is_empty());
+    }
     let markers:i64=match &b.raw {RawPool::Sqlite(pool)=>sqlx::query_scalar("SELECT COUNT(*) FROM instance_tx_active").fetch_one(pool).await.unwrap(),#[cfg(feature="postgres")]RawPool::Postgres(pool)=>sqlx::query_scalar("SELECT COUNT(*) FROM instance_tx_active").fetch_one(pool).await.unwrap()};assert_eq!(markers,0,"GC suppression marker leaves with deleted aggregate");
 });
 
 backend_test!(async fn removal_event_failure_rolls_back_output_delete_and_leaves_no_sequence_gap(b) {
     let sequence=SequenceBuilder::new("remove-event-rollback").build();b.storage.create_sequence(&sequence).await.unwrap();let instance=InstanceBuilder::for_sequence(&sequence).build();b.storage.create_instance(&instance).await.unwrap();let saved=output(instance.id);b.storage.save_block_output(&saved).await.unwrap();
-    match &b.raw {RawPool::Sqlite(pool)=>{sqlx::raw_sql("CREATE TRIGGER reject_removed_event BEFORE INSERT ON instance_events WHEN json_extract(NEW.record,'$.kind')='output_removed' BEGIN SELECT RAISE(ABORT,'injected removal event failure'); END;").execute(pool).await.unwrap();},#[cfg(feature="postgres")]RawPool::Postgres(pool)=>{sqlx::raw_sql("CREATE FUNCTION reject_removed_event() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.record->>'kind'='output_removed' THEN RAISE EXCEPTION 'injected removal event failure'; END IF;RETURN NEW;END $$;CREATE TRIGGER reject_removed_event BEFORE INSERT ON instance_events FOR EACH ROW EXECUTE FUNCTION reject_removed_event();").execute(pool).await.unwrap();}}
+    reject_output_removal_events(&b.raw).await;
     assert!(b.storage.delete_block_output_by_id(saved.id).await.is_err());assert!(b.storage.get_block_output(instance.id,&saved.block_id).await.unwrap().is_some());assert_eq!(b.storage.list_instance_events(&instance.tenant_id,instance.id,0,100).await.unwrap().len(),1);
     match &b.raw {RawPool::Sqlite(pool)=>{sqlx::raw_sql("DROP TRIGGER reject_removed_event;").execute(pool).await.unwrap();},#[cfg(feature="postgres")]RawPool::Postgres(pool)=>{sqlx::raw_sql("DROP TRIGGER reject_removed_event ON instance_events;DROP FUNCTION reject_removed_event();").execute(pool).await.unwrap();}}
     b.storage.delete_block_output_by_id(saved.id).await.unwrap();let events=b.storage.list_instance_events(&instance.tenant_id,instance.id,0,100).await.unwrap();assert_eq!(events.len(),2);assert_eq!(events[1].sequence,2);assert_eq!(events[1].kind,InstanceEventKind::OutputRemoved);

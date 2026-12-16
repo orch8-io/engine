@@ -67,6 +67,8 @@ backend_test!(async fn signal_commit_rechecks_caller_and_hides_unauthorized_term
     assert_eq!(async { b.storage.resources()?.purge_terminal_instances(&[caller.id]).await }.await.unwrap(),1);
     assert!(matches!(b.storage.enqueue_signal_for_caller(caller.id,&caller.tenant_id,&signal(target.id), None).await,Err(StorageError::NotFound{..})));
     assert!(b.storage.get_pending_signals(target.id).await.unwrap().is_empty());
+    // Purged identities are permanently retired. Use a live caller for authorization.
+    let caller = InstanceBuilder::for_sequence(&sequence).build();
     b.storage.create_instance(&caller).await.unwrap();
     b.storage.update_instance_state(target.id,InstanceState::Completed,None).await.unwrap();
     assert!(matches!(b.storage.enqueue_signal_for_caller(caller.id,&TenantId::unchecked("foreign"),&signal(target.id), None).await,Err(StorageError::NotFound{..})));

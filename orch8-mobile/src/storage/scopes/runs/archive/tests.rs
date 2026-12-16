@@ -8,7 +8,6 @@ async fn purge_native_run(
     sqlite: &std::sync::Arc<orch8_storage::sqlite::SqliteStorage>,
     id: orch8_types::ids::InstanceId,
 ) {
-    crate::storage::scopes::test_support::drain_noop_terminal_policies(sqlite.clone()).await;
     assert_eq!(
         sqlite
             .resources()
@@ -54,6 +53,8 @@ async fn archive_releases_hot_quota_keeps_dedup_and_outcome_after_native_gc() {
         .update_instance_state(run.id, InstanceState::Completed, None)
         .await
         .unwrap();
+    // Archive revokes callback authority. Settle policies while the run is live.
+    crate::storage::scopes::test_support::drain_noop_terminal_policies(sqlite.clone()).await;
     let receipt = storage
         .archive_catalog_run(&scope, run.id, "PRIVATE_ACK_REFERENCE", limits())
         .await
@@ -135,6 +136,7 @@ async fn purged_materialization_archives_unknown_without_inventing_outcome() {
         .update_instance_state(run.id, InstanceState::Failed, None)
         .await
         .unwrap();
+    crate::storage::scopes::test_support::drain_noop_terminal_policies(sqlite.clone()).await;
     purge_native_run(&sqlite, run.id).await;
     let receipt = storage
         .archive_catalog_run(&scope, run.id, "ack", limits())
@@ -506,6 +508,8 @@ async fn populated_version_55_upgrade_preserves_input_and_archive_survives_reope
         .await
         .is_err()
     );
+    // Archive revokes callback authority. Settle policies while the run is live.
+    crate::storage::scopes::test_support::drain_noop_terminal_policies(sqlite.clone()).await;
     let receipt = storage
         .archive_catalog_run(&scope, run.id, "ack", limits())
         .await
@@ -747,6 +751,16 @@ async fn archived_native_policies_reconcile_without_dispatch_and_preserve_receip
         }
     }
     crate::storage::scopes::test_support::drain_noop_terminal_policies(sqlite.clone()).await;
+    assert_eq!(
+        sqlite
+            .resources()
+            .unwrap()
+            .purge_terminal_instances(&[run.id])
+            .await
+            .unwrap(),
+        0,
+        "ambiguous policies retain the native evidence"
+    );
     let dispatched: i64 =
         sqlx::query_scalar("SELECT count(*) FROM terminal_dispatches WHERE instance_id=?1")
             .bind(run.id.to_string())

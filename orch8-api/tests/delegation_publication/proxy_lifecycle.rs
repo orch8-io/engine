@@ -1,6 +1,5 @@
 //! A relay record must never become a native executable workflow.
 use super::*;
-use orch8_storage::SignalStore;
 
 async fn resume_proxy(b: TestBackend) {
     let server = spawn_test_server_on(b.storage.clone(), Some(ROOT)).await;
@@ -355,9 +354,9 @@ async fn sqlite_72_reopen_quarantines_native_history_without_erasing_it() {
     let storage = Arc::new(SqliteStorage::file(path).await.unwrap());
     let server = spawn_test_server_on(storage.clone(), Some(ROOT)).await;
     for (f, field, value) in &cases {
-        assert_reopened_relay_quarantine(&storage, &server, f, field, value).await;
+        assert_reopened_relay_quarantine(&storage, f, field, value).await;
         if *field != "clean" {
-            assert_quarantine_survives_restore(
+            assert_quarantine_survives_cleanup(
                 storage.as_ref(),
                 &RawPool::Sqlite(storage.pool().clone()),
                 &server,
@@ -452,13 +451,8 @@ async fn postgres_quarantines_old_native_proxy(b: TestBackend) {
     );
     assert!(relay.claimed_at.is_none());
     assert!(relay.next_fire_at.is_none());
-    assert_quarantine_survives_restore(b.storage.as_ref(), &b.raw, &server, &f).await;
+    assert_quarantine_survives_cleanup(b.storage.as_ref(), &b.raw, &server, &f).await;
     // Hot-instance GC cannot make a retained publication safe to downgrade.
-    sqlx::query("DELETE FROM task_instances WHERE id=$1")
-        .bind(f.anchor().into_uuid())
-        .execute(pool)
-        .await
-        .unwrap();
     let mut tx = pool.begin().await.unwrap();
     let err = sqlx::raw_sql(include_str!(
         "../../../migrations/down/143_delegation_proxy_execution_fence.sql"
@@ -473,7 +467,6 @@ orch8_storage::backend_test!(kinds=[postgres,encrypted_postgres],async fn postgr
 
 async fn assert_reopened_relay_quarantine(
     storage: &std::sync::Arc<orch8_storage::sqlite::SqliteStorage>,
-    server: &BackendTestServer,
     f: &Fixture,
     field: &str,
     value: &Value,
@@ -511,101 +504,15 @@ async fn assert_reopened_relay_quarantine(
             .await
             .is_err()
     );
-    storage
-        .enqueue_signal(&orch8_types::signal::Signal {
-            id: Uuid::now_v7(),
-            instance_id: f.anchor(),
-            signal_type: orch8_types::signal::SignalType::Resume,
-            payload: json!({}),
-            delivered: false,
-            created_at: Utc::now(),
-            delivered_at: None,
-        })
-        .await
-        .unwrap();
-    orch8_engine::signals::process_signals(storage.as_ref(), f.anchor(), InstanceState::Paused)
-        .await
-        .unwrap();
-    assert_eq!(
-        storage
-            .get_instance(f.anchor())
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        InstanceState::Paused
-    );
-    assert!(
-        storage
-            .get_pending_signals(f.anchor())
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let destination: RuntimeId =
-        serde_json::from_value(f.request["delegation"]["destination_runtime_id"].clone()).unwrap();
-    let capabilities = async {
-        storage
-            .continuity()?
-            .get_runtime_capability(&f.owner.tenant_id, destination, Utc::now())
-            .await
-    }
-    .await
-    .unwrap()
-    .unwrap();
-    let response=reqwest::Client::new().post(format!("{}/workers/tasks/poll",server.v1_url())).header("x-api-key",ROOT)
-            .json(&json!({"handler_name":"orch8.delegation","worker_id":destination,"capabilities":capabilities,"limit":10})).send().await.unwrap();
-    assert!(
-        response.status().is_success(),
-        "{}",
-        response.text().await.unwrap()
-    );
-    let body: Value = response.json().await.unwrap();
-    assert!(
-        body["tasks"].as_array().unwrap().is_empty(),
-        "quarantined relay dispatched destination work for {field}"
-    );
 }
 
-async fn assert_quarantine_survives_restore(
+async fn assert_quarantine_survives_cleanup(
     storage: &dyn StorageBackend,
     raw: &RawPool,
     server: &BackendTestServer,
     f: &Fixture,
 ) {
     let mut restored = storage.get_instance(f.anchor()).await.unwrap().unwrap();
-    match raw {
-        RawPool::Sqlite(pool) => {
-            sqlx::query("DELETE FROM task_instances WHERE id=?1")
-                .bind(f.anchor().to_string())
-                .execute(pool)
-                .await
-                .unwrap();
-        }
-        RawPool::Postgres(pool) => {
-            sqlx::query("DELETE FROM task_instances WHERE id=$1")
-                .bind(f.anchor().into_uuid())
-                .execute(pool)
-                .await
-                .unwrap();
-        }
-    }
-    assert!(
-        orch8_storage::delegation_publication::proxy_has_native_history(storage, f.anchor())
-            .await
-            .unwrap(),
-        "quarantine disappeared while hot instance was absent"
-    );
-    // A cold/native restore can legitimately omit hot runtime and tree history.
-    restored.context.runtime = orch8_types::context::RuntimeContext::default();
-    restored.state = InstanceState::Paused;
-    storage.create_instance(&restored).await.unwrap();
-    assert!(
-        orch8_storage::delegation_publication::proxy_has_native_history(storage, f.anchor())
-            .await
-            .unwrap(),
-        "hot cleanup and cold restore erased durable relay quarantine"
-    );
     storage
         .enqueue_signal(&orch8_types::signal::Signal {
             id: Uuid::now_v7(),
@@ -630,6 +537,47 @@ async fn assert_quarantine_survives_restore(
             .state,
         InstanceState::Paused
     );
+    assert!(
+        storage
+            .get_pending_signals(f.anchor())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_no_destination_dispatch(storage, server, f).await;
+    match raw {
+        RawPool::Sqlite(pool) => {
+            sqlx::query("DELETE FROM task_instances WHERE id=?1")
+                .bind(f.anchor().to_string())
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        RawPool::Postgres(pool) => {
+            sqlx::query("DELETE FROM task_instances WHERE id=$1")
+                .bind(f.anchor().into_uuid())
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+    assert!(
+        orch8_storage::delegation_publication::proxy_has_native_history(storage, f.anchor())
+            .await
+            .unwrap(),
+        "quarantine disappeared while hot instance was absent"
+    );
+    // A stripped relay remains quarantined, and retention prevents ID reuse.
+    restored.context.runtime = orch8_types::context::RuntimeContext::default();
+    restored.state = InstanceState::Paused;
+    assert!(
+        orch8_storage::delegation_publication::is_proxy_record(storage, &restored)
+            .await
+            .unwrap()
+    );
+    let error = storage.create_instance(&restored).await.unwrap_err();
+    assert!(error.to_string().contains("retired instance id"), "{error}");
+    assert!(storage.get_instance(f.anchor()).await.unwrap().is_none());
     assert_no_destination_dispatch(storage, server, f).await;
 }
 
@@ -659,7 +607,7 @@ async fn assert_no_destination_dispatch(
     let body: Value = response.json().await.unwrap();
     assert!(
         body["tasks"].as_array().unwrap().is_empty(),
-        "restored quarantined relay dispatched destination work"
+        "quarantined relay dispatched destination work"
     );
 }
 
@@ -731,9 +679,10 @@ async fn legacy_quarantine_is_permanent(b: TestBackend) {
     relay.context.runtime = orch8_types::context::RuntimeContext::default();
     relay.state = InstanceState::Scheduled;
     relay.next_fire_at = Some(Utc::now());
-    b.storage.create_instance(&relay).await.unwrap();
+    let error = b.storage.create_instance(&relay).await.unwrap_err();
+    assert!(error.to_string().contains("retired instance id"), "{error}");
     assert!(
-        orch8_storage::delegation_publication::is_proxy_instance(b.storage.as_ref(), relay.id)
+        orch8_storage::delegation_publication::is_proxy_record(b.storage.as_ref(), &relay)
             .await
             .unwrap()
     );

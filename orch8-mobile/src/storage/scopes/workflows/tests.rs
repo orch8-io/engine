@@ -359,7 +359,9 @@ async fn withdrawal_hides_new_starts_but_pins_all_nonterminal_instances() {
         .execute(storage.pool())
         .await
         .unwrap();
-    crate::storage::scopes::test_support::drain_noop_terminal_policies(storage.inner.clone()).await;
+    // These synthetic rows have no catalog request authorizing dispatch.
+    // Model acknowledged delivery before testing definition cleanup.
+    orch8_storage::testing::fixtures::acknowledge_terminal_policies(storage.inner.as_ref()).await;
     assert_eq!(
         storage
             .remove_catalog_workflow(&a, "flow", 2, &digest(2))

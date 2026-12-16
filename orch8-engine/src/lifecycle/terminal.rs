@@ -738,7 +738,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn obsolete_terminal_generations_are_reconciled_and_release_retention() {
+    async fn obsolete_terminal_generations_stop_retrying_but_retain_ambiguous_evidence() {
         for backend in TestBackend::all(&BackendKind::ALL).await {
             let storage = Arc::clone(&backend.storage);
             let sequence = SequenceBuilder::new("obsolete-terminal-reconcile").build();
@@ -822,8 +822,10 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
+            // Obsolete claims are ambiguous. No retries remain, but GC must
+            // preserve their evidence for operator review.
             assert!(
-                storage
+                !storage
                     .resources()
                     .unwrap()
                     .list_artifact_gc_candidates(later, 100)
