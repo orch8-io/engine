@@ -129,7 +129,7 @@ sha2 = "0.11"
 hmac = "0.13"
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 criterion = { version = "0.8", features = ["async_tokio"] }
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 async-nats = "0.53"
 # Trigger sources (each optional behind an orch8-engine feature).
 rskafka = { version = "0.6", default-features = false, features = ["transport-tls", "compression-gzip", "compression-snappy"] }
