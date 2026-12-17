@@ -63,8 +63,8 @@ anyhow = "1"
 # Logging & metrics
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
-metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
+metrics = "0.25"
+metrics-exporter-prometheus = "0.19"
 
 # OpenTelemetry trace export (OTLP).
 opentelemetry = "0.33"
@@ -108,7 +108,7 @@ lettre = { version = "0.11.24", default-features = false, features = ["builder",
 # JSON Schema validation (llm_call `response_schema`). default-features off:
 # the default feature set enables remote `$ref` resolution over HTTP, which
 # is an SSRF hazard for workflow-supplied schemas and drags in extra deps.
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.66", default-features = false }
 
 # Object storage for artifacts — local FS, S3-compatible (R2/MinIO/S3), in-memory (tests)
 # 0.14.2 includes the quick-xml 0.41 fix and a backend HTTP-500 panic fix.
@@ -129,7 +129,7 @@ sha2 = "0.11"
 hmac = "0.13"
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 criterion = { version = "0.8", features = ["async_tokio"] }
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 async-nats = "0.53"
 # Trigger sources (each optional behind an orch8-engine feature).
 rskafka = { version = "0.6", default-features = false, features = ["transport-tls", "compression-gzip", "compression-snappy"] }
