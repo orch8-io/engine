@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Execution, storage and dashboard
 
+- Add token cost estimates for GPT-6.3 Astra, GPT-6 and 6.2 Cyber,
+  GPT-6 Rosalind, `chat-latest`, Claude Opus and Sonnet 5.6,
+  Gemini Helium, Mistral 5 Flash and Nano, GLM-5.4, DeepSeek V4.1 Flash
+  and GPT-OSS Safeguard 20B. Update GPT-5.6 Sol, Gemini Carbon and Argon,
+  and Groq GPT-OSS rates. `GET /usage` and [tenant budgets](docs/BUDGETS.md)
+  apply the current rates to all usage in the requested period.
 - Commit pause, resume and immediate cancellation transitions together
   with signal delivery on SQLite and PostgreSQL. Fix PostgreSQL cancellation
   failures by binding boolean values when marking signals delivered.

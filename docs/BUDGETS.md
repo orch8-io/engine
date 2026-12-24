@@ -9,7 +9,17 @@ dispatches with a clear error.
 Budgets use the cost telemetry the engine already records. Every `llm_call` /
 `agent` turn writes a `usage_events` row (`kind = "llm_tokens"`), and spend is
 estimated from list prices in the built-in pricing table. That is the same
-table `GET /usage` uses; override it with `ORCH8_MODEL_PRICING`.
+table `GET /usage` uses. Override it with `ORCH8_MODEL_PRICING`.
+
+The [pricing table](../orch8-engine/src/model_pricing.rs) uses USD per
+million uncached text tokens at standard short-context rates. The engine
+prices recorded tokens when it calculates spend. Updating the table or
+restarting with new overrides can change estimates for past usage and
+the amount remaining under an active hard cap.
+
+For example, at the December 24, 2026 rates, 100,000 input tokens and
+10,000 output tokens on `gpt-5.6-sol` cost an estimated $0.80 ($0.50
+for input and $0.30 for output).
 
 ## Instance budgets vs tenant budgets
 

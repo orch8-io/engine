@@ -1,6 +1,6 @@
 //! Static LLM model pricing table used to estimate USD cost from token usage.
 //!
-//! Prices are **estimates** in USD per 1M text tokens. The 2026-11-25
+//! Prices are **estimates** in USD per 1M text tokens. The 2026-12-24
 //! refresh uses uncached standard rates in effect at the time, with the
 //! short-context tier where applicable. Older estimates remain available
 //! for historical model IDs. The table powers `GET /usage` cost estimates and
@@ -28,6 +28,8 @@ pub struct ModelPrice {
 /// family entry.
 const DEFAULT_PRICES: &[(&str, ModelPrice)] = &[
     // OpenAI: https://developers.openai.com/api/docs/pricing
+    ("gpt-6.3-astra", price(8.00, 40.00)),
+    ("gpt-6.2-cyber", price(40.00, 200.00)),
     ("gpt-6.2-astra", price(8.00, 40.00)),
     ("gpt-6.2-sol", price(2.00, 10.00)),
     ("gpt-6.1-sol", price(2.00, 10.00)),
@@ -35,9 +37,12 @@ const DEFAULT_PRICES: &[(&str, ModelPrice)] = &[
     ("gpt-6-astra", price(10.00, 50.00)),
     ("gpt-6-sol", price(2.00, 10.00)),
     ("gpt-6-luna", price(0.10, 0.50)),
-    // Sol's promotional rate is listed through 2026-11-30.
-    ("gpt-5.6", price(4.00, 20.00)),
-    ("gpt-5.6-sol", price(4.00, 20.00)),
+    ("gpt-6-cyber", price(20.00, 100.00)),
+    ("gpt-6-rosalind", price(10.00, 50.00)),
+    ("chat-latest", price(5.00, 30.00)),
+    // https://developers.openai.com/api/docs/models/gpt-5.6-sol
+    ("gpt-5.6", price(5.00, 30.00)),
+    ("gpt-5.6-sol", price(5.00, 30.00)),
     ("gpt-5.6-terra", price(2.00, 12.00)),
     ("gpt-5.6-luna", price(0.20, 1.20)),
     ("gpt-5.5", price(5.00, 30.00)),
@@ -73,8 +78,10 @@ const DEFAULT_PRICES: &[(&str, ModelPrice)] = &[
     ("claude-mythos-5-2", price(8.00, 40.00)),
     ("claude-mythos-5-1", price(10.00, 50.00)),
     ("claude-mythos-5", price(10.00, 50.00)),
+    ("claude-opus-5-6", price(4.00, 20.00)),
     ("claude-opus-5-5", price(4.00, 20.00)),
     ("claude-opus-5", price(5.00, 25.00)),
+    ("claude-sonnet-5-6", price(2.00, 10.00)),
     ("claude-sonnet-5-5", price(2.00, 10.00)),
     ("claude-sonnet-5", price(2.00, 10.00)),
     ("claude-opus-4-8", price(5.00, 25.00)),
@@ -94,10 +101,11 @@ const DEFAULT_PRICES: &[(&str, ModelPrice)] = &[
     ("claude-3-7-sonnet", price(3.00, 15.00)),
     ("claude-3-opus", price(15.00, 75.00)),
     // Google: https://aistudio.google.com/docs/pricing
-    // Carbon and Argon rise to $4 / $20 on 2026-12-01.
-    ("gemini-4-carbon", price(2.00, 10.00)),
-    ("gemini-4-argon", price(2.00, 10.00)),
+    // Existing projects using the deprecated Argon ID route to Carbon.
+    ("gemini-4-carbon", price(4.00, 20.00)),
+    ("gemini-4-argon", price(4.00, 20.00)),
     ("gemini-4-neon", price(3.00, 15.00)),
+    ("gemini-helium", price(1.50, 7.50)),
     ("gemini-4-hydrogen", price(1.50, 7.50)),
     // Promotional Flash rates are listed through 2026-12-31.
     ("gemini-3.8-flash", price(0.75, 3.75)),
@@ -117,6 +125,7 @@ const DEFAULT_PRICES: &[(&str, ModelPrice)] = &[
     // DeepSeek peak, uncached rates.
     // https://api-docs.deepseek.com/quick_start/pricing/
     ("deepseek-flash", price(0.30, 1.20)),
+    ("deepseek-v4.1-flash", price(0.30, 1.20)),
     ("deepseek-v4-flash", price(0.30, 1.20)),
     ("deepseek-v4-pro", price(1.32, 3.96)),
     // Keep the existing estimates for historical usage under retired IDs.
@@ -124,6 +133,11 @@ const DEFAULT_PRICES: &[(&str, ModelPrice)] = &[
     ("deepseek-chat", price(0.14, 0.28)),
     ("deepseek-reasoner", price(0.14, 0.28)),
     // Mistral: https://docs.mistral.ai/inference/pricing
+    ("mistral-5-flash", price(0.21, 0.60)),
+    ("mistral-5-0-flash", price(0.21, 0.60)),
+    ("mistral-5-nano", price(0.105, 0.30)),
+    ("mistral-5-0-nano", price(0.105, 0.30)),
+    ("deepseek-v4-1-flash-1017", price(0.30, 1.20)),
     ("mistral-large-4", price(0.70, 2.10)),
     ("mistral-large-latest", price(0.70, 2.10)),
     ("mistral-large-3", price(0.50, 1.50)),
@@ -136,6 +150,7 @@ const DEFAULT_PRICES: &[(&str, ModelPrice)] = &[
     ("mistral-large", price(0.50, 1.50)),
     ("mistral-medium", price(1.50, 7.50)),
     ("mistral-small", price(0.15, 0.60)),
+    ("zai-glm-5-4", price(1.40, 4.40)),
     ("zai-glm-5-3", price(1.40, 4.40)),
     ("zai-glm-5-3-flash", price(0.15, 0.50)),
     // Meta reference rates: Amazon Bedrock on demand in us-east-1.
@@ -192,8 +207,9 @@ const DEFAULT_PRICES: &[(&str, ModelPrice)] = &[
     ("amazon.nova-lite", price(0.06, 0.24)),
     ("amazon.nova-micro", price(0.035, 0.14)),
     // Groq: https://console.groq.com/docs/models
-    ("gpt-oss-120b", price(0.15, 0.60)),
-    ("gpt-oss-20b", price(0.075, 0.30)),
+    ("gpt-oss-120b", price(0.33, 0.71)),
+    ("gpt-oss-20b", price(0.17, 0.36)),
+    ("gpt-oss-safeguard-20b", price(0.17, 0.36)),
     ("qwen3.8-27b", price(0.80, 4.00)),
     // Perplexity Sonar token rates: https://openrouter.ai/perplexity/sonar-pro
     ("sonar", price(1.00, 1.00)),
@@ -328,20 +344,36 @@ mod tests {
     #[test]
     fn prices_current_models_across_provider_families() {
         let expected = [
+            ("openai/gpt-6.3-astra", (8.00, 40.00)),
+            ("gpt-6.2-cyber", (40.00, 200.00)),
+            ("gpt-6-cyber", (20.00, 100.00)),
+            ("gpt-6-rosalind", (10.00, 50.00)),
+            ("openai/chat-latest", (5.00, 30.00)),
             ("gpt-6.2-astra", (8.00, 40.00)),
             ("gpt-6-astra", (10.00, 50.00)),
-            ("gpt-5.6", (4.00, 20.00)),
-            ("gpt-5.6-sol", (4.00, 20.00)),
+            ("gpt-5.6", (5.00, 30.00)),
+            ("gpt-5.6-sol", (5.00, 30.00)),
             ("gpt-5.6-terra", (2.00, 12.00)),
             ("gpt-5.6-luna", (0.20, 1.20)),
             ("claude-haiku-5-5", (0.10, 0.50)),
             ("claude-fable-5-2", (8.00, 40.00)),
+            ("anthropic/claude-opus-5-6", (4.00, 20.00)),
+            ("claude-sonnet-5-6", (2.00, 10.00)),
             ("claude-sonnet-5", (2.00, 10.00)),
-            ("gemini-4-carbon", (2.00, 10.00)),
+            ("gemini-4-carbon", (4.00, 20.00)),
+            ("gemini-4-argon", (4.00, 20.00)),
+            ("models/gemini-helium", (1.50, 7.50)),
             ("gemini-3.7-flash", (0.75, 3.75)),
             ("deepseek-flash", (0.30, 1.20)),
+            ("deepseek-v4.1-flash-1214", (0.30, 1.20)),
+            ("deepseek-v4-1-flash-1017", (0.30, 1.20)),
             ("deepseek-v4-flash", (0.30, 1.20)),
             ("deepseek-v4-pro", (1.32, 3.96)),
+            ("mistral-5-flash", (0.21, 0.60)),
+            ("mistral-5-0-flash", (0.21, 0.60)),
+            ("mistral-5-nano", (0.105, 0.30)),
+            ("mistral-5-0-nano", (0.105, 0.30)),
+            ("zai-glm-5-4", (1.40, 4.40)),
             ("mistral-small-4", (0.15, 0.60)),
             ("mistral-large-latest", (0.70, 2.10)),
             ("mistral-large-2512", (0.50, 1.50)),
@@ -356,7 +388,9 @@ mod tests {
             ("nova-micro", (0.035, 0.14)),
             ("amazon.nova-2-lite-v1:0", (0.33, 2.75)),
             ("global.amazon.nova-2-lite-v1:0", (0.30, 2.50)),
-            ("openai/gpt-oss-120b", (0.15, 0.60)),
+            ("openai/gpt-oss-120b", (0.33, 0.71)),
+            ("openai/gpt-oss-20b", (0.17, 0.36)),
+            ("openai/gpt-oss-safeguard-20b", (0.17, 0.36)),
             ("perplexity/sonar-pro", (3.00, 15.00)),
         ];
         for (model, pair) in expected {
@@ -405,6 +439,11 @@ mod tests {
 
     #[test]
     fn cost_math() {
+        // Budget example with Sol's standard rate and a fractional Nano rate.
+        let sol = estimate_cost_usd("gpt-5.6-sol", 100_000, 10_000).unwrap();
+        assert!((sol - 0.80).abs() < 1e-12);
+        let nano = estimate_cost_usd("mistral/mistral-5-0-nano", 100_000, 10_000).unwrap();
+        assert!((nano - 0.0135).abs() < 1e-12);
         // 1M input + 1M output of gpt-4o = $2.50 + $10.00.
         assert_eq!(
             estimate_cost_usd("gpt-4o", 1_000_000, 1_000_000),
