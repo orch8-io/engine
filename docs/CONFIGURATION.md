@@ -6,7 +6,7 @@ Configuration is layered: `orch8.toml` is the base, environment variables overri
 
 The `orch8.toml` file is organized into typed sections; omitted sections use
 documented defaults. Unknown TOML fields are rejected. The typed definitions in
-[`orch8-types/src/config.rs`](../orch8-types/src/config.rs) are authoritative;
+[`orch8-types/src/config/`](../orch8-types/src/config/mod.rs) are authoritative;
 this page covers core settings and links specialized sections below.
 
 ## [node]
@@ -229,7 +229,7 @@ same TOML/environment precedence as the core sections above.
 | `[cloud_observability]` metadata-only cloud export                                       | [Hybrid deployments](HYBRID.md)                                 |
 
 For the complete typed field inventory and defaults, inspect
-[`config.rs`](../orch8-types/src/config.rs). Environment-only integrations such
+[`config/`](../orch8-types/src/config/mod.rs). Environment-only integrations such
 as push providers and trigger credentials are documented by their feature guide.
 
 ## Environment Variables
