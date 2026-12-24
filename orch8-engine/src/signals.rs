@@ -1,7 +1,7 @@
 use chrono::Utc;
 use std::collections::HashSet;
 use std::sync::Arc;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, instrument, warn};
 
 use orch8_storage::StorageBackend;
 use orch8_types::execution::{BlockType, ExecutionNode, NodeState};
@@ -16,6 +16,7 @@ use crate::error::EngineError;
 /// Returns `true` if execution should be aborted (e.g., pause or cancel).
 /// This borrowed variant wakes parents immediately; use the owned variant for
 /// backend-lifetime-bound deferred retries.
+#[instrument(skip(storage), fields(%instance_id, ?current_state))]
 pub async fn process_signals(
     storage: &dyn StorageBackend,
     instance_id: InstanceId,
@@ -163,16 +164,16 @@ async fn process_signals_inner(
         match action {
             SignalAction::Pause => {
                 if current_state.can_transition_to(InstanceState::Paused) {
-                    crate::lifecycle::transition_instance(
+                    crate::lifecycle::transition_instance_delivering_signals(
                         storage,
                         instance_id,
                         None,
                         current_state,
                         InstanceState::Paused,
                         None,
+                        &[signal.id],
                     )
                     .await?;
-                    storage.mark_signal_delivered(signal.id).await?;
                     return Ok(true);
                 }
                 warn!(
@@ -195,7 +196,7 @@ async fn process_signals_inner(
                         storage.mark_signal_delivered(signal.id).await?;
                         return Ok(true);
                     }
-                    crate::lifecycle::transition_instance(
+                    crate::lifecycle::transition_instance_delivering_signals(
                         storage,
                         instance_id,
                         None,
@@ -206,9 +207,9 @@ async fn process_signals_inner(
                             InstanceState::Scheduled
                         },
                         (!relay).then(Utc::now),
+                        &[signal.id],
                     )
                     .await?;
-                    storage.mark_signal_delivered(signal.id).await?;
                     return Ok(true);
                 }
                 // If not paused, just mark delivered — already running.
@@ -242,13 +243,14 @@ async fn process_signals_inner(
                 }
 
                 // No non-cancellable nodes (or no sequence def) — cancel immediately.
-                crate::lifecycle::transition_instance(
+                crate::lifecycle::transition_instance_delivering_signals(
                     storage,
                     instance_id,
                     None,
                     current_state,
                     InstanceState::Cancelled,
                     None,
+                    &[signal.id],
                 )
                 .await?;
                 // The consumer may be an in-flight handler. Cancellation
@@ -261,7 +263,6 @@ async fn process_signals_inner(
                         crate::scheduler::wake_parent_if_child_borrowed(storage, &instance).await;
                     }
                 }
-                storage.mark_signal_delivered(signal.id).await?;
                 // Pending/claimed worker tasks of the now-cancelled instance
                 // would otherwise stay claimable and keep running external
                 // side effects for a workflow that no longer exists.

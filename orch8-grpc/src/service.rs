@@ -193,8 +193,13 @@ impl Orch8GrpcService {
         // create instances already in a terminal state or with future/past
         // schedules, or with dry-run flags enabled.
         instance.state = InstanceState::Scheduled;
-        instance.context.runtime.dry_run = false;
-        instance.context.runtime.dry_run_auto_approve = false;
+        if instance.context.runtime.dry_run || instance.context.runtime.dry_run_auto_approve {
+            tracing::warn!(
+                "gRPC instance creation ignores dry_run flags — use the REST API for dry runs"
+            );
+            instance.context.runtime.dry_run = false;
+            instance.context.runtime.dry_run_auto_approve = false;
+        }
         instance.next_fire_at = Some(chrono::Utc::now());
 
         orch8_storage::externalizing::escape_literals(&mut instance.context.data);
@@ -1112,8 +1117,8 @@ async fn ensure_worker_claim(
     Err(Status::failed_precondition("worker task lease changed"))
 }
 
-#[tonic::async_trait]
 #[allow(clippy::too_many_lines)]
+#[tonic::async_trait]
 impl Orch8Service for Orch8GrpcService {
     // --- Health ---
 
@@ -2250,7 +2255,6 @@ impl Orch8Service for Orch8GrpcService {
         }))
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn complete_task(
         &self,
         req: Request<proto::CompleteTaskRequest>,

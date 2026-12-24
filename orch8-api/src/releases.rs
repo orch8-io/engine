@@ -606,7 +606,6 @@ async fn validate_release_from(
 /// The replay pipeline that runs while the release is in `Validating`.
 /// Kept separate from `validate_release` so every error path funnels
 /// through the Validating → Draft rollback above.
-#[allow(clippy::too_many_lines)] // sample → replay loop → summary → CAS, one linear pipeline
 async fn run_validation(
     state: &AppState,
     release: &WorkflowRelease,

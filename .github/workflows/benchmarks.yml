@@ -11,8 +11,10 @@ concurrency:
 
 jobs:
   criterion:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
@@ -22,4 +24,14 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Run engine and storage benchmarks
-        run: cargo bench --locked -p orch8-engine -p orch8-storage
+        run: cargo bench --locked -p orch8-engine -p orch8-storage -- --output-format bencher | tee bench-output.txt
+      - name: Track benchmark results
+        uses: benchmark-action/github-action-benchmark@d48d326b4ca9ba73ca0cd0d59f108f9e02a381c7 # v1.20.4
+        with:
+          tool: cargo
+          output-file-path: bench-output.txt
+          alert-threshold: "130%"
+          fail-on-alert: true
+          comment-on-alert: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: ${{ github.ref == 'refs/heads/main' }}

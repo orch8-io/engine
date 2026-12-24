@@ -93,6 +93,16 @@ pub(crate) async fn create_rule(
         updated_at: now,
     };
     rule.validate().map_err(ApiError::InvalidArgument)?;
+    let existing = state
+        .storage
+        .list_alert_rules(Some(&rule.tenant_id), 101)
+        .await
+        .map_err(|e| ApiError::from_storage(e, "alert rule"))?;
+    if existing.len() >= 100 {
+        return Err(ApiError::InvalidArgument(
+            "tenant has reached the maximum of 100 alert rules".into(),
+        ));
+    }
     state
         .storage
         .create_alert_rule(&rule)

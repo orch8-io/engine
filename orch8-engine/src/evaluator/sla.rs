@@ -23,7 +23,6 @@ use crate::handlers::HandlerRegistry;
 /// evaluation rather than re-flattening the whole block tree on every
 /// iteration of the evaluate loop (the loop runs up to 200 times, and a
 /// fresh `flatten_blocks` allocates + hashes the entire tree each pass).
-#[allow(clippy::too_many_lines)]
 pub(super) async fn check_sla_deadlines(
     storage: &Arc<dyn StorageBackend>,
     handlers: &HandlerRegistry,

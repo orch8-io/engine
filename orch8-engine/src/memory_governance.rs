@@ -241,7 +241,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)] // one row per validation rule
     fn policy_validation_bounds_version_allowlists_and_retention() {
         type Mutate = fn(&mut MemoryNamespacePolicy);
         let cases: &[(&str, Mutate, Option<&str>)] = &[

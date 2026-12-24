@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -5,6 +7,20 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 
 use crate::AppState;
+
+static ENV_LABEL: OnceLock<Option<String>> = OnceLock::new();
+static ENV_COLOR: OnceLock<Option<String>> = OnceLock::new();
+
+fn env_label() -> Option<&'static String> {
+    ENV_LABEL
+        .get_or_init(|| std::env::var("ORCH8_ENV_LABEL").ok())
+        .as_ref()
+}
+fn env_color() -> Option<&'static String> {
+    ENV_COLOR
+        .get_or_init(|| std::env::var("ORCH8_ENV_COLOR").ok())
+        .as_ref()
+}
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -77,8 +93,8 @@ pub(crate) async fn info() -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "storage_schema_version": orch8_storage::STORAGE_SCHEMA_VERSION,
         "contract_schema_version": orch8_types::contract::CONTRACT_SCHEMA_VERSION,
-        "env_label": std::env::var("ORCH8_ENV_LABEL").ok(),
-        "env_color": std::env::var("ORCH8_ENV_COLOR").ok(),
+        "env_label": env_label(),
+        "env_color": env_color(),
     }))
 }
 

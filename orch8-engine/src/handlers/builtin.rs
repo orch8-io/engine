@@ -772,7 +772,6 @@ async fn handle_fail(ctx: StepContext) -> Result<Value, StepError> {
 /// - `body` (string): Request body for POST/PUT.
 /// - `headers` (object): Extra HTTP headers.
 /// - `timeout_ms` (u64): Timeout in milliseconds. Defaults to 10000.
-#[allow(clippy::too_many_lines)]
 async fn handle_http_request(ctx: StepContext) -> Result<Value, StepError> {
     const MAX_RESPONSE_BYTES: usize = 10_485_760; // 10 MB
     let url = ctx

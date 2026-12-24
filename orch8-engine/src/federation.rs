@@ -22,9 +22,9 @@
 //! through the ordinary instance idempotency key, so poller retries, multiple
 //! engine nodes, and crash recovery converge on one remote run.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -163,11 +163,20 @@ impl std::fmt::Display for TransportError {
     }
 }
 
+const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+const CIRCUIT_BREAKER_RESET: Duration = Duration::from_secs(60);
+
+struct PeerCircuit {
+    failures: u32,
+    last_failure: Instant,
+}
+
 /// Outbound HTTPS client. Holds the engine's federation signing key.
 pub struct FederationClient {
     signing_key: SigningKey,
     identity: FederationIdentity,
     http: reqwest::Client,
+    circuits: Mutex<HashMap<FederationPeerId, PeerCircuit>>,
 }
 
 impl std::fmt::Debug for FederationClient {
@@ -197,7 +206,49 @@ impl FederationClient {
             signing_key,
             identity,
             http,
+            circuits: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn check_circuit(&self, peer_id: FederationPeerId) -> Result<(), TransportError> {
+        let mut circuits = self
+            .circuits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(circuit) = circuits.get_mut(&peer_id) {
+            if circuit.failures >= CIRCUIT_BREAKER_THRESHOLD
+                && circuit.last_failure.elapsed() < CIRCUIT_BREAKER_RESET
+            {
+                return Err(TransportError::Unavailable(format!(
+                    "circuit breaker open for peer {peer_id} ({} consecutive failures)",
+                    circuit.failures,
+                )));
+            } else if circuit.failures >= CIRCUIT_BREAKER_THRESHOLD {
+                circuit.failures = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_success(&self, peer_id: FederationPeerId) {
+        let mut circuits = self
+            .circuits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        circuits.remove(&peer_id);
+    }
+
+    fn record_failure(&self, peer_id: FederationPeerId) {
+        let mut circuits = self
+            .circuits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let circuit = circuits.entry(peer_id).or_insert(PeerCircuit {
+            failures: 0,
+            last_failure: Instant::now(),
+        });
+        circuit.failures += 1;
+        circuit.last_failure = Instant::now();
     }
 
     #[must_use]
@@ -214,6 +265,7 @@ impl FederationClient {
         peer: &FederationPeerRecord,
         request: &FederationRequest,
     ) -> Result<FederationResponse, TransportError> {
+        self.check_circuit(peer.peer_id)?;
         let payload = serde_json::to_vec(request)
             .map_err(|error| TransportError::Rejected(error.to_string()))?;
         let message = sign_message(
@@ -225,6 +277,21 @@ impl FederationClient {
             &payload,
             Utc::now(),
         );
+        let result = self.send_inner(peer, &message, request.call_id).await;
+        match &result {
+            Ok(_) => self.record_success(peer.peer_id),
+            Err(TransportError::Unavailable(_)) => self.record_failure(peer.peer_id),
+            Err(_) => {}
+        }
+        result
+    }
+
+    async fn send_inner(
+        &self,
+        peer: &FederationPeerRecord,
+        message: &SignedFederationMessage,
+        call_id: uuid::Uuid,
+    ) -> Result<FederationResponse, TransportError> {
         let url = format!(
             "{}{FEDERATION_INBOUND_PATH}",
             peer.endpoint.trim_end_matches('/')
@@ -232,7 +299,7 @@ impl FederationClient {
         let response = self
             .http
             .post(&url)
-            .json(&message)
+            .json(message)
             .send()
             .await
             .map_err(|error| TransportError::Unavailable(error.without_url().to_string()))?;
@@ -257,14 +324,14 @@ impl FederationClient {
             open_message(&peer.inbound_trust_root(), &signed, Utc::now()).map_err(|reason| {
                 TransportError::Unavailable(format!("unverifiable response: {reason}"))
             })?;
-        if signed.envelope.continuity_id != call_continuity_id(request.call_id) {
+        if signed.envelope.continuity_id != call_continuity_id(call_id) {
             return Err(TransportError::Unavailable(
                 "response is bound to a different call".into(),
             ));
         }
         let response: FederationResponse = serde_json::from_slice(&payload)
             .map_err(|_| TransportError::Unavailable("malformed response payload".into()))?;
-        if response.call_id != request.call_id || response.v != FEDERATION_PROTOCOL_VERSION {
+        if response.call_id != call_id || response.v != FEDERATION_PROTOCOL_VERSION {
             return Err(TransportError::Unavailable(
                 "response call id or protocol version mismatch".into(),
             ));

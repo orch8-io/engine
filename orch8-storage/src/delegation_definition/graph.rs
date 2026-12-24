@@ -1,6 +1,5 @@
 //! Resolve a bounded dependency closure against a coherent catalog cut.
 use super::{FrozenDelegationDefinition, invalid};
-use async_trait::async_trait;
 pub use orch8_types::delegation_definition::{
     DefinitionBinding, DefinitionGraphLimits, DefinitionManifest, DefinitionSelector,
     FrozenDefinitionGraph,
@@ -13,17 +12,16 @@ use orch8_types::{
 };
 use std::collections::BTreeMap;
 
-#[async_trait]
 pub trait DefinitionResolver: Send {
     /// Resolve by the supplied tenant and namespace, preserving explicit versions
     /// and choosing latest non-deprecated only for an omitted version. All calls
     /// in one capture must observe the same transactional catalog cut.
-    async fn resolve(
+    fn resolve(
         &mut self,
         tenant: &TenantId,
         namespace: &Namespace,
         selector: &DefinitionSelector,
-    ) -> Result<Option<SequenceDefinition>, StorageError>;
+    ) -> impl std::future::Future<Output = Result<Option<SequenceDefinition>, StorageError>> + Send;
 }
 
 pub async fn capture(

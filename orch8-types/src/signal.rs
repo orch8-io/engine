@@ -49,6 +49,11 @@ impl FromStr for SignalType {
                 let name = other
                     .strip_prefix("custom:")
                     .ok_or_else(|| SignalTypeParseError(other.to_string()))?;
+                if name.len() > 256 {
+                    return Err(SignalTypeParseError(
+                        "custom signal name exceeds 256 characters".into(),
+                    ));
+                }
                 Ok(Self::Custom(name.to_string()))
             }
         }

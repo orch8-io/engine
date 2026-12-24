@@ -54,8 +54,16 @@ static ALLOW_HTTP_OVERRIDE: std::sync::atomic::AtomicBool =
 #[must_use]
 pub fn allow_http_peers() -> bool {
     ALLOW_HTTP_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
-        || std::env::var("ORCH8_FEDERATION_ALLOW_HTTP")
-            .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+}
+
+/// Cache the `ORCH8_FEDERATION_ALLOW_HTTP` env var into the process-wide
+/// atomic flag. Call once at startup before serving requests.
+pub fn init_allow_http_peers_from_env() {
+    if std::env::var("ORCH8_FEDERATION_ALLOW_HTTP")
+        .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+    {
+        ALLOW_HTTP_OVERRIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Process-wide equivalent of `ORCH8_FEDERATION_ALLOW_HTTP=1` for in-process

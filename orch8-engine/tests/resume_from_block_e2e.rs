@@ -49,7 +49,6 @@ async fn tick_until(
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn resume_from_failed_block_with_context_patch_runs_to_completion() {
     // s1 counts its executions; s2 fails permanently while
     // `context.data.broken == true`; s3 is a plain noop.

@@ -15,7 +15,6 @@ use orch8_types::{
 use std::sync::Arc;
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // The barrier test keeps both approval generations visible in one fixture.
 async fn approval_request_keeps_validated_generation_when_enqueue_is_paused() {
     let inner: Arc<dyn StorageBackend> = Arc::new(
         orch8_storage::sqlite::SqliteStorage::in_memory()

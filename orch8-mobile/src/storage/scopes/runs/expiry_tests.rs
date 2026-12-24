@@ -229,7 +229,6 @@ async fn expiry_during_last_claim_read_prevents_native_entry() {
         }
     }
 }
-#[allow(clippy::too_many_lines)]
 async fn native_preflight_expiry(tree: bool, after_claim: usize) {
     use super::{
         admission_tests::work_scope,

@@ -371,7 +371,6 @@ pub(crate) async fn prepare_step(
 
 /// Execute a step node within the execution tree.
 /// Returns `true` if the instance has more work (should re-schedule).
-#[allow(clippy::too_many_lines)]
 pub async fn execute_step_node(
     storage: &Arc<dyn StorageBackend>,
     handlers: &HandlerRegistry,

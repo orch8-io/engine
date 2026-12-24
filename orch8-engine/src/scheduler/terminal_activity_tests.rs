@@ -45,7 +45,6 @@ fn bounded_config() -> SchedulerConfig {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // One four-backend end-to-end bounded delivery scenario.
 async fn single_shot_batch_one_drains_four_terminal_policies_before_public_idle() {
     for backend in TestBackend::all(&BackendKind::ALL).await {
         let storage = Arc::clone(&backend.storage);
@@ -177,7 +176,6 @@ async fn single_shot_batch_one_drains_four_terminal_policies_before_public_idle(
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // Restart, lease expiry and ambiguity share the same durable fixture.
 async fn single_shot_reports_future_claim_after_restart_without_spinning_on_ambiguity() {
     for backend in TestBackend::all(&BackendKind::ALL).await {
         let storage = Arc::clone(&backend.storage);

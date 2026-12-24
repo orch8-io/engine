@@ -32,7 +32,6 @@ async fn fixture(compensate: bool) -> (Arc<SqliteStorage>, ContinuityExecution, 
     fixture_with_states(compensate, &states).await
 }
 
-#[allow(clippy::too_many_lines)] // one fixture binds ownership/definition to caller-selected durable evidence
 async fn fixture_with_states(
     compensate: bool,
     states: &[EffectState],
@@ -212,7 +211,6 @@ async fn exact_effect_lookup_reaches_beyond_inventory_and_respects_scope() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // Exercise provenance history and exact lookup against the same durable evidence.
 async fn exact_provenance_lookup_reads_beyond_the_rooted_window() {
     use orch8_engine::continuity::build_provenance_entry_with_summary;
 

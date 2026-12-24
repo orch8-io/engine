@@ -878,7 +878,9 @@ impl EncryptingStorage {
             .map_err(|e| StorageError::Encryption(format!("field: {e}")))?
         {
             serde_json::Value::String(s) => Ok(s),
-            _ => Ok(plain.to_string()),
+            other => Err(StorageError::Encryption(format!(
+                "expected encrypted string, got {other}"
+            ))),
         }
     }
 
@@ -1161,7 +1163,7 @@ passthrough_impl! {
                 }
                 InstanceChange::Audit(entry) => *entry = self.seal_audit(entry)?,
                 InstanceChange::Webhooks(entries) => { for entry in entries { *entry = self.seal_webhook(entry)?; } },
-                InstanceChange::State { .. } | InstanceChange::Deadlines(_) | InstanceChange::Await(_) | InstanceChange::CompleteNode(_) | InstanceChange::RetryFailed { .. } => {},
+                InstanceChange::State { .. } | InstanceChange::Deadlines(_) | InstanceChange::Await(_) | InstanceChange::CompleteNode(_) | InstanceChange::RetryFailed { .. } | InstanceChange::DeliverSignals(_) | InstanceChange::CancelAwaits => {},
                 InstanceChange::MergeContextData { .. } => return Err(StorageError::Constraint("unprepared encrypted context merge".into())),
             }
         }
@@ -1679,6 +1681,55 @@ passthrough_impl! {
         }
         crate::InstanceStore::batch_save_externalized_state(&*self.inner, instance_id, &encrypted)
             .await
+    }
+
+    async fn apply_encoded_instance_tx(
+        &self,
+        _command: &orch8_types::instance_tx::InstanceTx,
+        _fingerprint: &str,
+    ) -> Result<orch8_types::instance_tx::InstanceTxResult, StorageError> {
+        Err(StorageError::Constraint(
+            "apply_encoded_instance_tx must not be called through EncryptingStorage; use apply_instance_tx".into(),
+        ))
+    }
+
+    async fn create_prepared_instances(
+        &self,
+        instances: &[crate::externalizing::PreparedInstance],
+    ) -> Result<u64, StorageError> {
+        let encrypted: Vec<crate::externalizing::PreparedInstance> = instances
+            .iter()
+            .map(|inst| {
+                let mut instance = inst.instance.clone();
+                self.encrypt_context_mut(instance.id, &mut instance.context)?;
+                let payloads = inst.payloads.iter().map(|(k, v)| {
+                    let ev = self.encryptor.encrypt_value(v)
+                        .map_err(|e| StorageError::Encryption(e.to_string()))?;
+                    Ok((k.clone(), ev))
+                }).collect::<Result<Vec<_>, StorageError>>()?;
+                Ok(crate::externalizing::PreparedInstance { instance, payloads })
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        self.inner.create_prepared_instances(&encrypted).await
+    }
+
+    async fn update_prepared_context(
+        &self,
+        id: InstanceId,
+        context: &ExecutionContext,
+        payloads: &[(String, serde_json::Value)],
+    ) -> Result<(), StorageError> {
+        let mut encrypted_context = context.clone();
+        self.encrypt_context_mut(id, &mut encrypted_context)?;
+        let encrypted_payloads: Vec<_> = payloads
+            .iter()
+            .map(|(k, v)| {
+                let encrypted_v = self.encryptor.encrypt_value(v)
+                    .map_err(|e| StorageError::Encryption(e.to_string()))?;
+                Ok((k.clone(), encrypted_v))
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        self.inner.update_prepared_context(id, &encrypted_context, &encrypted_payloads).await
     }
     }
 }
@@ -3522,5 +3573,176 @@ mod tests {
         assert!(with_backend.resources().unwrap().artifacts_enabled());
         let enc = EncryptingStorage::new(with_backend, test_encryptor());
         assert!(enc.artifacts_enabled(), "wrapper must delegate to inner");
+    }
+
+    /// Exhaustiveness guard: every method on each sub-trait that
+    /// `StorageBackend` requires must have a corresponding impl (passthrough
+    /// or hand-written override) in `EncryptingStorage`.  A newly added trait
+    /// method that is NOT listed here compiles silently (via a default impl)
+    /// but bypasses encryption at runtime.
+    ///
+    /// This test scans the source files for `fn` declarations in trait
+    /// definitions and `fn` implementations in the encrypting decorator, then
+    /// asserts parity.  It runs in `cargo test -p orch8-storage` and will
+    /// fail the CI build if a method is added to a trait but not to the
+    /// encrypting decorator.
+    #[test]
+    fn encrypting_storage_covers_all_trait_methods() {
+        use std::collections::HashSet;
+        use std::path::Path;
+
+        fn extract_trait_methods(content: &str, trait_name: &str) -> HashSet<String> {
+            let pattern = format!("pub trait {trait_name}");
+            let Some(start) = content.find(&pattern) else {
+                return HashSet::new();
+            };
+            let rest = &content[start..];
+            let Some(brace) = rest.find('{') else {
+                return HashSet::new();
+            };
+            let mut depth = 1u32;
+            let body_start = brace + 1;
+            let mut end = body_start;
+            for ch in rest[body_start..].chars() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                end += ch.len_utf8();
+            }
+            let body = &rest[body_start..end];
+            let re = regex::Regex::new(r"(?:async\s+)?fn\s+(\w+)\s*\(").unwrap();
+            re.captures_iter(body)
+                .map(|c| c[1].to_string())
+                .filter(|n| n != "new")
+                .collect()
+        }
+
+        #[allow(clippy::regex_creation_in_loops)]
+        fn extract_impl_methods(content: &str, trait_name: &str) -> HashSet<String> {
+            let pattern = format!("crate::{trait_name} for EncryptingStorage");
+            let mut methods = HashSet::new();
+            let mut search_from = 0;
+            while let Some(pos) = content[search_from..].find(&pattern) {
+                let abs = search_from + pos;
+                let rest = &content[abs..];
+                let Some(brace) = rest.find('{') else {
+                    break;
+                };
+                let mut depth = 1u32;
+                let body_start = brace + 1;
+                let mut end = body_start;
+                for ch in rest[body_start..].chars() {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    end += ch.len_utf8();
+                }
+                let body = &rest[body_start..end];
+                let re = regex::Regex::new(r"(?:async\s+)?fn\s+(\w+)\s*\(").unwrap();
+                for cap in re.captures_iter(body) {
+                    methods.insert(cap[1].to_string());
+                }
+                search_from = abs + end;
+            }
+            methods
+        }
+
+        let manifest =
+            std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| "orch8-storage".to_string());
+        let base = Path::new(&manifest).join("src");
+
+        let lib_content = std::fs::read_to_string(base.join("lib.rs")).unwrap();
+
+        let mut enc_content = std::fs::read_to_string(base.join("encrypting.rs")).unwrap();
+        for sub in &[
+            "continuity",
+            "evaluation",
+            "invariant",
+            "mobile_sync",
+            "resource",
+        ] {
+            if let Ok(s) =
+                std::fs::read_to_string(base.join("encrypting").join(format!("{sub}.rs")))
+            {
+                enc_content.push('\n');
+                enc_content.push_str(&s);
+            }
+        }
+
+        let mut cap_content = String::new();
+        if let Ok(s) = std::fs::read_to_string(base.join("capabilities/mod.rs")) {
+            cap_content.push_str(&s);
+        }
+        for sub in &[
+            "continuity",
+            "evaluation",
+            "invariant",
+            "mobile_sync",
+            "resource",
+        ] {
+            if let Ok(s) =
+                std::fs::read_to_string(base.join("capabilities").join(format!("{sub}.rs")))
+            {
+                cap_content.push('\n');
+                cap_content.push_str(&s);
+            }
+        }
+
+        let combined_traits = format!("{lib_content}\n{cap_content}");
+
+        let trait_names = [
+            "SequenceStore",
+            "InstanceStore",
+            "ExecutionTreeStore",
+            "OutputStore",
+            "SignalStore",
+            "WorkerStore",
+            "SchedulingStore",
+            "AdminStore",
+            "TelemetryStore",
+            "AttentionStore",
+            "AiStore",
+            "TenancyStore",
+            "ContinuityStore",
+            "EvaluationStore",
+            "InvariantStore",
+            "MobileSyncStore",
+            "ResourceStore",
+        ];
+
+        let mut failures: Vec<String> = Vec::new();
+        for name in &trait_names {
+            let declared = extract_trait_methods(&combined_traits, name);
+            let implemented = extract_impl_methods(&enc_content, name);
+            let missing: Vec<_> = declared.difference(&implemented).cloned().collect();
+            if !missing.is_empty() {
+                let mut sorted = missing;
+                sorted.sort();
+                failures.push(format!(
+                    "{name}: missing from EncryptingStorage: {sorted:?}"
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "EncryptingStorage is missing trait method implementations \
+             (each missing method silently bypasses encryption!):\n  {}",
+            failures.join("\n  ")
+        );
     }
 }

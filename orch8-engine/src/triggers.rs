@@ -158,13 +158,7 @@ fn spawn_deregistering_listener<F>(
         // a slug left in `active` is never respawned by `sync_triggers`.
         // The guard aborts the body if this task is itself aborted
         // (shutdown), so it never outlives its supervisor.
-        struct AbortOnDrop(tokio::task::JoinHandle<()>);
-        impl Drop for AbortOnDrop {
-            fn drop(&mut self) {
-                self.0.abort();
-            }
-        }
-        let mut body = AbortOnDrop(tokio::spawn(run));
+        let mut body = crate::abort_on_drop::AbortOnDrop(tokio::spawn(run));
         if let Err(error) = (&mut body.0).await
             && error.is_panic()
         {

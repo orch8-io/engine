@@ -160,7 +160,10 @@ pub struct AwsCredentials {
 impl std::fmt::Debug for AwsCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AwsCredentials")
-            .field("access_key_id", &self.access_key_id)
+            .field(
+                "access_key_id",
+                &format_args!("{}…", self.access_key_id.get(..4).unwrap_or("***")),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -265,10 +268,10 @@ fn parse_credentials(text: &str) -> Result<AwsCredentials, StorageError> {
 
 impl CredentialSource for FileCredentials {
     fn current(&self) -> Result<AwsCredentials, StorageError> {
-        let mut guard = self
-            .cached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.cached.lock().unwrap_or_else(|e| {
+            tracing::warn!("credential cache mutex was poisoned; recovering");
+            e.into_inner()
+        });
         if let Ok(now) = Self::stamp(&self.path)
             && guard.0 != Some(now)
         {

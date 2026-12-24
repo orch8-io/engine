@@ -701,7 +701,6 @@ orch8_storage::backend_test!(async fn artifact_retirement_tombstone_survives_cut
 #[cfg(feature = "postgres")]
 #[tokio::test]
 // Keep the complete downgrade/recovery lifecycle visible in this scenario.
-#[allow(clippy::too_many_lines)]
 async fn postgres_source_cut_downgrade_preserves_recovery_and_retirement_evidence() {
     use orch8_storage::testing::backends::TestBackend;
     let Some(b) = TestBackend::postgres().await else {

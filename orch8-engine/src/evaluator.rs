@@ -495,7 +495,6 @@ fn block_meta(block: &BlockDefinition) -> (&BlockId, BlockType) {
 ///
 /// Returns [`EvalOutcome`] describing why evaluation stopped, so the caller
 /// can transition the instance without re-reading the tree from DB.
-#[allow(clippy::too_many_lines)]
 pub async fn evaluate(
     storage: &Arc<dyn StorageBackend>,
     handlers: &HandlerRegistry,
@@ -543,7 +542,6 @@ pub async fn evaluate_fenced(
 }
 
 /// Evaluate work claimed by the scheduler using its immutable lease token.
-#[allow(clippy::too_many_lines)]
 /// Evaluate using the caller's original claim explicitly, even when its
 /// instance context/heartbeat timestamps have since changed.
 pub async fn evaluate_with_claim_token(

@@ -180,7 +180,8 @@ async fn list_tasks_filters_the_default_queue_before_paging() {
             response.headers()["x-orch8-worker-task-queue-filter"],
             "default"
         );
-        let tasks: Vec<serde_json::Value> = response.json().await.unwrap();
+        let page: serde_json::Value = response.json().await.unwrap();
+        let tasks = page["items"].as_array().expect("paginated items");
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0]["id"], expected.to_string());
         assert!(tasks[0].get("queue_name").is_none());
@@ -276,7 +277,8 @@ async fn complete_task_transitions_instance() {
         let text = resp.text().await.unwrap();
         panic!("list tasks failed: {text}");
     }
-    let tasks: Vec<serde_json::Value> = resp.json().await.unwrap();
+    let page: serde_json::Value = resp.json().await.unwrap();
+    let tasks = page["items"].as_array().expect("paginated items");
     assert_eq!(tasks.len(), 1);
 }
 
@@ -1040,7 +1042,6 @@ async fn complete_rejects_output_exceeding_max_context_bytes() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // Exercise the rollout against the same worker, task, and queue throughout.
 async fn staged_version_pin_previews_promotes_and_rolls_back() {
     let srv = spawn_test_server().await;
     let tenant = "t1";

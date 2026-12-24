@@ -814,7 +814,6 @@ fn feature_line(cmd: &DevCmd) -> String {
 
 /// Entry point for `orch8 dev`. `api_key` / `tenant_id` are the CLI's
 /// resolved `--api-key` / `--tenant-id`, handed to `--worker` processes.
-#[allow(clippy::too_many_lines)]
 pub async fn run(cmd: DevCmd, api_key: Option<String>, tenant_id: Option<String>) -> Result<()> {
     let started = Instant::now();
     if !cmd.workers.is_empty() && !server_enabled(&cmd) {

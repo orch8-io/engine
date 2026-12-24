@@ -230,7 +230,6 @@ pub async fn complete_callback(
     complete_inner(services, command, Some(callback)).await
 }
 
-#[allow(clippy::too_many_lines)]
 async fn complete_inner(
     services: &WorkerCompletionServices<'_>,
     command: CompleteCommand<'_>,

@@ -4,7 +4,6 @@ use crate::delegation_definition::graph::{
 };
 use crate::delegation_definition::{PublishedDelegationDefinition, decode_document, invalid};
 use crate::delegation_publication::{DelegationPublication, DelegationPublishIntent};
-use async_trait::async_trait;
 use orch8_types::delegation_definition::wire::{
     DefinitionBundleReference, EncodedDefinitionBundle, RetainedDefinitionDocument,
 };
@@ -17,7 +16,6 @@ use sqlx::Row;
 use uuid::Uuid;
 
 struct Catalog<'a>(&'a mut sqlx::PgConnection);
-#[async_trait]
 impl DefinitionResolver for Catalog<'_> {
     async fn resolve(
         &mut self,

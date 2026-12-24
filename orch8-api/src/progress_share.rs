@@ -354,7 +354,6 @@ async fn resolve_share(
     Ok(Some((share, instance)))
 }
 
-#[allow(clippy::too_many_lines)]
 async fn build_progress(
     state: &AppState,
     share: &ProgressShare,

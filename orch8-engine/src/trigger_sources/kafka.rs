@@ -76,7 +76,6 @@ pub struct KafkaConfig {
 
 impl KafkaConfig {
     // Flat field-by-field validation; each block is independent.
-    #[allow(clippy::too_many_lines)]
     pub fn parse(config: &Value) -> Result<Self, String> {
         require_object(config, "kafka")?;
         let brokers: Vec<String> = match config.get("brokers") {
@@ -336,7 +335,6 @@ mod listener {
     /// Run the Kafka listener until cancelled or a fatal config error.
     // One reconnect/consume state machine; splitting it would scatter the
     // lease/offset invariants across helpers.
-    #[allow(clippy::too_many_lines)]
     pub async fn run(
         storage: Arc<dyn StorageBackend>,
         trigger: TriggerDef,

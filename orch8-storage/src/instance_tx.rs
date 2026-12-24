@@ -7,20 +7,21 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
 pub(crate) fn fingerprint(command: &InstanceTx) -> Result<String, StorageError> {
-    validate(command)?;
+    let serialized = validate(command)?;
     let mut result = String::with_capacity(64);
-    for byte in Sha256::digest(serde_json::to_vec(command)?) {
+    for byte in Sha256::digest(&serialized) {
         let _ = write!(result, "{byte:02x}");
     }
     Ok(result)
 }
 
-pub(crate) fn validate(command: &InstanceTx) -> Result<(), StorageError> {
+pub(crate) fn validate(command: &InstanceTx) -> Result<Vec<u8>, StorageError> {
+    let serialized = serde_json::to_vec(command)?;
     if command.changes.is_empty()
         || command.changes.len() > 256
         || command.events.is_empty()
         || command.events.len() > 256
-        || serde_json::to_vec(command)?.len() > 8 * 1024 * 1024
+        || serialized.len() > 8 * 1024 * 1024
     {
         return Err(StorageError::Constraint(
             "instance transaction exceeds bounds or has no changes/events".into(),
@@ -106,10 +107,15 @@ pub(crate) fn validate(command: &InstanceTx) -> Result<(), StorageError> {
                     "invalid resume scope or bounds".into(),
                 ));
             }
+            InstanceChange::DeliverSignals(ids) if ids.len() > 256 => {
+                return Err(StorageError::Constraint(
+                    "signal delivery exceeds bounds".into(),
+                ));
+            }
             _ => {}
         }
     }
-    Ok(())
+    Ok(serialized)
 }
 
 pub(super) fn is_audited_operator_stop(changes: &[InstanceChange]) -> bool {
@@ -126,7 +132,10 @@ pub(super) fn is_audited_operator_stop(changes: &[InstanceChange]) -> bool {
     changes.iter().all(|change| {
         matches!(
             change,
-            InstanceChange::State { .. } | InstanceChange::Audit(_) | InstanceChange::Webhooks(_)
+            InstanceChange::State { .. }
+                | InstanceChange::Audit(_)
+                | InstanceChange::Webhooks(_)
+                | InstanceChange::DeliverSignals(_)
         )
     }) && changes.iter().any(|change| {
         matches!(change, InstanceChange::Audit(entry)

@@ -108,7 +108,6 @@ async fn json_of(resp: reqwest::Response, expect: StatusCode) -> Value {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // One corpus pass keeps fixture validation and HTTP assertions together.
 async fn golden_corpus_matches_responses_and_openapi() {
     let g = Golden {
         doc: serde_json::to_value(ApiDoc::openapi()).unwrap(),

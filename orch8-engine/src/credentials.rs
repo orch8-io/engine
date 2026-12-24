@@ -161,6 +161,22 @@ pub async fn resolve_in_value(
     tenant_id: &str,
     value: &mut Value,
 ) -> Result<(), StepError> {
+    const MAX_DEPTH: usize = 32;
+    resolve_in_value_bounded(storage, tenant_id, value, MAX_DEPTH).await
+}
+
+async fn resolve_in_value_bounded(
+    storage: &dyn StorageBackend,
+    tenant_id: &str,
+    value: &mut Value,
+    depth: usize,
+) -> Result<(), StepError> {
+    if depth == 0 {
+        return Err(StepError::Permanent {
+            message: "credential resolution exceeded maximum nesting depth (32)".into(),
+            details: None,
+        });
+    }
     match value {
         Value::String(s) => {
             if let Some(resolved) = resolve_string(storage, tenant_id, s).await? {
@@ -169,12 +185,12 @@ pub async fn resolve_in_value(
         }
         Value::Array(arr) => {
             for v in arr.iter_mut() {
-                Box::pin(resolve_in_value(storage, tenant_id, v)).await?;
+                Box::pin(resolve_in_value_bounded(storage, tenant_id, v, depth - 1)).await?;
             }
         }
         Value::Object(map) => {
             for (_k, v) in map.iter_mut() {
-                Box::pin(resolve_in_value(storage, tenant_id, v)).await?;
+                Box::pin(resolve_in_value_bounded(storage, tenant_id, v, depth - 1)).await?;
             }
         }
         _ => {}
@@ -478,8 +494,13 @@ impl LocalCredentials {
             return Ok(None);
         };
         let path = dir.join(id);
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() <= MAX_LOCAL_CREDENTIAL_BYTES => {}
+        let text = match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_LOCAL_CREDENTIAL_BYTES => {
+                std::fs::read_to_string(&path).map_err(|e| StepError::Retryable {
+                    message: format!("credentials: cannot read local credential '{id}': {e}"),
+                    details: None,
+                })?
+            }
             Ok(meta) if meta.is_file() => {
                 return Err(StepError::Permanent {
                     message: format!(
@@ -489,11 +510,7 @@ impl LocalCredentials {
                 });
             }
             _ => return Ok(None),
-        }
-        let text = std::fs::read_to_string(&path).map_err(|e| StepError::Retryable {
-            message: format!("credentials: cannot read local credential '{id}': {e}"),
-            details: None,
-        })?;
+        };
         Ok(Some(SecretString::new(
             text.trim_end_matches(['\n', '\r']).to_owned(),
         )))

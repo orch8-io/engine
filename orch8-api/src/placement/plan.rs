@@ -99,7 +99,6 @@ pub(crate) struct WorkerExclusion {
         ("staged_pins" = Option<bool>, Query, description = "Preview staged minimum worker versions where present")),
     responses((status = 200, description = "Read-only placement and fleet readiness preview", body = PlacementPlan))
 )]
-#[allow(clippy::too_many_lines)] // Check scope and build one consistent fleet view before traversing steps.
 pub(crate) async fn get_plan(
     State(state): State<AppState>,
     tenant_ctx: OptionalTenant,
@@ -256,7 +255,6 @@ struct Fleet<'a> {
 }
 
 impl Fleet<'_> {
-    #[allow(clippy::too_many_lines)] // Classify the step and explain the claim decision from one fleet snapshot.
     fn step(
         &self,
         sequence: &SequenceDefinition,

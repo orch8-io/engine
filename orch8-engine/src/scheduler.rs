@@ -270,7 +270,7 @@ pub async fn run_tick_loop_with_liveness(
     // Also stop the dedicated connection if this future is dropped.
     let _listener_guard = listener_cancel.clone().drop_guard();
     let batch_size = config.batch_size;
-    let max_concurrent = config.max_concurrent_steps as usize;
+    let max_concurrent = usize::try_from(config.max_concurrent_steps).unwrap_or(usize::MAX);
     let semaphore = Arc::new(Semaphore::new(max_concurrent));
 
     // In-memory LRU cache for sequence definitions (avoids 1 DB query per instance).
@@ -1338,12 +1338,12 @@ async fn enforce_concurrency_limits(
         // claim_due_instances already set them to Running). Subtract the batch
         // members to get the pre-existing running count.
         let total_running = running_counts
-            .get(&(key.0.to_owned(), key.1.to_owned()))
-            .copied()
-            .unwrap_or(0);
+            .iter()
+            .find(|((t, k), _)| t.as_str() == key.0 && k.as_str() == key.1)
+            .map_or(0, |(_, &v)| v);
         #[allow(clippy::cast_possible_wrap)]
         let batch_count = chunk.len() as i64;
-        let already_running = total_running - batch_count;
+        let already_running = total_running.saturating_sub(batch_count);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let slots = i64::from(max).saturating_sub(already_running).max(0) as usize;
 
@@ -2106,13 +2106,7 @@ where
         + Send
         + 'static,
 {
-    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
-    impl<T> Drop for AbortOnDrop<T> {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let mut task = AbortOnDrop(tokio::spawn(fut));
+    let mut task = crate::abort_on_drop::AbortOnDrop(tokio::spawn(fut));
     match tokio::time::timeout(HOOK_DISPATCH_TIMEOUT, &mut task.0).await {
         Ok(Ok(r)) => r,
         Ok(Err(join_err)) => Err(orch8_types::error::StepError::Permanent {
@@ -3015,7 +3009,8 @@ async fn park_instance_for_ownership(
     let continuity = ctx.storage.continuity()?;
     if continuity.is_physical_instance_retired(instance.id).await? {
         // Permanent retirement authorizes only a physical halt, even for an
-        // inconsistent legacy claim. Keep that compatibility path separate.
+        // inconsistent legacy claim. The unclaimed path is intentional here:
+        // retired rows may have stale or missing claims (AGENTS.md exemption).
         crate::lifecycle::transition_instance(
             ctx.storage.as_ref(),
             instance.id,
@@ -3051,7 +3046,7 @@ async fn park_instance_for_ownership(
         claim_token: ctx.claim_token,
         run_id: instance.context.runtime.run_id.clone(),
         observed_owner,
-        recheck_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+        recheck_at: ctx.clock.now() + chrono::Duration::seconds(30),
     };
     if !continuity.park_instance_for_ownership(&command).await? {
         return Err(EngineError::ClaimLost {

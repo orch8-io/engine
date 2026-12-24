@@ -1,4 +1,5 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+pub(crate) mod abort_on_drop;
 pub mod alerts;
 pub mod ap_poll;
 mod backend_identity;
@@ -630,13 +631,7 @@ const LOOP_HEALTHY_RUN: Duration = Duration::from_secs(60);
 /// Aborts the wrapped task when dropped, so aborting the supervisor (the
 /// engine's bounded shutdown drain calls `abort_all`) also stops the loop it
 /// runs instead of leaving it detached.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
+use abort_on_drop::AbortOnDrop;
 
 /// +-20% jitter so several loops that crashed together (shared dependency
 /// down) do not restart in lockstep.

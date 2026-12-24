@@ -79,7 +79,6 @@ struct SequenceFacts {
     output_refs: Vec<(String, String)>, // (referencing block, referenced block)
 }
 
-#[allow(clippy::too_many_lines)]
 fn collect(seq: &SequenceDefinition) -> SequenceFacts {
     fn walk(value: &Value, facts: &mut SequenceFacts) {
         match value {

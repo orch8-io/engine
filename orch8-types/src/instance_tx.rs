@@ -50,6 +50,12 @@ pub enum InstanceChange {
         context: ExecutionContext,
         signals: Vec<Signal>,
     },
+    /// Mark pending signals as delivered within the same transaction as the
+    /// state transition, so a crash between them cannot cause reprocessing.
+    DeliverSignals(Vec<Uuid>),
+    /// Cancel all pending await records when an instance reaches a terminal state
+    /// from Waiting, so stale timers do not fire after the instance is dead.
+    CancelAwaits,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -62,6 +68,11 @@ pub enum InstanceEventKind {
     OutputSaved,
     OutputRemoved,
     Resumed,
+    DeadlineRegistered,
+    CompensationDispatched,
+    TerminalPolicySettled,
+    TerminalReached,
+    SignalDelivered,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

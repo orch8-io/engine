@@ -202,7 +202,6 @@ impl ApnsProvider {
 }
 
 impl ApnsProvider {
-    #[allow(clippy::too_many_lines)]
     async fn send(
         &self,
         token: &str,
@@ -213,23 +212,16 @@ impl ApnsProvider {
         if token.len() > MAX_TOKEN_LEN {
             return Err(PushError::InvalidToken);
         }
+        let mut payload = serde_json::json!({"aps": {"content-available": 1}});
+        if let Some(metadata) = metadata {
+            payload["orch8"] = serde_json::to_value(metadata)
+                .map_err(|error| PushError::Permanent(format!("serialize signed wake: {error}")))?;
+        }
 
         let mut last_err = String::from("no attempts made");
         for attempt in 0..max_attempts {
             let jwt = self.get_or_refresh_token().await?;
-            let encoded = urlencoding::encode(token);
-            let url = format!("{}/3/device/{}", self.base_url, encoded);
-
-            let mut payload = serde_json::json!({
-                "aps": {
-                    "content-available": 1
-                }
-            });
-            if let Some(metadata) = metadata {
-                payload["orch8"] = serde_json::to_value(metadata).map_err(|error| {
-                    PushError::Permanent(format!("serialize signed wake: {error}"))
-                })?;
-            }
+            let url = format!("{}/3/device/{}", self.base_url, urlencoding::encode(token));
 
             *http_attempts += 1;
             let resp = match self

@@ -251,11 +251,16 @@ pub fn parse_public_key(b64: &str) -> Result<VerifyingKey, String> {
 }
 
 fn effective_public_key() -> Result<VerifyingKey, String> {
-    match std::env::var(PUBLIC_KEY_ENV)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-    {
-        Some(override_key) => parse_public_key(&override_key),
+    static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let override_key = CACHED
+        .get_or_init(|| {
+            std::env::var(PUBLIC_KEY_ENV)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .as_deref();
+    match override_key {
+        Some(key) => parse_public_key(key),
         None => parse_public_key(EMBEDDED_PUBLIC_KEY_B64),
     }
 }

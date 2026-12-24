@@ -180,7 +180,6 @@ async fn health_server(
 ///
 /// # Errors
 /// Invalid configuration (fails before any connection is made).
-#[allow(clippy::too_many_lines)] // one linear startup sequence
 pub(crate) async fn run(mut config: EngineConfig) -> anyhow::Result<()> {
     if let Err(errors) = config.validate() {
         bail!(
@@ -201,7 +200,7 @@ pub(crate) async fn run(mut config: EngineConfig) -> anyhow::Result<()> {
             )
         })?;
     }
-    let otel = crate::init_observability(&config)?;
+    let otel = crate::observability::init_observability(&config)?;
 
     let ca_pem = if config.executor.ca_cert_path.trim().is_empty() {
         None

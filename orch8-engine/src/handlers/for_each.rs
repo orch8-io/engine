@@ -57,7 +57,6 @@ const RESET_PENDING_KEY: &str = "_reset_pending";
 ///      re-executes it against the next element.
 ///
 /// Returns `Ok(true)` to indicate more work; the scheduler will re-dispatch.
-#[allow(clippy::too_many_lines)]
 pub async fn execute_for_each(
     storage: &(impl crate::control::ExecutionControl + ?Sized),
     _handlers: &HandlerRegistry,
@@ -927,7 +926,6 @@ mod tests {
     /// silently drops the next iteration's INSERT, so external workers never
     /// see iteration 1+ dispatches.
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // Exercise task removal and successful redispatch together.
     async fn fe_reset_subtree_purges_descendant_worker_tasks() {
         use orch8_types::worker::{WorkerTask, WorkerTaskState};
         use uuid::Uuid;

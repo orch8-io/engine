@@ -18,7 +18,6 @@ pub(super) struct Selection<'a> {
     pub limit: u32,
 }
 
-#[allow(clippy::too_many_lines)] // Keep task selection and the fenced journal write in one transaction.
 pub(super) async fn claim(
     store: &PostgresStorage,
     ids: &[Uuid],

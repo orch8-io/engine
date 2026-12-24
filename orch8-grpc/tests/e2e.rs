@@ -610,7 +610,6 @@ async fn grpc_worker_stream_rejects_unsupported_protocol() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn grpc_runtime_session_persists_capabilities_streams_commands_and_drains() {
     use orch8_grpc::proto::worker_stream_client::Payload as ClientPayload;
     use orch8_grpc::proto::worker_stream_server::Payload as ServerPayload;

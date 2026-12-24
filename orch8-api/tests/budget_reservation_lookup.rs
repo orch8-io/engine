@@ -15,7 +15,6 @@ use orch8_types::{
 };
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // Keep the inventory, exact lookup, and release lifecycle in one scenario.
 async fn exact_lookup_returns_a_reservation_outside_the_recent_inventory() {
     let storage = Arc::new(SqliteStorage::in_memory().await.unwrap());
     let sequence = SequenceBuilder::new("budget-lookups")

@@ -408,7 +408,6 @@ impl SyncReporter {
 
     /// Scan storage for active instances and queue status updates + approval
     /// requests. Coalescing in the outbox table ensures duplicates are harmless.
-    #[allow(clippy::too_many_lines)]
     pub async fn scan_and_queue(
         &self,
         storage: &Arc<dyn StorageBackend>,

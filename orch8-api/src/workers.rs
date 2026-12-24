@@ -584,6 +584,7 @@ pub(crate) async fn list_commands(
         state.storage.list_worker_commands(&worker_id).await
     }
     .map_err(|e| ApiError::from_storage(e, "worker_command"))?;
+    let commands: Vec<_> = commands.into_iter().take(500).collect();
     Ok(Json(commands))
 }
 
@@ -1093,6 +1094,7 @@ pub(crate) async fn list_workers(
         .filter(|w| query.include_stale || w.alive)
         .collect();
     workers.sort_by_key(|w| std::cmp::Reverse(w.last_seen_at));
+    workers.truncate(500);
 
     Ok(Json(workers))
 }
@@ -1190,7 +1192,6 @@ pub(crate) struct WorkerArtifactReceipt {
         (status = 409, description = "Lease changed or upload ID reused with other bytes"),
     )
 )]
-#[allow(clippy::too_many_lines)] // lease + ownership fence + bounded upload in one handler
 pub(crate) async fn upload_task_artifact(
     State(state): State<AppState>,
     caller: crate::auth::WorkerCaller,
@@ -1369,7 +1370,6 @@ fn worker_failure_error(error: orch8_engine::worker_completion::WorkerCommandErr
         (status = 404, description = "Worker task not found"),
     )
 )]
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn complete_task(
     State(state): State<AppState>,
     caller: crate::auth::WorkerCaller,
@@ -1430,7 +1430,6 @@ pub(crate) struct FailRequest {
         (status = 404, description = "Worker task not found"),
     )
 )]
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn fail_task(
     State(state): State<AppState>,
     caller: crate::auth::WorkerCaller,
@@ -1832,8 +1831,9 @@ pub(crate) async fn list_tasks(
         instance_id: None,
     };
 
+    let limit = query.limit.min(1000);
     let pagination = Pagination {
-        limit: query.limit.min(1000),
+        limit: limit.saturating_add(1),
         offset: query.offset,
         sort_ascending: false,
     };
@@ -1844,7 +1844,8 @@ pub(crate) async fn list_tasks(
         .await
         .map_err(|e| ApiError::from_storage(e, "worker_task"))?;
 
-    let mut response = Json(tasks).into_response();
+    let page = crate::Page::from_vec(tasks, limit);
+    let mut response = Json(page).into_response();
     if query.default_queue {
         response.headers_mut().insert(
             "x-orch8-worker-task-queue-filter",

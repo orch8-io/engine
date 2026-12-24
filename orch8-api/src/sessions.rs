@@ -128,6 +128,18 @@ async fn create_session(
     let tenant_id = crate::auth::enforce_tenant_create(&tenant_ctx, &body.tenant_id)?;
     validate_session_data_size(&body.data, state.max_context_bytes)?;
     let now = chrono::Utc::now();
+    if let Some(expires_at) = body.expires_at {
+        if expires_at <= now {
+            return Err(ApiError::InvalidArgument(
+                "expires_at must be in the future".into(),
+            ));
+        }
+        if expires_at > now + chrono::Duration::days(365) {
+            return Err(ApiError::InvalidArgument(
+                "expires_at must be within 1 year".into(),
+            ));
+        }
+    }
     let session = Session {
         id: Uuid::now_v7(),
         tenant_id,

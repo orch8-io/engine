@@ -31,7 +31,6 @@ pub(crate) struct EventsQuery {
         (status=400, description="Invalid cursor or limit"), (status=404, description="Instance not found"),
         (status=410, description="Event history expired; error.details.resume_after gives the earliest usable cursor"),
         (status=429, description="Concurrent event stream limit reached"))) ]
-#[allow(clippy::too_many_lines)] // HTTP negotiation shares authorization and cursor validation.
 pub(crate) async fn list_instance_events(
     State(state): State<AppState>,
     tenant_ctx: crate::auth::OptionalTenant,

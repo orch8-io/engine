@@ -189,6 +189,11 @@ pub(crate) async fn create_cron(
     orch8_engine::cron::validate_cron_expr(&req.cron_expr)
         .map_err(|e| ApiError::InvalidArgument(format!("invalid cron expression: {e}")))?;
     validate_timezone(&req.timezone)?;
+    if req.metadata.to_string().len() > 64 * 1024 {
+        return Err(ApiError::InvalidArgument(
+            "cron metadata exceeds 64 KiB".into(),
+        ));
+    }
 
     // Verify the target sequence exists and belongs to the caller's tenant.
     let sequence = state
@@ -200,6 +205,17 @@ pub(crate) async fn create_cron(
     if sequence.tenant_id != tenant_id {
         return Err(ApiError::Forbidden(
             "sequence does not belong to the caller's tenant".into(),
+        ));
+    }
+
+    let existing = state
+        .storage
+        .list_cron_schedules(Some(&tenant_id), 501)
+        .await
+        .map_err(|e| ApiError::from_storage(e, "cron_schedules"))?;
+    if existing.len() >= 500 {
+        return Err(ApiError::InvalidArgument(
+            "tenant has reached the maximum of 500 cron schedules".into(),
         ));
     }
 
@@ -373,7 +389,7 @@ pub(crate) async fn list_cron(
     }
     let schedules = state
         .storage
-        .list_cron_schedules(tenant.as_ref(), q.limit)
+        .list_cron_schedules(tenant.as_ref(), q.limit.min(1000))
         .await
         .map_err(|e| ApiError::from_storage(e, "cron_schedules"))?;
 

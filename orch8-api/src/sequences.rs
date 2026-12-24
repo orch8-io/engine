@@ -204,6 +204,16 @@ async fn pin_sequence_modules(
 /// # Errors
 /// Returns a validation error for invalid sequence structure, schemas, or embed options.
 pub fn validate_sequence_definition(seq: &SequenceDefinition) -> Result<(), ApiError> {
+    if seq.name.len() > 255 {
+        return Err(ApiError::InvalidArgument(
+            "sequence name must not exceed 255 characters".into(),
+        ));
+    }
+    if seq.namespace.as_str().len() > 255 {
+        return Err(ApiError::InvalidArgument(
+            "namespace must not exceed 255 characters".into(),
+        ));
+    }
     if let Some(embed) = &seq.embed
         && embed.visible_outputs.len() > 256
     {
@@ -413,12 +423,13 @@ pub(crate) async fn list_sequence_versions(
         .unwrap_or_else(|| orch8_types::ids::TenantId::unchecked(q.tenant_id.clone()));
     let namespace = orch8_types::ids::Namespace::new(q.namespace);
 
-    let versions = state
+    let mut versions = state
         .storage
         .list_sequence_versions(&tenant_id, &namespace, &q.name)
         .await
         .map_err(|e| ApiError::from_storage(e, "sequence"))?;
 
+    versions.truncate(500);
     Ok(Json(versions))
 }
 
@@ -487,13 +498,15 @@ pub(crate) async fn list_sequences_array(
     // logic, prompts, integration params — via this endpoint, which the
     // paginated `GET /sequences` already guards.
     let tenant = crate::auth::scoped_tenant_id(&tenant_ctx, None);
+    let limit = 1000u32;
     let sequences = state
         .storage
-        .list_sequences(tenant.as_ref(), None, 1000, 0)
+        .list_sequences(tenant.as_ref(), None, limit + 1, 0)
         .await
         .map_err(|e| ApiError::from_storage(e, "sequence"))?;
 
-    Ok(Json(sequences))
+    let page = crate::Page::from_vec(sequences, limit);
+    Ok(Json(page))
 }
 
 /// Hot migration: rebind a running instance to a different sequence version.
@@ -621,6 +634,7 @@ pub(crate) async fn migrate_instance(
 pub(crate) struct UnpublishRequest {
     #[serde(default)]
     delete: bool,
+    namespace: Option<String>,
 }
 
 pub(crate) async fn unpublish_sequence(
@@ -631,7 +645,7 @@ pub(crate) async fn unpublish_sequence(
 ) -> Result<StatusCode, ApiError> {
     let tenant_id = crate::auth::scoped_tenant_id(&tenant_ctx, None)
         .unwrap_or_else(|| orch8_types::ids::TenantId::unchecked("default".to_string()));
-    let namespace = orch8_types::ids::Namespace::new("default");
+    let namespace = orch8_types::ids::Namespace::new(req.namespace.as_deref().unwrap_or("default"));
 
     let versions = state
         .storage

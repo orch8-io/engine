@@ -18,7 +18,6 @@ use crate::evaluator;
 /// `{{outputs.<block_id>.*}}` — matching how the in-process registry path
 /// saves step outputs. Previously the output was discarded, leaving plugin
 /// steps invisible to templating and causing `getOutputs` to miss them.
-#[allow(clippy::too_many_lines)]
 #[cfg(test)]
 async fn dispatch_plugin<F, Fut>(
     storage: &dyn StorageBackend,

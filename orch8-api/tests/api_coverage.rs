@@ -1772,7 +1772,8 @@ async fn t69_list_worker_tasks() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let tasks: Vec<serde_json::Value> = resp.json().await.unwrap();
+    let page: serde_json::Value = resp.json().await.unwrap();
+    let tasks = page["items"].as_array().expect("paginated items");
     assert_eq!(tasks.len(), 1);
 }
 

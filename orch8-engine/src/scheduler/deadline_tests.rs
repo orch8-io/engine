@@ -81,7 +81,6 @@ async fn indexed_due_timer_beyond_sixty_four_pages_wakes_on_first_tick() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // Exercises retained timers and every exit in one backend fixture.
 async fn deadline_keysets_guard_scope_and_clear_on_any_state_exit() {
     for backend in orch8_storage::testing::backends::TestBackend::all(
         &orch8_storage::testing::backends::BackendKind::ALL,

@@ -287,5 +287,21 @@ passthrough_impl! {
                 .continuity()?.cas_compensation_run(tenant_id, expected_version, &encrypted)
                 .await
         }
+
+        async fn ensure_continuity_execution(
+            &self,
+            candidate: &orch8_types::continuity::ContinuityExecution,
+        ) -> Result<orch8_types::continuity::ContinuityExecution, StorageError> {
+            self.inner.continuity()?.ensure_continuity_execution(candidate).await
+        }
+
+        async fn list_instance_effect_receipts(
+            &self,
+            tenant_id: &orch8_types::ids::TenantId,
+            instance_id: orch8_types::ids::InstanceId,
+            limit: u32,
+        ) -> Result<Vec<orch8_types::continuity::EffectReceipt>, StorageError> {
+            self.inner.continuity()?.list_instance_effect_receipts(tenant_id, instance_id, limit).await
+        }
     }
 }

@@ -131,7 +131,6 @@ fn build_metadata_filter(
         (status = 200, description = "Deduplicated (idempotency key match)", body = serde_json::Value),
     )
 )]
-#[allow(clippy::too_many_lines)] // validation → release routing → idempotency → insert, one linear pipeline
 pub async fn create_instance(
     State(state): State<AppState>,
     tenant_ctx: crate::auth::OptionalTenant,
@@ -313,6 +312,14 @@ pub(crate) async fn create_instance_scoped(
         if let Some(obj) = metadata.as_object_mut() {
             obj.insert("release".to_string(), annotation);
         }
+    }
+
+    if let Ok(meta_bytes) = serde_json::to_vec(&metadata)
+        && meta_bytes.len() > 64 * 1024
+    {
+        return Err(ApiError::InvalidArgument(
+            "metadata must not exceed 64 KiB".into(),
+        ));
     }
 
     let instance = TaskInstance {
@@ -725,12 +732,13 @@ pub async fn get_instance_children(
         return Err(ApiError::NotFound(format!("instance {id}")));
     }
 
-    let children = state
+    let mut children = state
         .storage
         .get_child_instances(parent_id)
         .await
         .map_err(|e| ApiError::from_storage(e, "instances"))?;
 
+    children.truncate(1000);
     Ok(Json(children))
 }
 
@@ -760,12 +768,13 @@ pub async fn get_instance_logs(
         return Err(ApiError::NotFound(format!("instance {id}")));
     }
 
-    let logs = state
+    let mut logs = state
         .storage
         .list_step_logs(instance_id)
         .await
         .map_err(|e| ApiError::from_storage(e, "step_logs"))?;
 
+    logs.truncate(5000);
     Ok(Json(logs))
 }
 
@@ -968,7 +977,10 @@ pub async fn update_context(
 ) -> Result<impl IntoResponse, ApiError> {
     let instance_id = InstanceId::from_uuid(id);
 
-    for _ in 0..4 {
+    for attempt in 0..4u32 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(u64::from(attempt) * 25)).await;
+        }
         let instance = state
             .storage
             .get_instance(instance_id)

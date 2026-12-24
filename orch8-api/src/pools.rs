@@ -115,6 +115,19 @@ pub(crate) async fn create_pool(
 ) -> Result<(axum::http::StatusCode, Json<ResourcePool>), ApiError> {
     let tenant_id =
         crate::auth::enforce_tenant_create(&tenant_ctx, &TenantId::unchecked(req.tenant_id))?;
+    let existing = async {
+        state
+            .storage
+            .resources()?
+            .list_resource_pools(&tenant_id)
+            .await
+    }
+    .await?;
+    if existing.len() >= 50 {
+        return Err(ApiError::InvalidArgument(
+            "tenant has reached the maximum of 50 resource pools".into(),
+        ));
+    }
     let now = Utc::now();
     let pool = ResourcePool {
         id: Uuid::now_v7(),

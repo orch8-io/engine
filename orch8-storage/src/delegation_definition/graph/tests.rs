@@ -21,7 +21,6 @@ struct Catalog {
 }
 
 struct UnstableCatalog(Vec<SequenceDefinition>);
-#[async_trait]
 impl DefinitionResolver for UnstableCatalog {
     async fn resolve(
         &mut self,
@@ -66,7 +65,6 @@ async fn incoherent_catalog_versions_cannot_be_certified_as_one_cut() {
         );
     }
 }
-#[async_trait]
 impl DefinitionResolver for Catalog {
     async fn resolve(
         &mut self,

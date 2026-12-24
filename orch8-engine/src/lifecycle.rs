@@ -2,7 +2,7 @@ mod terminal;
 pub(crate) use terminal::{on_terminal, wake_parent_run};
 
 use chrono::{DateTime, Utc};
-use tracing::{info, warn};
+use tracing::{info, instrument, warn};
 
 use orch8_storage::StorageBackend;
 use orch8_types::audit::AuditLogEntry;
@@ -16,6 +16,7 @@ use crate::error::EngineError;
 /// Transition an instance to a new state, validating the transition.
 ///
 /// The transition and its audit entry commit together using the stored tenant.
+#[instrument(skip(storage), fields(%instance_id, ?from, ?to))]
 pub async fn transition_instance(
     storage: &dyn StorageBackend,
     instance_id: InstanceId,
@@ -57,6 +58,32 @@ pub async fn transition_claimed_instance(
         to,
         next_fire_at,
         &[],
+    )
+    .await
+}
+
+/// Transition an instance and atomically mark signals as delivered within
+/// the same database transaction. Prevents double-processing on crash.
+#[allow(clippy::too_many_arguments)]
+pub async fn transition_instance_delivering_signals(
+    storage: &dyn StorageBackend,
+    instance_id: InstanceId,
+    tenant_id: Option<&TenantId>,
+    from: InstanceState,
+    to: InstanceState,
+    next_fire_at: Option<DateTime<Utc>>,
+    signal_ids: &[uuid::Uuid],
+) -> Result<(), EngineError> {
+    transition_instance_inner_with_signals(
+        storage,
+        instance_id,
+        tenant_id,
+        None,
+        from,
+        to,
+        next_fire_at,
+        &[],
+        signal_ids,
     )
     .await
 }
@@ -116,7 +143,7 @@ pub async fn transition_claimed_instance_with_webhook(
     .await
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 async fn transition_instance_inner(
     storage: &dyn StorageBackend,
     instance_id: InstanceId,
@@ -127,141 +154,247 @@ async fn transition_instance_inner(
     next_fire_at: Option<DateTime<Utc>>,
     outbox_entries: &[WebhookOutboxEntry],
 ) -> Result<(), EngineError> {
-    let relay_resume = from == InstanceState::Paused
-        && to == InstanceState::Waiting
-        && orch8_storage::delegation_publication::is_proxy_instance(storage, instance_id).await?;
-    if !from.can_transition_to(to) && !relay_resume {
-        warn!(
-            instance_id = %instance_id,
-            from = %from,
-            to = %to,
-            "invalid state transition attempted"
-        );
-        return Err(EngineError::InvalidTransition {
-            instance_id,
-            from,
-            to,
-        });
-    }
+    transition_instance_inner_with_signals(
+        storage,
+        instance_id,
+        tenant_id,
+        claim_token,
+        from,
+        to,
+        next_fire_at,
+        outbox_entries,
+        &[],
+    )
+    .await
+}
 
-    let snapshot = storage.get_instance(instance_id).await?.ok_or_else(|| {
-        orch8_types::error::StorageError::NotFound {
-            entity: "instance",
-            id: instance_id.to_string(),
-        }
-    })?;
-    if tenant_id.is_some_and(|tenant| tenant != &snapshot.tenant_id) {
-        return Err(orch8_types::error::StorageError::NotFound {
-            entity: "instance",
-            id: instance_id.to_string(),
-        }
-        .into());
-    }
-    // Permanent retirement authorizes only halting this physical row. Native
-    // forward-authority predicates deliberately hide it from InstanceTx.
-    let retired_halt = to == InstanceState::Paused
-        && async {
-            storage
-                .continuity()?
-                .is_physical_instance_retired(instance_id)
-                .await
-        }
-        .await?;
-    // Cancelling a relay controls its proxy row; native workflow effects stay
-    // forbidden, and terminal delivery recognizes the proxy and skips hooks.
-    let relay_cancel = to == InstanceState::Cancelled
-        && orch8_storage::delegation_publication::is_proxy_instance(storage, instance_id).await?;
-    let updated = if relay_resume || relay_cancel || retired_halt {
-        storage
-            .commit_lifecycle_transition(orch8_storage::LifecycleTransition {
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn transition_instance_inner_with_signals<'a>(
+    storage: &'a dyn StorageBackend,
+    instance_id: InstanceId,
+    tenant_id: Option<&'a TenantId>,
+    claim_token: Option<DateTime<Utc>>,
+    from: InstanceState,
+    to: InstanceState,
+    next_fire_at: Option<DateTime<Utc>>,
+    outbox_entries: &'a [WebhookOutboxEntry],
+    signal_ids: &'a [uuid::Uuid],
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EngineError>> + Send + 'a>> {
+    Box::pin(async move {
+        let relay_resume = from == InstanceState::Paused
+            && to == InstanceState::Waiting
+            && orch8_storage::delegation_publication::is_proxy_instance(storage, instance_id)
+                .await?;
+        if !from.can_transition_to(to) && !relay_resume {
+            warn!(
+                instance_id = %instance_id,
+                from = %from,
+                to = %to,
+                "invalid state transition attempted"
+            );
+            return Err(EngineError::InvalidTransition {
                 instance_id,
-                claim_token,
                 from,
                 to,
+            });
+        }
+
+        let snapshot = storage.get_instance(instance_id).await?.ok_or_else(|| {
+            orch8_types::error::StorageError::NotFound {
+                entity: "instance",
+                id: instance_id.to_string(),
+            }
+        })?;
+        if tenant_id.is_some_and(|tenant| tenant != &snapshot.tenant_id) {
+            return Err(orch8_types::error::StorageError::NotFound {
+                entity: "instance",
+                id: instance_id.to_string(),
+            }
+            .into());
+        }
+        // Permanent retirement authorizes only halting this physical row. Native
+        // forward-authority predicates deliberately hide it from InstanceTx.
+        let retired_halt = to == InstanceState::Paused
+            && async {
+                storage
+                    .continuity()?
+                    .is_physical_instance_retired(instance_id)
+                    .await
+            }
+            .await?;
+        // Cancelling a relay controls its proxy row; native workflow effects stay
+        // forbidden, and terminal delivery recognizes the proxy and skips hooks.
+        let relay_cancel = to == InstanceState::Cancelled
+            && orch8_storage::delegation_publication::is_proxy_instance(storage, instance_id)
+                .await?;
+        let updated = if relay_resume || relay_cancel || retired_halt {
+            let ok = storage
+                .commit_lifecycle_transition(orch8_storage::LifecycleTransition {
+                    instance_id,
+                    claim_token,
+                    from,
+                    to,
+                    next_fire_at,
+                    webhooks: outbox_entries,
+                })
+                .await?;
+            for &sid in signal_ids {
+                storage.mark_signal_delivered(sid).await?;
+            }
+            ok
+        } else {
+            use orch8_types::instance_tx::{
+                InstanceChange, InstanceEventKind, InstanceTx, TxExpectation,
+            };
+            let mut changes = vec![InstanceChange::State {
+                state: to,
                 next_fire_at,
-                webhooks: outbox_entries,
-            })
-            .await?
-    } else {
-        use orch8_types::instance_tx::{
-            InstanceChange, InstanceEventKind, InstanceTx, TxExpectation,
-        };
-        let mut changes = vec![InstanceChange::State {
-            state: to,
-            next_fire_at,
-        }];
-        if to == InstanceState::Waiting {
-            let sequence = storage
-                .get_sequence(snapshot.sequence_id)
-                .await?
-                .ok_or_else(|| orch8_types::error::StorageError::NotFound {
-                    entity: "sequence",
-                    id: snapshot.sequence_id.to_string(),
-                })?;
-            changes.push(InstanceChange::Deadlines(
-                crate::scheduler::deadlines::registrations_for(storage, &snapshot, &sequence)
-                    .await?,
-            ));
-        }
-        changes.push(InstanceChange::Audit(AuditLogEntry {
-            id: uuid::Uuid::now_v7(),
-            instance_id,
-            tenant_id: snapshot.tenant_id.clone(),
-            event_type: "state_transition".into(),
-            from_state: Some(from.to_string()),
-            to_state: Some(to.to_string()),
-            block_id: None,
-            details: serde_json::Value::Null,
-            created_at: Utc::now(),
-        }));
-        if !outbox_entries.is_empty() {
-            changes.push(InstanceChange::Webhooks(outbox_entries.to_vec()));
-        }
-        match storage
-            .apply_instance_tx(&InstanceTx {
+            }];
+            if to == InstanceState::Waiting {
+                let sequence = storage
+                    .get_sequence(snapshot.sequence_id)
+                    .await?
+                    .ok_or_else(|| orch8_types::error::StorageError::NotFound {
+                        entity: "sequence",
+                        id: snapshot.sequence_id.to_string(),
+                    })?;
+                changes.push(InstanceChange::Deadlines(
+                    crate::scheduler::deadlines::registrations_for(storage, &snapshot, &sequence)
+                        .await?,
+                ));
+            }
+            if from == InstanceState::Waiting && to.is_terminal() {
+                changes.push(InstanceChange::CancelAwaits);
+            }
+            changes.push(InstanceChange::Audit(AuditLogEntry {
+                id: uuid::Uuid::now_v7(),
                 instance_id,
-                tenant_id: snapshot.tenant_id,
-                operation_id: uuid::Uuid::now_v7(),
-                expect: TxExpectation::State(from),
-                expected_updated_at: Some(snapshot.updated_at),
-                claim_token,
-                changes,
-                events: vec![(
-                    InstanceEventKind::StateChanged,
-                    serde_json::json!({"from":from,"to":to}),
-                )],
-            })
-            .await
-        {
-            Ok(_) => true,
-            Err(orch8_types::error::StorageError::Conflict(_)) => false,
-            Err(error) => return Err(error.into()),
+                tenant_id: snapshot.tenant_id.clone(),
+                event_type: "state_transition".into(),
+                from_state: Some(from.to_string()),
+                to_state: Some(to.to_string()),
+                block_id: None,
+                details: serde_json::Value::Null,
+                created_at: Utc::now(),
+            }));
+            if !outbox_entries.is_empty() {
+                changes.push(InstanceChange::Webhooks(outbox_entries.to_vec()));
+            }
+            if !signal_ids.is_empty() {
+                changes.push(InstanceChange::DeliverSignals(signal_ids.to_vec()));
+            }
+            match storage
+                .apply_instance_tx(&InstanceTx {
+                    instance_id,
+                    tenant_id: snapshot.tenant_id,
+                    operation_id: uuid::Uuid::now_v7(),
+                    expect: TxExpectation::State(from),
+                    expected_updated_at: Some(snapshot.updated_at),
+                    claim_token,
+                    changes,
+                    events: vec![(
+                        InstanceEventKind::StateChanged,
+                        serde_json::json!({"from":from,"to":to}),
+                    )],
+                })
+                .await
+            {
+                Ok(_) => true,
+                Err(orch8_types::error::StorageError::Conflict(_)) => false,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        if !updated {
+            warn!(
+                instance_id = %instance_id,
+                from = %from,
+                to = %to,
+                "state transition conflict — instance was already moved by a concurrent writer"
+            );
+            return Err(EngineError::InvalidTransition {
+                instance_id,
+                from,
+                to,
+            });
         }
-    };
-    if !updated {
-        warn!(
+
+        info!(
             instance_id = %instance_id,
             from = %from,
             to = %to,
-            "state transition conflict — instance was already moved by a concurrent writer"
+            "instance state transitioned"
         );
-        return Err(EngineError::InvalidTransition {
-            instance_id,
-            from,
-            to,
-        });
+
+        // Eager child cancellation: when a parent reaches a terminal state,
+        // immediately cancel its direct children instead of waiting for the
+        // next orphan sweep tick. The sweep remains as a crash-safety net
+        // and handles grandchildren (further nesting levels).
+        if to.is_terminal() {
+            eager_cancel_children(storage, instance_id).await;
+        }
+
+        crate::scheduler_wake::notify_borrowed(storage);
+        crate::cloud_observability::record_transition(instance_id, to, None);
+        Ok(())
+    })
+}
+
+/// Best-effort cancellation of direct children when a parent reaches a
+/// terminal state. Uses the orphan sweep's own `cancel_orphaned_children`
+/// path (which is non-recursive w.r.t. `transition_instance_inner_with_signals`)
+/// but logs eagerly here rather than waiting for the next tick.
+async fn eager_cancel_children(storage: &dyn StorageBackend, parent_id: InstanceId) {
+    use orch8_types::instance_tx::{InstanceChange, InstanceEventKind, InstanceTx, TxExpectation};
+    let children = match storage.get_child_instances(parent_id).await {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(instance_id = %parent_id, error = %e, "eager child lookup failed; orphan sweep will retry");
+            return;
+        }
+    };
+    for child in children {
+        if child.state.is_terminal() {
+            continue;
+        }
+        let tx = InstanceTx {
+            instance_id: child.id,
+            tenant_id: child.tenant_id.clone(),
+            operation_id: uuid::Uuid::now_v7(),
+            expect: TxExpectation::State(child.state),
+            expected_updated_at: Some(child.updated_at),
+            claim_token: None,
+            changes: vec![
+                InstanceChange::State {
+                    state: InstanceState::Cancelled,
+                    next_fire_at: None,
+                },
+                InstanceChange::Audit(AuditLogEntry {
+                    id: uuid::Uuid::now_v7(),
+                    instance_id: child.id,
+                    tenant_id: child.tenant_id.clone(),
+                    event_type: "state_transition".into(),
+                    from_state: Some(child.state.to_string()),
+                    to_state: Some(InstanceState::Cancelled.to_string()),
+                    block_id: None,
+                    details: serde_json::json!({"reason": "parent_terminal"}),
+                    created_at: Utc::now(),
+                }),
+            ],
+            events: vec![(
+                InstanceEventKind::StateChanged,
+                serde_json::json!({"from": child.state, "to": "Cancelled", "reason": "parent_terminal"}),
+            )],
+        };
+        if storage.apply_instance_tx(&tx).await.is_ok() {
+            info!(
+                instance_id = %child.id,
+                parent_id = %parent_id,
+                "eagerly cancelled child of terminal parent"
+            );
+            cancel_live_nodes(storage, child.id).await;
+            crate::signals::purge_live_worker_tasks(storage, child.id).await;
+        }
     }
-
-    info!(
-        instance_id = %instance_id,
-        from = %from,
-        to = %to,
-        "instance state transitioned"
-    );
-
-    crate::scheduler_wake::notify_borrowed(storage);
-    crate::cloud_observability::record_transition(instance_id, to, None);
-    Ok(())
 }
 
 /// Maximum orphans cancelled per sweep round.

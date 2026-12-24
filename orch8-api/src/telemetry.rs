@@ -149,7 +149,7 @@ pub(crate) async fn ingest_telemetry(
         .await
         .map_err(|e| {
             warn!(error = %e, "batch telemetry insert failed");
-            ApiError::Internal(format!("DB error: {e}"))
+            ApiError::from_storage(e, "telemetry")
         })?;
 
     #[allow(clippy::cast_possible_truncation)]
@@ -267,7 +267,7 @@ pub(crate) async fn ingest_errors(
         }
         Err(e) => {
             warn!(error = %e, "failed to insert error report");
-            Err(ApiError::Internal(format!("DB error: {e}")))
+            Err(ApiError::from_storage(e, "telemetry"))
         }
     }
 }
@@ -383,7 +383,6 @@ fn webhook_client() -> &'static reqwest::Client {
 /// 1. **Cooldown**: if a rollback was triggered within `cooldown_secs`, skip.
 /// 2. **Sustained breach**: if `confirmation_window_secs > 0`, also check
 ///    the error rate over that shorter window — both must exceed threshold.
-#[allow(clippy::too_many_lines)]
 async fn check_rollback(
     state: &AppState,
     tenant_id: &str,
@@ -393,7 +392,7 @@ async fn check_rollback(
         .storage
         .get_rollback_policy(tenant_id, sequence_name)
         .await
-        .map_err(|e| ApiError::Internal(format!("DB error: {e}")))?
+        .map_err(|e| ApiError::from_storage(e, "telemetry"))?
     {
         Some(p) if p.enabled => p,
         _ => return Ok(()),
@@ -407,7 +406,7 @@ async fn check_rollback(
         .storage
         .get_sequence_by_name(&tenant, &ns, sequence_name, None)
         .await
-        .map_err(|e| ApiError::Internal(format!("DB error: {e}")))?
+        .map_err(|e| ApiError::from_storage(e, "telemetry"))?
         .is_some_and(|s| {
             !s.deprecated && s.status == orch8_types::sequence::SequenceStatus::Production
         });
@@ -422,7 +421,7 @@ async fn check_rollback(
             .storage
             .list_rollback_history(Some(tenant_id), Some(sequence_name), 1)
             .await
-            .map_err(|e| ApiError::Internal(format!("DB error: {e}")))?;
+            .map_err(|e| ApiError::from_storage(e, "telemetry"))?;
         if let Some(last) = recent.first() {
             let elapsed = Utc::now()
                 .signed_duration_since(last.triggered_at)
@@ -444,7 +443,7 @@ async fn check_rollback(
         .storage
         .query_error_stats(tenant_id, sequence_name, i64::from(policy.time_window_secs))
         .await
-        .map_err(|e| ApiError::Internal(format!("DB error: {e}")))?;
+        .map_err(|e| ApiError::from_storage(e, "telemetry"))?;
     if total < i64::from(policy.min_samples.max(1)) {
         debug!(
             sequence = %sequence_name,
@@ -473,7 +472,7 @@ async fn check_rollback(
                 i64::from(policy.confirmation_window_secs),
             )
             .await
-            .map_err(|e| ApiError::Internal(format!("DB error: {e}")))?;
+            .map_err(|e| ApiError::from_storage(e, "telemetry"))?;
         #[allow(clippy::cast_precision_loss)]
         let confirmed =
             c_total > 0 && (c_failed as f64 / c_total as f64) >= policy.error_rate_threshold;
@@ -498,12 +497,34 @@ async fn check_rollback(
             "error_rate_threshold_breach",
         )
         .await
-        .map_err(|e| ApiError::Internal(format!("DB error: {e}")))?;
+        .map_err(|e| ApiError::from_storage(e, "telemetry"))?;
 
-    // Deprecate + unpublish the sequence so mobile clients stop using it on next sync.
+    execute_rollback(
+        state,
+        &tenant,
+        &ns,
+        tenant_id,
+        sequence_name,
+        error_rate,
+        &policy,
+    )
+    .await;
+
+    Ok(())
+}
+
+async fn execute_rollback(
+    state: &AppState,
+    tenant: &orch8_types::ids::TenantId,
+    ns: &orch8_types::ids::Namespace,
+    tenant_id: &str,
+    sequence_name: &str,
+    error_rate: f64,
+    policy: &orch8_types::rollback::RollbackPolicy,
+) {
     if let Ok(Some(seq)) = state
         .storage
-        .get_sequence_by_name(&tenant, &ns, sequence_name, None)
+        .get_sequence_by_name(tenant, ns, sequence_name, None)
         .await
     {
         if let Err(e) = state.storage.deprecate_sequence(seq.id).await {
@@ -518,22 +539,16 @@ async fn check_rollback(
         }
     }
 
-    // Attempt manifest regeneration so the rolled-back sequence is removed on next sync.
     if let Some(ref publisher) = state.publisher {
         match state.storage.acquire_manifest_lock(tenant_id).await {
             Err(e) => warn!(error = %e, "failed to acquire manifest lock during rollback"),
             Ok(_guard) => {
-                // Read-modify-write: drop only this sequence from the current
-                // manifest. Publishing `vec![]` here would unpublish every
-                // other sequence for the tenant (the publisher refuses when it
-                // does not know the current manifest).
                 if let Err(e) = publisher
                     .remove_from_manifest(sequence_name, chrono::Utc::now())
                     .await
                 {
                     warn!(error = %e, "failed to regenerate manifest during rollback");
                 }
-                // `_guard` drops here (success, error, or panic), releasing the lock.
             }
         }
     }
@@ -575,8 +590,6 @@ async fn check_rollback(
             }
         });
     }
-
-    Ok(())
 }
 
 // ── Dashboard Queries ──
@@ -647,7 +660,7 @@ pub(crate) async fn dashboard_queries(
         .storage
         .query_telemetry_dashboard(query_type, &tenant, start, end)
         .await
-        .map_err(|e| ApiError::Internal(format!("DB error: {e}")))?;
+        .map_err(|e| ApiError::from_storage(e, "telemetry"))?;
 
     let total: i128 = raw.iter().map(|(_, count)| i128::from(*count)).sum();
     let rows = raw
@@ -670,7 +683,7 @@ pub(crate) async fn dashboard_queries(
         .storage
         .telemetry_dashboard_coverage()
         .await
-        .map_err(|e| ApiError::Internal(format!("DB error: {e}")))?
+        .map_err(|e| ApiError::from_storage(e, "telemetry"))?
         .map(|coverage| DashboardReceipt {
             version: 1,
             tenant_id: tenant,

@@ -528,7 +528,6 @@ fn bench_flatten_blocks(c: &mut Criterion) {
 
 // ---- evaluate() tree benchmark ---------------------------------------------
 
-#[allow(clippy::too_many_lines)]
 fn bench_evaluate_deep_tree(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
 

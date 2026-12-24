@@ -20,7 +20,6 @@ impl StepHandler for Counter {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 async fn scheduler_capacity(tree: bool, straggler: bool) {
     let sqlite = Arc::new(
         orch8_storage::sqlite::SqliteStorage::in_memory()

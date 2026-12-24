@@ -291,7 +291,6 @@ async fn failed_owner_mapping_insert_rolls_back_the_engine_definition() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // Keeps hot-run pins and post-delivery cleanup in one lifecycle fixture.
 async fn withdrawal_hides_new_starts_but_pins_all_nonterminal_instances() {
     let (storage, _dir) = fixture().await;
     let a = scope(&storage, "a", "one").await;

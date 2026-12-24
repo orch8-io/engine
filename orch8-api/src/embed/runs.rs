@@ -152,7 +152,6 @@ pub(crate) struct EmbedRunList {
     ),
     security(("embed_token" = []))
 )]
-#[allow(clippy::too_many_lines)] // scan until the page is full → hydrate current steps → cursor
 pub(crate) async fn list_runs(
     State(state): State<AppState>,
     principal: EmbedPrincipal,
@@ -705,7 +704,6 @@ pub(crate) struct ResolveApprovalRequest {
     ),
     security(("embed_token" = []))
 )]
-#[allow(clippy::too_many_lines)] // decode → visibility → pending check → signal → wake → audit
 pub(crate) async fn resolve_approval(
     State(state): State<AppState>,
     principal: EmbedPrincipal,

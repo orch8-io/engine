@@ -553,7 +553,6 @@ async fn migrates_kv_versions_expiry_and_checkpoint_history_before_release() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn migrates_in_flight_state_fences_source_and_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("embedded.db");
@@ -1164,7 +1163,6 @@ fn migration_batches_measure_the_encoded_wire_length() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // Covers the upload, lost commit reply, and both receipt outcomes.
 async fn chunked_import_recovers_only_a_matching_receipt_after_a_lost_response() {
     use std::sync::{
         Arc,

@@ -105,6 +105,24 @@ async fn create_api_key(
                 .into(),
         ));
     }
+    if let Some(expires_at) = body.expires_at {
+        let now = chrono::Utc::now();
+        if expires_at <= now {
+            return Err(ApiError::InvalidArgument(
+                "expires_at must be in the future".into(),
+            ));
+        }
+    }
+    let existing = state
+        .storage
+        .list_api_keys(&TenantId::unchecked(&body.tenant_id))
+        .await
+        .map_err(|e| ApiError::from_storage(e, "api_key"))?;
+    if existing.len() >= 100 {
+        return Err(ApiError::InvalidArgument(
+            "tenant has reached the maximum of 100 API keys".into(),
+        ));
+    }
     let capabilities = if body.capabilities.is_empty() {
         vec![ApiCapability::Operator]
     } else {

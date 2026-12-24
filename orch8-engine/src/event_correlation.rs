@@ -23,8 +23,9 @@ use orch8_types::error::StorageError;
 use orch8_types::event_correlation::{
     EventEnvelope, EventStatus, EventWait, IngestOutcome, WaitStatus,
 };
-use orch8_types::ids::InstanceId;
+use orch8_types::ids::{InstanceId, TenantId};
 use orch8_types::instance::InstanceState;
+use orch8_types::instance_tx::{InstanceChange, InstanceEventKind, InstanceTx, TxExpectation};
 use orch8_types::signal::{Signal, SignalType};
 
 /// Ingest one event: deduplicate by producer identity, then try to match
@@ -196,7 +197,8 @@ async fn wake_satisfied_wait(storage: &Arc<dyn StorageBackend>, wait: &EventWait
             InstanceState::Waiting | InstanceState::Scheduled
         )
     {
-        let _ = wake_if_still_parked(storage, instance_id, instance.state).await;
+        let _ =
+            wake_if_still_parked(storage, instance_id, &instance.tenant_id, instance.state).await;
     }
     crate::scheduler_wake::notify(storage);
 }
@@ -204,16 +206,41 @@ async fn wake_satisfied_wait(storage: &Arc<dyn StorageBackend>, wait: &EventWait
 async fn wake_if_still_parked(
     storage: &Arc<dyn StorageBackend>,
     instance_id: InstanceId,
+    tenant_id: &TenantId,
     observed_state: InstanceState,
 ) -> Result<bool, StorageError> {
-    storage
-        .conditional_update_instance_state(
-            instance_id,
-            observed_state,
-            observed_state,
-            Some(Utc::now()),
-        )
-        .await
+    let tx = InstanceTx {
+        instance_id,
+        tenant_id: tenant_id.clone(),
+        operation_id: uuid::Uuid::now_v7(),
+        expect: TxExpectation::State(observed_state),
+        expected_updated_at: None,
+        claim_token: None,
+        changes: vec![InstanceChange::State {
+            state: observed_state,
+            next_fire_at: Some(Utc::now()),
+        }],
+        events: vec![(
+            InstanceEventKind::StateChanged,
+            serde_json::json!({"trigger": "event_correlation_wake"}),
+        )],
+    };
+    match storage.apply_instance_tx(&tx).await {
+        Ok(_result) => Ok(true),
+        Err(StorageError::Conflict(_)) => Ok(false),
+        Err(StorageError::Unsupported(_)) => {
+            // Fallback for backends that don't support InstanceTx.
+            storage
+                .conditional_update_instance_state(
+                    instance_id,
+                    observed_state,
+                    observed_state,
+                    Some(Utc::now()),
+                )
+                .await
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Parse `wait_for_event` params into an [`EventWait`]. Shared by the
@@ -508,9 +535,14 @@ mod tests {
             .unwrap();
 
         assert!(
-            !wake_if_still_parked(&storage, parked.id, InstanceState::Waiting)
-                .await
-                .unwrap()
+            !wake_if_still_parked(
+                &storage,
+                parked.id,
+                &parked.tenant_id,
+                InstanceState::Waiting
+            )
+            .await
+            .unwrap()
         );
         let stored = storage.get_instance(parked.id).await.unwrap().unwrap();
         assert_eq!(stored.state, InstanceState::Cancelled);

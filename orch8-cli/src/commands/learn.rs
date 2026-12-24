@@ -661,7 +661,6 @@ fn prompt(question: &str) -> Result<String> {
     Ok(answer.trim().to_ascii_lowercase())
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn run(cmd: LearnCmd) -> Result<()> {
     let steps = steps();
     let dir = cmd.dir.clone();

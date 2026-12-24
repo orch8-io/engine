@@ -486,7 +486,6 @@ impl Interp<'_> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     fn run_block(&mut self, block: &BlockDefinition, parent: &str) -> Flow {
         self.operation()?;
         let id = block_id(block).to_string();

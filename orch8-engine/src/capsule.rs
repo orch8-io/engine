@@ -182,7 +182,6 @@ pub async fn open_worker_task_count(
         .len())
 }
 
-#[allow(clippy::too_many_lines)] // protocol assembly is intentionally linear and auditable
 pub async fn export_paused_capsule(
     storage: &dyn StorageBackend,
     request: CapsuleExportRequest,
@@ -196,7 +195,6 @@ pub async fn export_paused_capsule(
 /// Assemble, encrypt, and persist a capsule without choosing how it is
 /// signed. Embedded runtimes use this boundary with host-managed signing keys,
 /// then verify the returned external signature before transport.
-#[allow(clippy::too_many_lines)] // protocol assembly is intentionally linear and auditable
 pub async fn export_paused_capsule_manifest(
     storage: &dyn StorageBackend,
     request: CapsuleExportRequest,
@@ -216,7 +214,6 @@ pub async fn export_paused_capsule_manifest_with_mobile_access(
     export_capsule_manifest(storage, request, payload_encryptor, Some(access.clone())).await
 }
 
-#[allow(clippy::too_many_lines)] // linear durable capture/seal/publication protocol
 async fn export_capsule_manifest(
     storage: &dyn StorageBackend,
     request: CapsuleExportRequest,

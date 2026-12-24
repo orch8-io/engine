@@ -241,9 +241,10 @@ async fn list_credentials(
     Query(query): Query<CredentialQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let tenant_ref = crate::auth::scoped_tenant_id(&tenant_ctx, query.tenant_id.as_deref());
+    let limit = query.limit.min(1000);
     let credentials = state
         .storage
-        .list_credentials(tenant_ref.as_ref(), query.limit)
+        .list_credentials(tenant_ref.as_ref(), limit)
         .await
         .map_err(|e| ApiError::from_storage(e, "credential"))?;
     let response: Vec<CredentialResponse> = credentials.into_iter().map(Into::into).collect();

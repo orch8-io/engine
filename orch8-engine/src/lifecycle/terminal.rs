@@ -605,7 +605,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // Keeps the cross-backend lifecycle scenario and its assertions together.
     async fn terminal_parent_wake_is_backend_and_run_fenced() {
         for backend in TestBackend::all(&BackendKind::ALL).await {
             for replaced in [false, true] {

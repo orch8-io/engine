@@ -170,7 +170,6 @@ async fn workbench_nodes(
         (status = 404, description = "Instance not found"),
     )
 )]
-#[allow(clippy::too_many_lines)] // constructs the joined view in timeline order
 pub(crate) async fn get_workbench(
     State(state): State<AppState>,
     tenant_ctx: crate::auth::OptionalTenant,

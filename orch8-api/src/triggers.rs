@@ -197,6 +197,17 @@ pub(crate) async fn create_trigger(
         ));
     }
 
+    let existing = state
+        .storage
+        .list_triggers(Some(&tenant_id), 201)
+        .await
+        .map_err(|e| ApiError::from_storage(e, "trigger"))?;
+    if existing.len() >= 200 {
+        return Err(ApiError::InvalidArgument(
+            "tenant has reached the maximum of 200 triggers".into(),
+        ));
+    }
+
     let now = chrono::Utc::now();
     let trigger = TriggerDef {
         slug: body.slug,

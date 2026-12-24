@@ -171,6 +171,11 @@ pub(crate) async fn upload_module(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let digest = WasmArtifactDigest::parse(&digest)
         .map_err(|error| ApiError::InvalidArgument(error.into()))?;
+    if bytes.len() > 32 * 1024 * 1024 {
+        return Err(ApiError::PayloadTooLarge(
+            "WASM module exceeds 32 MiB".into(),
+        ));
+    }
     if !bytes.starts_with(b"\0asm") || WasmArtifactDigest::for_bytes(&bytes) != digest {
         return Err(ApiError::InvalidArgument(
             "WASM artifact content does not match its address".into(),

@@ -197,6 +197,11 @@ pub fn build_compensation_plan_from_effects(
         });
         for receipt in block_receipts {
             let Some(rule) = rules_by_block.get(&block) else {
+                tracing::warn!(
+                    block = %block.as_str(),
+                    effect_id = %receipt.id,
+                    "compensation plan skipping committed effect with no compensation rule"
+                );
                 hazards.push(format!(
                     "NO_COMPENSATION_RULE:{}:{}",
                     block.as_str(),
@@ -227,6 +232,13 @@ pub fn build_compensation_plan_from_effects(
         hazards.push(format!("{reason}:{}:{}", receipt.block_id, receipt.id));
     }
     hazards.sort();
+    if !hazards.is_empty() {
+        tracing::warn!(
+            hazard_count = hazards.len(),
+            steps = steps.len(),
+            "compensation plan built with unresolved hazards"
+        );
+    }
     Ok(CompensationPlan { steps, hazards })
 }
 

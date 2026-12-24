@@ -63,7 +63,6 @@ const POLL_FIRE_AT_KEY: &str = "_poll_fire_at";
 ///      advances the counter and resets the body subtree to `Pending`.
 ///
 /// Returns `Ok(true)` to indicate more work; the scheduler will re-dispatch.
-#[allow(clippy::too_many_lines)]
 pub async fn execute_loop(
     storage: &(impl crate::control::ExecutionControl + ?Sized),
     _handlers: &HandlerRegistry,

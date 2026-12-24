@@ -249,7 +249,6 @@ async fn mobile_routes_flag_operator_keys_but_not_scoped_credentials() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // Keep old registration lookup and tenant checks on the same runtime history.
 async fn exact_runtime_read_reaches_old_live_registrations_and_keeps_tenant_scope() {
     use orch8_types::continuity::RuntimeKind;
     use orch8_types::ids::TenantId;
@@ -416,7 +415,6 @@ fn runtime(
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // one scenario per backend, asserted inline
 async fn device_sessions_see_only_live_delegation_destinations_reduced_to_matching_facts() {
     use orch8_types::continuity::RuntimeKind;
     const DELEGATION: &str = "orch8.delegation";
@@ -562,7 +560,6 @@ async fn device_sessions_see_only_live_delegation_destinations_reduced_to_matchi
 /// return the plaintext to the caller. A stored `device` key ships inside
 /// an app, so that is opt-in (`ORCH8_MOBILE_SYNC_RESOLVE_CREDENTIALS`).
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // one scenario per backend, asserted inline
 async fn stored_device_keys_get_resolved_credentials_only_when_opted_in() {
     let client = Client::new();
     for resolve in [false, true] {

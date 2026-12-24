@@ -288,7 +288,6 @@ async fn encrypted_credential_grants_resolve_without_copying_secret_material_int
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // One complete restart/restore scenario for both causes.
 async fn runtime_sdk_downgrade_and_missing_binding_defer_without_business_retries() {
     use orch8_types::{
         clock::{Clock, ManualClock, SharedClock},

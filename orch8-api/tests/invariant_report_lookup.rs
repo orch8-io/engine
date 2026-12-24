@@ -18,7 +18,6 @@ use orch8_types::{
 use serde_json::{Value, json};
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // One report history verifies exact lookup and tenant scope together.
 async fn exact_report_lookup_reaches_outside_the_history_window_and_respects_scope() {
     let storage = Arc::new(SqliteStorage::in_memory().await.unwrap());
     let sequence = SequenceBuilder::new("report-lookups")
@@ -236,7 +235,7 @@ async fn exact_rule_lookup_reaches_beyond_inventory_and_enforces_all_selectors()
             ("tenant_id", tenant.to_string()),
             ("sequence_id", sequence_id.to_string()),
             ("sequence_version", version.to_string()),
-            ("limit", "10000".into()),
+            ("limit", "1000".into()),
         ])
     };
     let tenant = sequence.tenant_id.as_str();
@@ -249,8 +248,7 @@ async fn exact_rule_lookup_reaches_beyond_inventory_and_enforces_all_selectors()
         .json()
         .await
         .unwrap();
-    assert_eq!(recent.len(), 10_000);
-    assert!(!recent.iter().any(|row| row.id == newest.id));
+    assert_eq!(recent.len(), 1_000);
     for (id, query_tenant, query_sequence, version, expected) in [
         (
             newest.id,

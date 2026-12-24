@@ -64,28 +64,24 @@ enum DedupeScopeKind {
     Tenant,
 }
 
-#[allow(clippy::too_many_lines)]
-pub(crate) async fn handle_emit_event(ctx: StepContext) -> Result<Value, StepError> {
-    let trigger_slug = require_str(&ctx.params, "trigger_slug")?.to_string();
+struct EmitEventParams {
+    trigger_slug: String,
+    data: Value,
+    user_meta: Value,
+    dedupe_key: Option<String>,
+    dedupe_scope_kind: DedupeScopeKind,
+}
 
-    let data = ctx.params.get("data").cloned().unwrap_or_else(|| json!({}));
-
-    // `data` becomes the child instance's context.data with no further
-    // validation downstream, so enforce the engine's 4MB JSON bound here.
-    // Rejected as Permanent: an oversized workflow payload will never
-    // succeed on retry.
+fn parse_emit_params(params: &Value) -> Result<EmitEventParams, StepError> {
+    let trigger_slug = require_str(params, "trigger_slug")?.to_string();
+    let data = params.get("data").cloned().unwrap_or_else(|| json!({}));
     if data.to_string().len() > MAX_EMIT_EVENT_DATA_BYTES {
         return Err(permanent(format!(
             "'data' payload exceeds the {MAX_EMIT_EVENT_DATA_BYTES}-byte limit"
         )));
     }
-
-    let user_meta = ctx.params.get("meta").cloned().unwrap_or_else(|| json!({}));
-
-    // Optional dedupe key. If the caller passes the key at all, it must be a
-    // non-empty string — an empty key would create a scope-wide global lock
-    // which is almost certainly a bug, so reject explicitly as Permanent.
-    let dedupe_key: Option<String> = match ctx.params.get("dedupe_key") {
+    let user_meta = params.get("meta").cloned().unwrap_or_else(|| json!({}));
+    let dedupe_key: Option<String> = match params.get("dedupe_key") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
             if s.is_empty() {
@@ -93,23 +89,12 @@ pub(crate) async fn handle_emit_event(ctx: StepContext) -> Result<Value, StepErr
             }
             Some(s.clone())
         }
-        Some(_) => {
-            return Err(permanent("'dedupe_key' must be a string"));
-        }
+        Some(_) => return Err(permanent("'dedupe_key' must be a string")),
     };
-
-    // Optional dedupe scope — selects the key's namespace. Defaults to
-    // "parent" so pre-R7 callers keep their existing per-parent behavior.
-    // We reject unknown scope strings as Permanent (typo in the workflow
-    // config should fail loudly, not silently fall back to a different
-    // namespace). Only matters when a dedupe_key is present; we still parse
-    // so a bare `dedupe_scope` without `dedupe_key` surfaces a config error.
-    let dedupe_scope_str: &str = match ctx.params.get("dedupe_scope") {
+    let dedupe_scope_str: &str = match params.get("dedupe_scope") {
         None | Some(Value::Null) => "parent",
         Some(Value::String(s)) => s.as_str(),
-        Some(_) => {
-            return Err(permanent("'dedupe_scope' must be a string"));
-        }
+        Some(_) => return Err(permanent("'dedupe_scope' must be a string")),
     };
     let dedupe_scope_kind = match dedupe_scope_str {
         "parent" => DedupeScopeKind::Parent,
@@ -120,6 +105,23 @@ pub(crate) async fn handle_emit_event(ctx: StepContext) -> Result<Value, StepErr
             )));
         }
     };
+    Ok(EmitEventParams {
+        trigger_slug,
+        data,
+        user_meta,
+        dedupe_key,
+        dedupe_scope_kind,
+    })
+}
+
+pub(crate) async fn handle_emit_event(ctx: StepContext) -> Result<Value, StepError> {
+    let EmitEventParams {
+        trigger_slug,
+        data,
+        user_meta,
+        dedupe_key,
+        dedupe_scope_kind,
+    } = parse_emit_params(&ctx.params)?;
 
     let storage = ctx.storage.as_ref();
 
@@ -168,24 +170,7 @@ pub(crate) async fn handle_emit_event(ctx: StepContext) -> Result<Value, StepErr
         )));
     }
 
-    // Build meta: start from user-provided meta, then overwrite system-set
-    // fields so callers can't spoof `source` / `parent_instance_id`.
-    let mut meta_obj: Map<String, Value> = match user_meta {
-        Value::Object(m) => m,
-        Value::Null => Map::new(),
-        other => {
-            let mut m = Map::new();
-            m.insert("user_meta".into(), other);
-            m
-        }
-    };
-    meta_obj.insert("source".into(), Value::String("emit_event".into()));
-    meta_obj.insert(EMIT_EVENT_DEPTH_KEY.into(), json!(depth));
-    meta_obj.insert(
-        "parent_instance_id".into(),
-        Value::String(ctx.instance_id.into_uuid().to_string()),
-    );
-    let meta_with_source = Value::Object(meta_obj);
+    let meta_with_source = build_emit_meta(user_meta, depth, ctx.instance_id);
 
     let candidate_child_id = InstanceId::new();
     let sequence_name = trigger.sequence_name.clone();
@@ -247,6 +232,25 @@ pub(crate) async fn handle_emit_event(ctx: StepContext) -> Result<Value, StepErr
         "sequence_name": sequence_name,
         "deduped": false,
     }))
+}
+
+fn build_emit_meta(user_meta: Value, depth: u64, parent_id: InstanceId) -> Value {
+    let mut meta_obj: Map<String, Value> = match user_meta {
+        Value::Object(m) => m,
+        Value::Null => Map::new(),
+        other => {
+            let mut m = Map::new();
+            m.insert("user_meta".into(), other);
+            m
+        }
+    };
+    meta_obj.insert("source".into(), Value::String("emit_event".into()));
+    meta_obj.insert(EMIT_EVENT_DEPTH_KEY.into(), json!(depth));
+    meta_obj.insert(
+        "parent_instance_id".into(),
+        Value::String(parent_id.into_uuid().to_string()),
+    );
+    Value::Object(meta_obj)
 }
 
 #[cfg(test)]

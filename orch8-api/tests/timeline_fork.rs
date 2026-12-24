@@ -633,7 +633,6 @@ async fn fork_with_injected_signals_enqueues_before_arming() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // One rendezvous covers staging, claim exclusion and cancellation ordering.
 async fn fork_stages_paused_and_only_arms_if_finalization_wins() {
     use orch8_storage::{StorageBackend, testing::faulty::FaultStorage};
     use orch8_types::filter::{InstanceFilter, Pagination};

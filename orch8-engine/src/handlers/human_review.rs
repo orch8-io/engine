@@ -45,7 +45,6 @@ use orch8_types::error::StepError;
 
 use super::StepContext;
 
-#[allow(clippy::too_many_lines)]
 pub async fn handle_human_review(ctx: StepContext) -> Result<Value, StepError> {
     let review_data = ctx
         .params

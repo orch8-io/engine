@@ -73,7 +73,6 @@ impl TimelineEvent {
     params(("id" = Uuid, Path, description = "Physical instance UUID")),
     responses((status = 200, description = "Allowlisted worker and runtime events suitable for export", body = RuntimeTimeline))
 )]
-#[allow(clippy::too_many_lines)] // Assemble one bounded, chronologically ordered trace from compatible histories.
 pub(crate) async fn get_timeline(
     State(state): State<AppState>,
     tenant_ctx: OptionalTenant,

@@ -16,7 +16,7 @@ pub(super) async fn apply(
     fingerprint: &str,
 ) -> Result<InstanceTxResult, StorageError> {
     super::release_activation::require(store).await?;
-    crate::instance_tx::validate(command)?;
+    let _ = crate::instance_tx::validate(command)?;
     let mut tx = begin(store).await?;
     let outcome: Result<InstanceTxResult, StorageError> = async {
     // Receipts are immutable and scoped by tenant, physical instance and
@@ -105,6 +105,16 @@ pub(super) async fn apply(
                 runtime.started_at = None;
                 next_state = orch8_types::instance::InstanceState::Scheduled;
                 next_fire = Some(Utc::now());
+            }
+            InstanceChange::DeliverSignals(signal_ids) => {
+                for signal_id in signal_ids {
+                    sqlx::query(sqlx::AssertSqlSafe(sql("UPDATE signal_inbox SET delivered=1,delivered_at=?2 WHERE id=?1 AND delivered=0")))
+                        .bind(db_id(*signal_id)).bind(db_time(Utc::now())).execute(&mut *tx).await?;
+                }
+            }
+            InstanceChange::CancelAwaits => {
+                sqlx::query(sqlx::AssertSqlSafe(sql("UPDATE instance_awaits SET status='cancelled' WHERE instance_id=?1 AND status='pending'")))
+                    .bind(db_id(command.instance_id.into_uuid())).execute(&mut *tx).await?;
             }
             InstanceChange::Resume { blocks, context, signals } => {
                 if !matches!(instance.state, orch8_types::instance::InstanceState::Failed | orch8_types::instance::InstanceState::Paused | orch8_types::instance::InstanceState::Completed | orch8_types::instance::InstanceState::Cancelled) {

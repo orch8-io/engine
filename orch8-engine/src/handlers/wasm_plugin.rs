@@ -1501,11 +1501,11 @@ pub async fn handle_wasm_plugin(_ctx: StepContext, _wasm_path: &str) -> Result<V
 #[allow(clippy::match_wildcard_for_single_variants)]
 mod tests {
     use super::*;
-    use orch8_storage::OptionalCapabilities as _;
 
     #[cfg(feature = "wasm")]
     #[tokio::test]
     async fn prewarm_validates_cleanup_pins_and_rejects_wrong_module_abi() {
+        use orch8_storage::OptionalCapabilities as _;
         use orch8_storage::{artifacts::ObjectArtifactStore, sqlite::SqliteStorage};
         use orch8_types::plugin::{WASM_ARTIFACT_SOURCE_PREFIX, WasmArtifactDigest};
 

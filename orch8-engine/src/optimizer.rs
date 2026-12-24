@@ -659,7 +659,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)] // one table row per block kind
     fn child_edges_point_at_each_child_with_semantic_roles() {
         let pair = |role: &str, child: &str| (role.to_owned(), child.to_owned());
         let cases = vec![

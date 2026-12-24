@@ -461,7 +461,6 @@ impl CircuitBreakerRegistry {
     /// An Open upsert/success delete and its receipt commit together under the
     /// same ordered persistence mutex as in-process transitions. Closed counts
     /// retain the registry's existing reset-on-restart contract.
-    #[allow(clippy::too_many_lines)]
     pub async fn worker_report_event(
         &self,
         storage: &dyn StorageBackend,

@@ -2267,7 +2267,6 @@ async fn free_text_reply_is_interpreted_onto_a_choice() {
 /// router branch and a `when` guard, and its choice can template another
 /// step's params (e.g. an `llm_call` model).
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn jev_step_output_drives_router_and_when_guard() {
     use crate::handlers::jev::tests::mock_jev;
     let (base, _, _) = mock_jev(

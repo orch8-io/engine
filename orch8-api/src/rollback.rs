@@ -159,7 +159,7 @@ pub(crate) async fn get_policy(
         .storage
         .get_rollback_policy(&tenant, &sequence_name)
         .await
-        .map_err(|e| ApiError::Internal(format!("DB error: {e}")))?
+        .map_err(|e| ApiError::from_storage(e, "rollback"))?
         .ok_or_else(|| ApiError::NotFound(format!("rollback_policy {sequence_name}")))?;
 
     enforce_tenant_access(
@@ -183,7 +183,7 @@ pub(crate) async fn list_policies(
         .storage
         .list_rollback_policies(tenant, 100)
         .await
-        .map_err(|e| ApiError::Internal(format!("DB error: {e}")))?;
+        .map_err(|e| ApiError::from_storage(e, "rollback"))?;
 
     Ok(Json(
         policies.into_iter().map(PolicyResponse::from).collect(),
@@ -210,7 +210,7 @@ pub(crate) async fn delete_policy(
         .storage
         .delete_rollback_policy(&tenant, &sequence_name)
         .await
-        .map_err(|e| ApiError::Internal(format!("DB error: {e}")))?;
+        .map_err(|e| ApiError::from_storage(e, "rollback"))?;
 
     Ok(StatusCode::NO_CONTENT)
 }

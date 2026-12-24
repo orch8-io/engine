@@ -296,6 +296,18 @@ fn every_storage_trait_method_is_intercepted() {
         "../../../orch8-push/src/outbox.rs"
     )));
     for source in [
+        include_str!("../traits/sequence.rs"),
+        include_str!("../traits/instance.rs"),
+        include_str!("../traits/execution_tree.rs"),
+        include_str!("../traits/output.rs"),
+        include_str!("../traits/signal.rs"),
+        include_str!("../traits/worker.rs"),
+        include_str!("../traits/scheduling.rs"),
+        include_str!("../traits/admin.rs"),
+        include_str!("../traits/telemetry.rs"),
+        include_str!("../traits/attention.rs"),
+        include_str!("../traits/ai.rs"),
+        include_str!("../traits/tenancy.rs"),
         include_str!("../capabilities/continuity.rs"),
         include_str!("../capabilities/mobile_sync.rs"),
         include_str!("../capabilities/resource.rs"),

@@ -514,7 +514,6 @@ async fn create_command_delivered_on_sync() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn full_round_trip() {
     let srv = spawn_test_server_with_mobile_sync().await;
     let client = reqwest::Client::new();

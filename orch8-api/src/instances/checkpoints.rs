@@ -1,7 +1,7 @@
 //! Checkpoint save/list/latest/prune handlers.
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::Utc;
@@ -90,22 +90,34 @@ pub async fn save_checkpoint(
     ))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct CheckpointListQuery {
+    #[serde(default = "default_checkpoint_limit")]
+    limit: u32,
+}
+const fn default_checkpoint_limit() -> u32 {
+    100
+}
+const MAX_CHECKPOINT_LIMIT: u32 = 500;
+
 #[utoipa::path(get, path = "/instances/{id}/checkpoints", tag = "instances",
-    params(("id" = Uuid, Path, description = "Instance ID")),
+    params(("id" = Uuid, Path, description = "Instance ID"), ("limit" = Option<u32>, Query)),
     responses((status = 200, description = "List of checkpoints", body = Vec<orch8_types::checkpoint::Checkpoint>))
 )]
 pub async fn list_checkpoints(
     State(state): State<AppState>,
     tenant_ctx: crate::auth::OptionalTenant,
     Path(id): Path<Uuid>,
+    Query(query): Query<CheckpointListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     verify_read_access(&state, &tenant_ctx, id).await?;
 
+    let limit = query.limit.min(MAX_CHECKPOINT_LIMIT);
     let checkpoints = async {
         state
             .storage
             .resources()?
-            .list_checkpoints(InstanceId::from_uuid(id), 100)
+            .list_checkpoints(InstanceId::from_uuid(id), limit)
             .await
     }
     .await

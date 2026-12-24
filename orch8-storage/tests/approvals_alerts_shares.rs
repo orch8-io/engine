@@ -45,7 +45,6 @@ fn token(
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn approval_tokens_are_single_use_per_gate_and_expire() {
     for backend in backends().await {
         let (name, s) = (backend.name(), std::sync::Arc::clone(&backend.storage));

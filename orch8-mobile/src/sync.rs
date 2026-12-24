@@ -717,7 +717,6 @@ impl SyncOrchestrator {
     /// Returns `(added, updated, skipped, signature_failures, retryable_skips)`
     /// where `retryable_skips` counts entries skipped for a transient reason
     /// (download failure) that must not advance the manifest cursor.
-    #[allow(clippy::too_many_lines)]
     async fn download_and_verify_sequences(
         &self,
         manifest_url: &str,

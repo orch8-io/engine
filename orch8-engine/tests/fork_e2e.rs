@@ -49,7 +49,6 @@ async fn tick_until(
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // one linear scenario: run, fork, re-run, assert
 async fn fork_from_middle_block_reruns_only_the_tail_with_patched_context() {
     // Per-step execution counters so we can prove what (re-)ran on the fork.
     let s1_runs = Arc::new(AtomicU32::new(0));

@@ -790,6 +790,7 @@ jobs:
     permissions:
       contents: write
       actions: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -806,6 +807,15 @@ jobs:
         run: python3 scripts/check-release-assets.py artifacts "$GITHUB_REF_NAME"
       - name: Record Rust lockfile checksum
         run: sha256sum Cargo.lock > artifacts/Cargo.lock.sha256
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@3454372be43e8dd44c6a73b22b7a1424a3ad3ceb # v3.9.1
+
+      - name: Sign release artifacts
+        run: |
+          for f in artifacts/*.tar.gz; do
+            cosign sign-blob --yes --bundle "${f}.bundle" "$f"
+          done
 
       - name: Create release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4

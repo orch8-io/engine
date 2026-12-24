@@ -251,7 +251,6 @@ mod listener {
 
     /// Run the Redis Streams listener until cancelled.
     // One reconnect/read/claim state machine kept in one place.
-    #[allow(clippy::too_many_lines)]
     pub async fn run(
         storage: Arc<dyn StorageBackend>,
         trigger: TriggerDef,

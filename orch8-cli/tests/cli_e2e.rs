@@ -1128,7 +1128,6 @@ fn handler_scaffold_supports_native_and_python_output_types() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::too_many_lines)] // Exercise both integrity failures in one database.
 async fn verify_externalized_integrity_reports_missing_and_wrong_owner_without_exposing_data() {
     use orch8_storage::encrypting::EncryptingStorage;
     use orch8_storage::externalizing::ref_key;
@@ -1326,7 +1325,6 @@ async fn signed_backup_integrity_cli_uses_an_out_of_band_trusted_key() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn recipient_encrypted_backup_round_trips_only_with_an_authorized_key() {
     use orch8_storage::AdminStore as _;
     use orch8_storage::sqlite::SqliteStorage;
@@ -1496,7 +1494,6 @@ async fn streamed_restore_integrity_rejects_a_damaged_trailer_before_opening_tar
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::too_many_lines)]
 async fn streamed_backup_integrity_archives_many_large_outputs() {
     use orch8_storage::sqlite::SqliteStorage;
     use orch8_storage::testing::fixtures::{InstanceBuilder, SequenceBuilder};
@@ -1731,7 +1728,6 @@ async fn checkpoint_backup_integrity_preserves_latest_and_historical_selection()
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn signal_inbox_backup_preserves_delivery_order_and_deduplication() {
     use chrono::{Duration, Utc};
     use orch8_storage::sqlite::SqliteStorage;
@@ -1852,7 +1848,6 @@ async fn signal_inbox_backup_preserves_delivery_order_and_deduplication() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::too_many_lines)]
 async fn instance_kv_backup_resumes_waiting_workflow_with_original_state() {
     use chrono::{Duration, Utc};
     use orch8::{Clock, CreateInstanceOptions, Engine, ManualClock, SharedClock, Storage};
@@ -2498,7 +2493,6 @@ fn imported_definition(sandbox: &Sandbox) -> orch8_types::sequence::SequenceDefi
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn step_functions_routes_typed_errors_through_ordered_catchers() {
     use orch8::{CreateInstanceOptions, Engine, Storage};
     use orch8_types::{context::ExecutionContext, error::StepError, instance::InstanceState};
@@ -2677,7 +2671,6 @@ async fn step_functions_ordered_retries_keep_independent_budgets_after_reopen() 
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn step_functions_full_jitter_restores_the_chosen_retry_deadline() {
     use chrono::{Duration, Timelike, Utc};
     use orch8::{CreateInstanceOptions, Engine, ManualClock, SharedClock, Storage};
@@ -2790,7 +2783,6 @@ async fn step_functions_full_jitter_restores_the_chosen_retry_deadline() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn step_functions_item_selector_materializes_values_and_indexes_per_iteration() {
     use orch8::{CreateInstanceOptions, Engine, Storage};
     use orch8_types::context::ExecutionContext;
@@ -2870,7 +2862,6 @@ async fn step_functions_item_selector_materializes_values_and_indexes_per_iterat
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn step_functions_result_selector_runs_before_result_path() {
     use orch8::{CreateInstanceOptions, Engine, StepContext, Storage};
     use orch8_types::context::ExecutionContext;
@@ -2966,7 +2957,6 @@ async fn step_functions_result_selector_runs_before_result_path() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn step_functions_intrinsics_import_and_run_with_typed_results() {
     use orch8::{CreateInstanceOptions, Engine, Storage};
     use orch8_types::context::ExecutionContext;
@@ -3054,7 +3044,6 @@ async fn step_functions_intrinsics_import_and_run_with_typed_results() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::too_many_lines)]
 async fn step_functions_dynamic_wait_keeps_original_deadline_across_reopen() {
     use chrono::{Duration, Timelike, Utc};
     use orch8::{Clock, CreateInstanceOptions, Engine, ManualClock, SharedClock, Storage};
@@ -3221,7 +3210,6 @@ async fn state_schema_fences_rejected_writes_before_they_commit() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // Verify the complete export and empty-store restore.
 async fn artifact_backup_restores_original_output_references_into_an_empty_store() {
     use orch8::{CreateInstanceOptions, Engine, Storage};
     use orch8_storage::{

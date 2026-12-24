@@ -416,7 +416,6 @@ const fn json_type_name(v: &Value) -> &'static str {
 
 /// Handlers not covered by built-ins or enabled plugins need a live,
 /// version-compatible worker.
-#[allow(clippy::too_many_lines)] // one coverage rule per handler source, kept together
 fn check_handlers(
     seq: &SequenceDefinition,
     refs: &SequenceRefs,

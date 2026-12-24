@@ -582,7 +582,6 @@ orch8_storage::backend_test!(async fn later_task_failure_cannot_overtake_a_lease
     later_failure_waits_for_earlier_report(b, true).await;
 });
 
-#[allow(clippy::too_many_lines)] // Keeps issued claims, DB accounting and live projection assertions in one race scenario.
 async fn preexisting_out_of_order_claim(b: orch8_storage::testing::backends::TestBackend) {
     use orch8_storage::testing::{backends::RawPool, faulty::FaultStorage};
     use orch8_types::circuit_breaker::BreakerState;

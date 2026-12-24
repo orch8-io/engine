@@ -155,7 +155,6 @@ impl InstanceLifecycleManager {
     }
 
     /// Start a new workflow instance.
-    #[allow(clippy::too_many_lines)]
     pub async fn start(
         &self,
         sequence_name: &str,

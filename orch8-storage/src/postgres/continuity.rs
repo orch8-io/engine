@@ -2663,7 +2663,6 @@ impl crate::ContinuityStore for PostgresStorage {
         Ok(result.rows_affected() == 1)
     }
 
-    #[allow(clippy::too_many_lines)] // one atomic SQL transaction
     async fn commit_live_migration_transition(
         &self,
         transition: LiveMigrationTransition<'_>,

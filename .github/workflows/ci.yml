@@ -39,9 +39,44 @@ jobs:
       - name: Check MSRV
         run: cargo check --locked --workspace
 
+  stable:
+    name: Stable Rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SQLX_OFFLINE: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Check on latest stable
+        run: cargo check --locked --workspace
+
+  nightly-canary:
+    name: Nightly Rust (canary)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 20
+    env:
+      SQLX_OFFLINE: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Check on nightly
+        run: cargo check --workspace
+
   release-contracts:
     name: Release Contracts
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -114,7 +149,7 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
       - name: Supply chain (licenses + advisories)
         run: |
-          cargo install --locked "cargo-deny@^0.19"
+          cargo install --locked "cargo-deny@0.19.3"
           cargo deny --locked check
           # The default workspace graph omits optional features and the
           # standalone Node/Python/fuzz workspaces have independent lockfiles.
@@ -123,10 +158,20 @@ jobs:
           cargo deny --locked --manifest-path packages/node-native/Cargo.toml check advisories
           cargo deny --locked --manifest-path packages/python-native/Cargo.toml check advisories
           cargo deny --locked --manifest-path fuzz/Cargo.toml check advisories
+      - name: SBOM (CycloneDX)
+        run: |
+          cargo install --locked cargo-cyclonedx
+          cargo cyclonedx --all --format json
+      - name: Upload SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: "**/bom.json"
+          retention-days: 90
 
   node-runtime:
     name: Native host runtimes
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       SQLX_OFFLINE: true
@@ -154,7 +199,7 @@ jobs:
 
   python-runtime:
     name: Python host runtime
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       SQLX_OFFLINE: true
@@ -193,9 +238,7 @@ jobs:
   test:
     name: Unit Tests
     runs-on: ubuntu-24.04
-    # Cold run 40794849657 spent 35 minutes building before the full suite;
-    # tests were still progressing without assertion failures at the 70m cutoff.
-    timeout-minutes: 100
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:16
@@ -438,7 +481,7 @@ jobs:
 
   embed:
     name: Web embed SDK
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -468,13 +511,13 @@ jobs:
 
   dashboard:
     name: Dashboard
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           cache-dependency-path: dashboard/package-lock.json
       - name: Install locked dependencies
@@ -502,7 +545,7 @@ jobs:
 
   email-classifier:
     name: Email Classifier Example
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
       run:
@@ -550,7 +593,7 @@ jobs:
       - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           cache-dependency-path: tests/e2e/package-lock.json
       - name: Install protoc & psql
@@ -586,7 +629,7 @@ jobs:
 
   docker-smoke:
     name: Docker Smoke Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # A cold image build (new workspace manifests invalidate the dependency
     # layer cache) of the full workspace takes longer than 30 minutes.
     timeout-minutes: 45
@@ -718,7 +761,7 @@ jobs:
   # and shallow crashes. Deep runs stay a scheduled/local activity.
   fuzz-smoke:
     name: Fuzz Smoke (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # A cold cargo-fuzz compile can exceed 10 minutes before the bounded
     # 60-second fuzz pass begins.
     timeout-minutes: 20

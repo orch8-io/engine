@@ -337,7 +337,6 @@ mod listener {
     }
 
     /// Run the SQS listener until cancelled.
-    #[allow(clippy::too_many_lines)]
     pub async fn run(
         storage: Arc<dyn StorageBackend>,
         trigger: TriggerDef,

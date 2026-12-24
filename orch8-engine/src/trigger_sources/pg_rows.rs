@@ -546,7 +546,6 @@ mod listener {
     /// Run the Postgres row-change listener until cancelled.
     // One reconnect/consume state machine; splitting it would scatter the
     // lease/cursor invariants across helpers.
-    #[allow(clippy::too_many_lines)]
     pub async fn run(
         storage: Arc<dyn StorageBackend>,
         trigger: TriggerDef,

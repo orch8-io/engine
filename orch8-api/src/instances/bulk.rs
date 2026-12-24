@@ -110,6 +110,15 @@ pub async fn bulk_reschedule(
             "bulk operations require a tenant_id".into(),
         ));
     }
+    if let Some(ref states) = req.filter.states {
+        for s in states {
+            if s.is_terminal() {
+                return Err(ApiError::InvalidArgument(format!(
+                    "bulk_reschedule cannot target terminal state {s}"
+                )));
+            }
+        }
+    }
     let metadata = metadata_filter(&req.filter);
     let filter = InstanceFilter {
         sub_tenant: None,

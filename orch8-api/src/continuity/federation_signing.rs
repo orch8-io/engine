@@ -73,7 +73,6 @@ pub(crate) async fn read(
         (status = 409, description = "The signing request conflicts with current state or a stored signature")
     )
 )]
-#[allow(clippy::too_many_lines)] // review, signing, and durable replay follow the same protocol
 pub(crate) async fn sign(
     State(state): State<AppState>,
     tenant_ctx: OptionalTenant,

@@ -46,6 +46,7 @@ pub(crate) mod prompts;
 pub(crate) mod public_http;
 pub mod queue_dispatch;
 pub mod queue_routing;
+pub mod rate_limit;
 pub mod receipts;
 pub mod releases;
 pub mod request_id;
@@ -231,11 +232,12 @@ impl ContinuityCrypto {
     pub fn from_master_key(hex_key: &str) -> Result<Self, String> {
         use sha2::{Digest, Sha256};
 
-        let payload_encryptor = orch8_types::encryption::FieldEncryptor::from_hex_key(hex_key)
+        let hex_lower = hex_key.to_ascii_lowercase();
+        let payload_encryptor = orch8_types::encryption::FieldEncryptor::from_hex_key(&hex_lower)
             .map_err(|error| error.to_string())?;
         let mut signing_hasher = Sha256::new();
         signing_hasher.update(b"orch8-continuity-signing-v1\0");
-        signing_hasher.update(hex_key.as_bytes());
+        signing_hasher.update(hex_lower.as_bytes());
         let digest = signing_hasher.finalize();
         let seed: [u8; 32] = digest
             .as_slice()

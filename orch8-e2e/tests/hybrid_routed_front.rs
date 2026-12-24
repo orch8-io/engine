@@ -60,7 +60,6 @@ fn hybrid_executors_through_a_header_routed_front() {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn run(backend: &Backend) {
     let cloud = Cloud::start_with(
         backend,
