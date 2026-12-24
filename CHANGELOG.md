@@ -9,10 +9,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 0.8.1 candidate
 
-- Validate storage encryption and PostgreSQL migration history before writer activation.
-- Remove settled terminal evidence on purge and reserve retired instance IDs.
-- Bound event replay reads during commit bursts and surface partial failures in execution details.
-- Qualify release archives on main before tagging. Promote the stable container after installation checks.
+#### Upgrade and client compatibility
+
+- `GET /workers/tasks` and `GET /sequences.json` now return a page with
+  `items` and `has_more`. Clients that expect a JSON array should read
+  `items`. Both endpoints return at most 1,000 entries per request.
+- gRPC instance creation ignores dry-run flags and logs a warning. Use
+  REST for dry runs to avoid starting a live execution.
+- Apply migration 186 before activating writers. Startup validates storage
+  encryption and PostgreSQL migration history, including checksums and
+  success flags, even with automatic migrations disabled. See the
+  [deployment guide](docs/DEPLOYMENT.md) for cutover and restore instructions.
+
+#### Execution, storage and dashboard
+
+- Commit pause, resume and immediate cancellation transitions together
+  with signal delivery on SQLite and PostgreSQL. Fix PostgreSQL cancellation
+  failures by binding boolean values when marking signals delivered.
+- Purge settled terminal instances together with their frozen data, events
+  and transaction receipts. Keep evidence for unresolved work and permanently
+  reserve purged instance IDs to prevent replay.
+- Limit event replay reads during bursts. The dashboard reports partial
+  execution data failures and lets operators resume at the earliest retained
+  event when a cursor expires.
+- Look up dispatch metadata for the exact queue. Fail fast for 60 seconds
+  after a federation peer returns five consecutive availability errors.
+- Allow sequence unpublishing in a specified namespace. Reject terminal
+  state filters when bulk rescheduling instances.
+
+#### API limits and security
+
+- Add per-tenant request limits with defaults of 500 reads and 100 mutations
+  per second. Configure them with `ORCH8_RATE_LIMIT_READS` and
+  `ORCH8_RATE_LIMIT_MUTATIONS`.
+- Limit each tenant to 100 API keys, 100 alert rules, 200 triggers, 500 cron
+  schedules and 50 resource pools. Bound credential, sequence version,
+  audit log and checkpoint responses.
+- Validate sequence names, namespaces, custom signal names and session
+  expiry. Limit WebAssembly uploads to 32 MiB and credential resolution
+  to 32 levels. Add default headers against content sniffing and framing.
+
+#### Packaging, maintenance and tests
+
+- Qualify release archives and Windows distributions on main before
+  tagging. Reject empty packages and symlinked assets. Promote the stable
+  container after installation checks. Align SDK and Helm versions with 0.8.1.
+- Add rollback scripts for earlier migrations and make activation checks
+  compatible across PostgreSQL client versions.
+- Split storage traits, configuration, server startup and continuity code
+  into focused modules. Refresh Rust and dashboard dependencies, lockfiles
+  and the OpenAPI fingerprint. Keep the dashboard on TypeScript 6.
+- Update the E2E client to unwrap worker-task pages. Isolate worker parity
+  fixtures by instance, start native test deadlines after callback entry
+  and allow Swift simulator startup before token deadlines.
+- Pin CI runners and timeouts, update cargo-deny to 0.22.3, isolate Python
+  checks and add a nightly Rust compatibility check.
+- Bound benchmark requests by trial deadlines, verify sample counts and
+  unique IDs, and archive throughput, executor scaling and crash recovery
+  results.
 
 ## [0.8.0] — 2026-12-12
 
