@@ -983,7 +983,10 @@ export class Orch8Client {
   async listWorkerTasks(
     query: Record<string, unknown> = {},
   ): Promise<WorkerTask[]> {
-    return this.#get<WorkerTask[]>(`/workers/tasks${toQuery(query)}`);
+    const res = await this.#get<{ items: WorkerTask[]; has_more: boolean }>(
+      `/workers/tasks${toQuery(query)}`,
+    );
+    return res.items;
   }
 
   async workerTaskStats(): Promise<ApiResponse> {
