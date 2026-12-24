@@ -149,7 +149,7 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
       - name: Supply chain (licenses + advisories)
         run: |
-          cargo install --locked "cargo-deny@0.19.3"
+          cargo install --locked "cargo-deny@0.22.3"
           cargo deny --locked check
           # The default workspace graph omits optional features and the
           # standalone Node/Python/fuzz workspaces have independent lockfiles.

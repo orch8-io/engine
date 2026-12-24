@@ -108,8 +108,8 @@ pub(super) async fn apply(
             }
             InstanceChange::DeliverSignals(signal_ids) => {
                 for signal_id in signal_ids {
-                    sqlx::query(sqlx::AssertSqlSafe(sql("UPDATE signal_inbox SET delivered=1,delivered_at=?2 WHERE id=?1 AND delivered=0")))
-                        .bind(db_id(*signal_id)).bind(db_time(Utc::now())).execute(&mut *tx).await?;
+                    sqlx::query(sqlx::AssertSqlSafe(sql("UPDATE signal_inbox SET delivered=?3,delivered_at=?2 WHERE id=?1 AND delivered=?4")))
+                        .bind(db_id(*signal_id)).bind(db_time(Utc::now())).bind(true).bind(false).execute(&mut *tx).await?;
                 }
             }
             InstanceChange::CancelAwaits => {
