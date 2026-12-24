@@ -134,6 +134,10 @@ fn run(backend: &Backend) {
     drop(grpc_exec);
 
     // ---- 2: HTTP polling through the REST port (api_url) ----
+    // Queue the step before starting the poller so the fast transform cannot
+    // report completion while the scheduler is still parking the instance.
+    let second = cloud.create_instance(placed, &json!({"order": "R-2"}));
+    cloud.wait_state(second, "waiting", Duration::from_secs(30));
     let http_exec = ExecutorProcess::spawn("h1", &token.encode(), &env("http"), dir.path());
     let h1 = replica(&token, "h1");
     wait_until(
@@ -141,7 +145,6 @@ fn run(backend: &Backend) {
         Duration::from_secs(30),
         || registered(&cloud, &h1).then_some(()),
     );
-    let second = cloud.create_instance(placed, &json!({"order": "R-2"}));
     cloud.wait_state(second, "completed", Duration::from_secs(60));
     assert_eq!(ran_on(second), h1);
     drop(http_exec);

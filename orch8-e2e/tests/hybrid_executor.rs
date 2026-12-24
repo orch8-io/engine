@@ -649,6 +649,11 @@ fn run(backend: &Backend) {
 
     // ---- 6: SIGKILL → lease expiry → another executor finishes ----------
     drop(h1);
+    // Let the scheduler park the instance before the victim can claim it.
+    // The crash should interrupt the provider call, not initial dispatch.
+    api.set_gate(false);
+    let killed = create_tagged_instance(&cloud, slow, &json!({"order": "K-1"}), &["vpc"]);
+    cloud.wait_state(killed, "waiting", Duration::from_secs(30));
     let mut victim = ExecutorProcess::spawn(
         "k1",
         &encoded,
@@ -657,8 +662,6 @@ fn run(backend: &Backend) {
     );
     wait_registered(&cloud, &token, "k1");
     let victim_id = replica(&token, "k1");
-    api.set_gate(false);
-    let killed = create_tagged_instance(&cloud, slow, &json!({"order": "K-1"}), &["vpc"]);
     wait_until(
         "the victim to hold the task",
         Duration::from_secs(30),

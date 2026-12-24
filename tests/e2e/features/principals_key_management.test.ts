@@ -12,6 +12,7 @@
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   Orch8Client,
   ApiError,
@@ -221,13 +222,27 @@ describe("Principals — API key lifecycle & admin gating", () => {
     } as object);
   });
 
+  it("rejects a past expiration at key creation with 400", async () => {
+    await assert.rejects(
+      root.createApiKey({
+        tenant_id: `km-past-${uuid().slice(0, 8)}`,
+        expires_at: new Date(Date.now() - 60_000).toISOString(),
+      }),
+      { status: 400, message: /expires_at must be in the future/ },
+    );
+  });
+
   it("denies an expired key with 401", async () => {
     const tenantId = `km-expd-${uuid().slice(0, 8)}`;
+    const expiresAt = Date.now() + 3_000;
     const key = await root.createApiKey({
       tenant_id: tenantId,
-      expires_at: new Date(Date.now() - 60_000).toISOString(),
+      expires_at: new Date(expiresAt).toISOString(),
     });
-    await assert.rejects(scoped(key.secret).listSequences({}), {
+    const asKey = scoped(key.secret);
+    await asKey.listSequences({ tenant_id: tenantId });
+    await delay(expiresAt - Date.now() + 50);
+    await assert.rejects(asKey.listSequences({ tenant_id: tenantId }), {
       status: 401,
     } as object);
   });
