@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use moka::future::Cache;
 use serde_json::{Value, json};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use orch8_types::error::StepError;
 
@@ -772,6 +772,17 @@ async fn handle_fail(ctx: StepContext) -> Result<Value, StepError> {
 /// - `body` (string): Request body for POST/PUT.
 /// - `headers` (object): Extra HTTP headers.
 /// - `timeout_ms` (u64): Timeout in milliseconds. Defaults to 10000.
+/// - `parse_json_body` (bool): Parse the response body as JSON into `body` so
+///   downstream steps and conditions can address its fields. Defaults to false,
+///   which keeps `body` as raw text. See the response-shape note below.
+///
+/// Response: `{status, body}`. `body` is the response as text unless
+/// `parse_json_body` is set and the body is valid JSON, in which case `body` is
+/// the parsed value and `body_parsed` is `true`. When `parse_json_body` is set
+/// but the body is not JSON, `body` stays raw text and `body_parsed` is `false`
+/// — the step still succeeds, so a monitor polling an endpoint that occasionally
+/// answers with an HTML error page degrades instead of dying. `body_parsed` is
+/// absent unless parsing was requested, keeping the default shape unchanged.
 async fn handle_http_request(ctx: StepContext) -> Result<Value, StepError> {
     const MAX_RESPONSE_BYTES: usize = 10_485_760; // 10 MB
     let url = ctx
@@ -917,10 +928,41 @@ async fn handle_http_request(ctx: StepContext) -> Result<Value, StepError> {
         ));
     }
 
-    Ok(json!({
-        "status": status,
-        "body": response_body,
-    }))
+    // Opt-in structured body. Without it `body` stays text and field access
+    // like `outputs.fetch.body.price` silently resolves to null — path
+    // navigation over a `Value::String` yields null rather than parsing it.
+    let want_json = ctx
+        .params
+        .get("parse_json_body")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let parsed = want_json
+        .then(|| serde_json::from_str::<Value>(&response_body).ok())
+        .flatten();
+
+    Ok(match parsed {
+        Some(value) => json!({
+            "status": status,
+            "body": value,
+            "body_parsed": true,
+        }),
+        None if want_json => {
+            warn!(
+                url = %crate::outbound::redact_url(url),
+                status,
+                "http_request: parse_json_body is set but the response is not valid JSON — `body` stays raw text"
+            );
+            json!({
+                "status": status,
+                "body": response_body,
+                "body_parsed": false,
+            })
+        }
+        None => json!({
+            "status": status,
+            "body": response_body,
+        }),
+    })
 }
 
 /// Set a key-value pair in the instance's KV state store.
@@ -1279,6 +1321,80 @@ mod tests {
         };
         assert!(message.contains("unsupported method"));
         assert!(message.contains("frobnicate"));
+    }
+
+    /// Loopback server that answers every request with `body`. Seeded through
+    /// `mark_url_safe_for_test` by the caller rather than via env, which would
+    /// race the parallel test threads.
+    async fn start_body_server(body: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/probe", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                if socket.write_all(response.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn http_request_parse_json_body_structures_the_response() {
+        let (url, server) = start_body_server(r#"{"price":42.5,"symbol":"BTC"}"#).await;
+        mark_url_safe_for_test(&url).await;
+        let out = handle_http_request(
+            test_ctx(json!({"url": url, "parse_json_body": true})).await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["status"], 200);
+        assert_eq!(out["body_parsed"], true);
+        // Field access is the whole point: this is what `outputs.x.body.price`
+        // navigates, and what returns null while `body` is text.
+        assert_eq!(out["body"]["price"], json!(42.5));
+        assert_eq!(out["body"]["symbol"], "BTC");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_request_parse_json_body_degrades_on_non_json() {
+        let (url, server) = start_body_server("<html>502 from proxy</html>").await;
+        mark_url_safe_for_test(&url).await;
+        let out = handle_http_request(
+            test_ctx(json!({"url": url, "parse_json_body": true})).await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["body_parsed"], false);
+        assert_eq!(out["body"], "<html>502 from proxy</html>");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_request_body_stays_text_without_the_flag() {
+        let (url, server) = start_body_server(r#"{"price":42}"#).await;
+        mark_url_safe_for_test(&url).await;
+        let out = handle_http_request(test_ctx(json!({"url": url})).await)
+            .await
+            .unwrap();
+        assert_eq!(out["body"], r#"{"price":42}"#);
+        // The default output shape must not grow a key existing sequences
+        // were never written against.
+        assert!(out.get("body_parsed").is_none());
+        server.abort();
     }
 
     #[tokio::test]
