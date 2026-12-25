@@ -1799,11 +1799,11 @@ mod tests {
         ("worker_id" = Option<String>, Query, description = "Filter by claiming worker id"),
         ("queue_name" = Option<String>, Query, description = "Filter by queue name"),
         ("default_queue" = Option<bool>, Query, description = "Restrict to tasks without a named queue. Mutually exclusive with queue_name when true."),
-        ("limit" = u32, Query, description = "Max rows to return (≤ 1000)"),
-        ("offset" = u32, Query, description = "Skip N rows"),
+        ("limit" = Option<u32>, Query, description = "Max rows to return (≤ 1000)"),
+        ("offset" = Option<u64>, Query, description = "Skip N rows"),
     ),
     responses(
-        (status = 200, description = "Worker tasks", body = Vec<orch8_types::worker::WorkerTask>,
+        (status = 200, description = "Worker tasks", body = crate::Page<orch8_types::worker::WorkerTask>,
             headers(("x-orch8-worker-task-queue-filter" = String, description = "Set to default when the default queue filter was applied."))),
         (status = 400, description = "Invalid task filter")
     )
@@ -1831,7 +1831,7 @@ pub(crate) async fn list_tasks(
         instance_id: None,
     };
 
-    let limit = query.limit.min(1000);
+    let limit = query.limit.clamp(1, 1000);
     let pagination = Pagination {
         limit: limit.saturating_add(1),
         offset: query.offset,

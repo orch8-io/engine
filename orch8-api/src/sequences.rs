@@ -411,7 +411,7 @@ pub(crate) async fn delete_sequence(
         ("name" = String, Query, description = "Sequence name"),
     ),
     responses(
-        (status = 200, description = "All versions", body = Vec<SequenceDefinition>),
+        (status = 200, description = "Up to 500 live versions", body = Vec<SequenceDefinition>),
     )
 )]
 pub(crate) async fn list_sequence_versions(
@@ -449,7 +449,7 @@ pub(crate) struct ListSequencesQuery {
         ("offset" = Option<u32>, Query, description = "Pagination offset"),
     ),
     responses(
-        (status = 200, description = "All sequences (filtered/paginated)", body = Vec<SequenceDefinition>),
+        (status = 200, description = "All sequences (filtered/paginated)", body = crate::Page<SequenceDefinition>),
     )
 )]
 pub(crate) async fn list_sequences(
@@ -486,8 +486,10 @@ pub(crate) async fn list_sequences(
     Ok(Json(crate::PaginatedResponse::from_vec(sequences, limit)))
 }
 
-/// Return all sequences as a plain JSON array (no pagination wrapper).
-/// Used by mobile SDKs via `loadSequencesFromUrl`.
+/// First page for mobile clients. Use GET /sequences with offset for further pages.
+#[utoipa::path(get, path = "/sequences.json", tag = "sequences",
+    responses((status = 200, description = "Up to 1000 sequence definitions", body = crate::Page<SequenceDefinition>))
+)]
 pub(crate) async fn list_sequences_array(
     State(state): State<AppState>,
     tenant_ctx: crate::auth::OptionalTenant,
@@ -630,13 +632,21 @@ pub(crate) async fn migrate_instance(
 }
 
 /// Unpublish a sequence: mark all versions as deprecated and optionally delete.
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 pub(crate) struct UnpublishRequest {
     #[serde(default)]
     delete: bool,
     namespace: Option<String>,
 }
 
+#[utoipa::path(post, path = "/sequences/{name}/unpublish", tag = "sequences",
+    params(("name" = String, Path, description = "Sequence name")),
+    request_body = UnpublishRequest,
+    responses(
+        (status = 204, description = "Unpublished live versions in the requested namespace (default: default)"),
+        (status = 409, description = "Active instances prevent deletion")
+    )
+)]
 pub(crate) async fn unpublish_sequence(
     State(state): State<AppState>,
     tenant_ctx: crate::auth::OptionalTenant,

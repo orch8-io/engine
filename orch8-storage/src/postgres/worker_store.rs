@@ -1358,12 +1358,12 @@ impl crate::WorkerStore for PostgresStorage {
         ));
         apply_worker_task_filter(&mut qb, filter);
         if pagination.sort_ascending {
-            qb.push(" ORDER BY created_at ASC");
+            qb.push(" ORDER BY created_at ASC, id ASC");
         } else {
-            qb.push(" ORDER BY created_at DESC");
+            qb.push(" ORDER BY created_at DESC, id DESC");
         }
         qb.push(" LIMIT ")
-            .push_bind(i64::from(pagination.limit.min(1000)));
+            .push_bind(i64::from(pagination.limit.min(1001)));
         qb.push(" OFFSET ")
             .push_bind(i64::try_from(pagination.offset).unwrap_or(i64::MAX));
 

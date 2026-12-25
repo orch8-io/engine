@@ -5506,6 +5506,16 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
           }
         ],
         "responses": {
@@ -5592,6 +5602,16 @@
             "schema": {
               "type": "string",
               "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
             }
           }
         ],
@@ -6629,7 +6649,7 @@
         "tags": [
           "instances"
         ],
-        "operationId": "get_timeline",
+        "operationId": "get_runtime_timeline",
         "parameters": [
           {
             "name": "id",
@@ -8702,7 +8722,7 @@
         "tags": [
           "placement"
         ],
-        "operationId": "list_budgets",
+        "operationId": "list_rate_budgets",
         "parameters": [
           {
             "name": "tenant_id",
@@ -8822,7 +8842,7 @@
         "tags": [
           "placement"
         ],
-        "operationId": "delete_budget",
+        "operationId": "delete_rate_budget",
         "parameters": [
           {
             "name": "key",
@@ -9901,7 +9921,7 @@
         "tags": [
           "routing"
         ],
-        "operationId": "list_rules",
+        "operationId": "list_routing_rules",
         "parameters": [
           {
             "name": "tenant_id",
@@ -9942,7 +9962,7 @@
         "tags": [
           "routing"
         ],
-        "operationId": "create_rule",
+        "operationId": "create_routing_rule",
         "requestBody": {
           "content": {
             "application/json": {
@@ -9975,7 +9995,7 @@
         "tags": [
           "routing"
         ],
-        "operationId": "get_rule",
+        "operationId": "get_routing_rule",
         "parameters": [
           {
             "name": "id",
@@ -10008,7 +10028,7 @@
         "tags": [
           "routing"
         ],
-        "operationId": "delete_rule",
+        "operationId": "delete_routing_rule",
         "parameters": [
           {
             "name": "id",
@@ -10232,10 +10252,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/SequenceDefinition"
-                  }
+                  "$ref": "#/components/schemas/Page_SequenceDefinition"
                 }
               }
             }
@@ -10274,6 +10291,27 @@
           },
           "409": {
             "description": "Sequence already exists"
+          }
+        }
+      }
+    },
+    "/sequences.json": {
+      "get": {
+        "tags": [
+          "sequences"
+        ],
+        "summary": "First page for mobile clients. Use GET /sequences with offset for further pages.",
+        "operationId": "list_sequences_array",
+        "responses": {
+          "200": {
+            "description": "Up to 1000 sequence definitions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_SequenceDefinition"
+                }
+              }
+            }
           }
         }
       }
@@ -10583,7 +10621,7 @@
         ],
         "responses": {
           "200": {
-            "description": "All versions",
+            "description": "Up to 500 live versions",
             "content": {
               "application/json": {
                 "schema": {
@@ -10724,6 +10762,43 @@
           },
           "404": {
             "description": "Sequence not found"
+          }
+        }
+      }
+    },
+    "/sequences/{name}/unpublish": {
+      "post": {
+        "tags": [
+          "sequences"
+        ],
+        "operationId": "unpublish_sequence",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Sequence name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnpublishRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Unpublished live versions in the requested namespace (default: default)"
+          },
+          "409": {
+            "description": "Active instances prevent deletion"
           }
         }
       }
@@ -12491,7 +12566,7 @@
         "tags": [
           "workers"
         ],
-        "operationId": "read",
+        "operationId": "read_worker_identity",
         "requestBody": {
           "content": {
             "application/json": {
@@ -12584,7 +12659,7 @@
             "name": "limit",
             "in": "query",
             "description": "Max rows to return (≤ 1000)",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "integer",
               "format": "int32",
@@ -12595,10 +12670,10 @@
             "name": "offset",
             "in": "query",
             "description": "Skip N rows",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "integer",
-              "format": "int32",
+              "format": "int64",
               "minimum": 0
             }
           }
@@ -12617,10 +12692,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/WorkerTask"
-                  }
+                  "$ref": "#/components/schemas/Page_WorkerTask"
                 }
               }
             }
@@ -12906,7 +12978,7 @@
         "tags": [
           "workers"
         ],
-        "operationId": "read",
+        "operationId": "read_worker_task_definition",
         "parameters": [
           {
             "name": "id",
@@ -13040,7 +13112,7 @@
         "tags": [
           "workers"
         ],
-        "operationId": "read",
+        "operationId": "read_worker_task_input",
         "parameters": [
           {
             "name": "id",
@@ -21723,7 +21795,12 @@
           "state_changed",
           "output_saved",
           "output_removed",
-          "resumed"
+          "resumed",
+          "deadline_registered",
+          "compensation_dispatched",
+          "terminal_policy_settled",
+          "terminal_reached",
+          "signal_delivered"
         ]
       },
       "InstanceExplanation": {
@@ -23145,6 +23222,359 @@
           "completed",
           "compensating"
         ]
+      },
+      "Page_SequenceDefinition": {
+        "type": "object",
+        "description": "Canonical cursor-capable response envelope for list endpoints.",
+        "required": [
+          "items",
+          "has_more"
+        ],
+        "properties": {
+          "has_more": {
+            "type": "boolean"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "tenant_id",
+                "namespace",
+                "name",
+                "version",
+                "blocks",
+                "created_at"
+              ],
+              "properties": {
+                "$schema": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Editor-facing JSON Schema link. It is metadata and does not affect execution."
+                },
+                "blocks": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BlockDefinition"
+                  }
+                },
+                "created_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "deprecated": {
+                  "type": "boolean",
+                  "description": "If true, this version is deprecated. New instances should use a newer version.\nRunning instances bound to this version continue unaffected."
+                },
+                "embed": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/SequenceEmbed",
+                      "description": "Embedding opt-ins (which step outputs embedded viewers may see)."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "$ref": "#/components/schemas/SequenceId"
+                },
+                "input_schema": {
+                  "description": "Optional JSON Schema validated against `context.data` at instance\ncreate. When present, a create whose data fails validation is\nrejected (HTTP 422) before the instance is persisted. Doubles as the\ncontract the dashboard renders an input form from."
+                },
+                "interceptors": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/InterceptorDef",
+                      "description": "Lifecycle interceptors (before/after step, on-signal, on-complete, on-failure)."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "namespace": {
+                  "$ref": "#/components/schemas/Namespace"
+                },
+                "on_cancel": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "$ref": "#/components/schemas/BlockDefinition"
+                  },
+                  "description": "Best-effort cleanup blocks run when the instance reaches terminal\n`Cancelled`. Same semantics as `on_failure`."
+                },
+                "on_failure": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "$ref": "#/components/schemas/BlockDefinition"
+                  },
+                  "description": "Best-effort cleanup blocks run when the instance reaches terminal\n`Failed`. Each top-level step block is dispatched once; errors are\nswallowed (the instance is already failing). Use to release resources,\nsend a death notification, etc. — so a failed run doesn't \"just die\"."
+                },
+                "placement": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Placement",
+                      "description": "Sequence-level placement default (region, labels, residency,\naffinity, priority lane) applied to every worker-dispatched step;\nsee `docs/PLACEMENT.md`."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "schema_version": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "sla": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/SlaPolicy",
+                      "description": "Alert-only SLA policy. When set, an instance exceeding `max_runtime`\n(or a step exceeding `max_step_runtime`) emits an `instance.sla_breached`\nwebhook and increments `orch8_sla_breached_total` — the instance is NOT\nfailed or paused."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "status": {
+                  "$ref": "#/components/schemas/SequenceStatus"
+                },
+                "sub_tenant": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Owning sub-tenant (embedded builder); `None` = tenant-level."
+                },
+                "tenant_id": {
+                  "$ref": "#/components/schemas/TenantId"
+                },
+                "version": {
+                  "type": "integer",
+                  "format": "int32"
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Page_WorkerTask": {
+        "type": "object",
+        "description": "Canonical cursor-capable response envelope for list endpoints.",
+        "required": [
+          "items",
+          "has_more"
+        ],
+        "properties": {
+          "has_more": {
+            "type": "boolean"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "A task dispatched to an external worker for execution.",
+              "required": [
+                "id",
+                "instance_id",
+                "block_id",
+                "handler_name",
+                "params",
+                "context",
+                "attempt",
+                "state",
+                "created_at"
+              ],
+              "properties": {
+                "attempt": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "block_id": {
+                  "$ref": "#/components/schemas/BlockId"
+                },
+                "carries_credentials": {
+                  "type": "boolean",
+                  "description": "The step's params referenced `credentials://` material. Such a task is\nnever claimable by a `browser` runtime."
+                },
+                "checkpoint_seq": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "Monotonic compare-and-swap version for `resume_checkpoint`.",
+                  "minimum": 0
+                },
+                "claim_epoch": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "Monotonic ownership generation. Every successful claim increments this\nvalue. Workers must echo it on every lease mutation so a process from an\nolder claim cannot act after the task has been reclaimed, even when the\nsame stable `worker_id` is reused.",
+                  "minimum": 0
+                },
+                "claimed_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "claimed_runtime_kind": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/RuntimeKind",
+                      "description": "Runtime kind of the current claimant (from its capability\nadvertisement), recorded for lease sizing, output bounds, and\nprovenance. `None` for legacy capability-less claims."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "completed_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "context": {
+                  "description": "Serialized `ExecutionContext` — kept as raw JSON to avoid coupling workers to Rust types."
+                },
+                "continuity_epoch": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64",
+                  "description": "Continuity ownership epoch of the instance when the task was\ndispatched. Lease mutations are fenced on it: a task dispatched under\nan older owner cannot complete after a handoff. `None` = the instance\nwas not enrolled in continuity at dispatch.",
+                  "minimum": 0
+                },
+                "created_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "effect_id": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/EffectId",
+                      "description": "Deterministic idempotency key of this attempt's effect receipt, fixed\nat dispatch. Nodes pass it to handlers and downstream APIs as an\nidempotency key; the server settles the receipt by this stored id\n(never a recomputed one, which would miss after an ownership handoff)."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "error_message": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "error_retryable": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "handler_name": {
+                  "type": "string"
+                },
+                "heartbeat_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "heartbeat_timeout_secs": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int32",
+                  "description": "Workflow heartbeat interval, measured from the claim or latest successful renewal.",
+                  "minimum": 0
+                },
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "instance_id": {
+                  "$ref": "#/components/schemas/InstanceId"
+                },
+                "lease_secs": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int32",
+                  "description": "Lease (seconds between heartbeats) for the current claim, chosen from\nthe claimant's runtime kind. `None` = the server-wide default.",
+                  "minimum": 0
+                },
+                "output": {},
+                "params": {},
+                "queue_name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Named task queue for routing to dedicated worker pools."
+                },
+                "requirements": {
+                  "$ref": "#/components/schemas/CapsuleRequirements",
+                  "description": "Capability, locality, and trust facts a runtime must satisfy before it\ncan atomically claim this task."
+                },
+                "resume_checkpoint": {
+                  "description": "Latest durable progress snapshot supplied by the activity worker.\nA replacement worker receives this value when it claims the task."
+                },
+                "state": {
+                  "$ref": "#/components/schemas/WorkerTaskState"
+                },
+                "timeout_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64"
+                },
+                "wait_for_callback": {
+                  "type": "boolean",
+                  "description": "Success is accepted only through the exact issued callback token."
+                },
+                "worker_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "ParallelDef": {
         "type": "object",
@@ -29183,6 +29613,21 @@
           "fail",
           "empty_success"
         ]
+      },
+      "UnpublishRequest": {
+        "type": "object",
+        "description": "Unpublish a sequence: mark all versions as deprecated and optionally delete.",
+        "properties": {
+          "delete": {
+            "type": "boolean"
+          },
+          "namespace": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "UpdateContextRequest": {
         "type": "object",

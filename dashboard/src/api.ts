@@ -138,11 +138,14 @@ export interface ListTasksParams {
   offset?: string;
 }
 
-export function listWorkerTasks(
+export async function listWorkerTasks(
   params?: ListTasksParams,
   signal?: AbortSignal,
 ): Promise<WorkerTask[]> {
-  return request("/workers/tasks", params as Record<string, string | undefined>, signal);
+  const raw = await request<WorkerTask[] | { items: WorkerTask[] }>(
+    "/workers/tasks", params as Record<string, string | undefined>, signal,
+  );
+  return Array.isArray(raw) ? raw : raw.items;
 }
 
 /**
@@ -1911,37 +1914,35 @@ export function batchCreateInstances(
 
 // ─── Bulk State / Reschedule ────────────────────────────────────────────────
 
+export interface BulkFilter {
+  tenant_id?: string;
+  namespace?: string;
+  sequence_id?: string;
+  states?: string[];
+  metadata?: Record<string, string>;
+}
+
 export interface BulkStateRequest {
-  filter: {
-    tenant_id?: string;
-    namespace?: string;
-    states?: string[];
-  };
+  filter: BulkFilter;
   state: string;
-  dry_run?: boolean;
+}
+
+export interface BulkRescheduleRequest {
+  filter: BulkFilter & { states?: ("scheduled" | "running" | "paused" | "waiting")[] };
+  offset_secs: number;
 }
 
 export function bulkUpdateState(
   body: BulkStateRequest,
   signal?: AbortSignal,
-): Promise<BatchActionResult> {
+): Promise<{ count: number }> {
   return mutate("/instances/bulk/state", "PATCH", body, undefined, signal);
-}
-
-export interface BulkRescheduleRequest {
-  filter: {
-    tenant_id?: string;
-    namespace?: string;
-    states?: string[];
-  };
-  next_fire_at: string;
-  dry_run?: boolean;
 }
 
 export function bulkReschedule(
   body: BulkRescheduleRequest,
   signal?: AbortSignal,
-): Promise<BatchActionResult> {
+): Promise<{ count: number }> {
   return mutate("/instances/bulk/reschedule", "PATCH", body, undefined, signal);
 }
 

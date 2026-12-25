@@ -69,7 +69,7 @@ impl TimelineEvent {
     }
 }
 
-#[utoipa::path(get, path = "/instances/{id}/runtime-timeline", tag = "instances",
+#[utoipa::path(get, path = "/instances/{id}/runtime-timeline", operation_id = "get_runtime_timeline", tag = "instances",
     params(("id" = Uuid, Path, description = "Physical instance UUID")),
     responses((status = 200, description = "Allowlisted worker and runtime events suitable for export", body = RuntimeTimeline))
 )]

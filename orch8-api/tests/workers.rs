@@ -182,6 +182,7 @@ async fn list_tasks_filters_the_default_queue_before_paging() {
         );
         let page: serde_json::Value = response.json().await.unwrap();
         let tasks = page["items"].as_array().expect("paginated items");
+        assert_eq!(page["has_more"], offset == 0);
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0]["id"], expected.to_string());
         assert!(tasks[0].get("queue_name").is_none());

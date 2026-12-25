@@ -106,3 +106,27 @@ backend_test!(
         assert!(tasks[0].queue_name.is_none());
     }
 );
+
+backend_test!(
+    async fn worker_task_max_page_keeps_lookahead_and_breaks_timestamp_ties(b) {
+        let seq = SequenceBuilder::new("t").step("s", "noop").build();
+        b.storage.create_sequence(&seq).await.unwrap();
+        let inst = InstanceBuilder::for_sequence(&seq).build();
+        b.storage.create_instance(&inst).await.unwrap();
+        let now = Utc::now();
+        for n in 0..1001 {
+            let mut t = task(inst.id, n, "h", WorkerTaskState::Pending, 0);
+            t.created_at = now;
+            b.storage.create_worker_task(&t).await.unwrap();
+        }
+        let filter = WorkerTaskFilter { instance_id: Some(inst.id), ..Default::default() };
+        let mut pagination = Pagination { limit: 1001, offset: 0, sort_ascending: false };
+        let rows = b.storage.list_worker_tasks(&filter, &pagination).await.unwrap();
+        assert_eq!(rows.len(), 1001);
+        assert!(rows.windows(2).all(|pair| pair[0].id > pair[1].id));
+        pagination.offset = 1000;
+        let last = b.storage.list_worker_tasks(&filter, &pagination).await.unwrap();
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].id, rows[1000].id);
+    }
+);

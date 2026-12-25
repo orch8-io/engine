@@ -27,7 +27,7 @@ export interface Orch8Config {
   sdkVersion?: string;
   /** Skip ticks while process RSS exceeds this many bytes (0 = unlimited). */
   memoryBudgetBytes?: number;
-  /** Endpoint returning a JSON array of sequences for `loadSequencesFromUrl`. */
+  /** Endpoint returning a sequence array or complete page (has_more=false) for `loadSequencesFromUrl`. */
   sequencesUrl?: string;
   /** Server sync endpoint (`…/api/v1/mobile/sync`). Required for `registerNode`. */
   syncUrl?: string;

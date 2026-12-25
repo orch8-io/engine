@@ -110,7 +110,7 @@ pub(crate) struct RateBudgetRequest {
     refill_per_sec: f64,
 }
 
-#[utoipa::path(get, path = "/rate-budgets", tag = "placement",
+#[utoipa::path(get, path = "/rate-budgets", operation_id = "list_rate_budgets", tag = "placement",
     params(("tenant_id" = Option<String>, Query, description = "Tenant (root key only)")),
     responses((status = 200, description = "The tenant's rate budgets", body = RateBudgetList))
 )]
@@ -261,7 +261,7 @@ pub(crate) async fn put_budget(
     Ok(Json(stored))
 }
 
-#[utoipa::path(delete, path = "/rate-budgets/{key}", tag = "placement",
+#[utoipa::path(delete, path = "/rate-budgets/{key}", operation_id = "delete_rate_budget", tag = "placement",
     params(
         ("key" = String, Path, description = "Budget key"),
         ("tenant_id" = Option<String>, Query, description = "Tenant (root key only)"),

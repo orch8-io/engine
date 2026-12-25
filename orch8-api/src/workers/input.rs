@@ -10,7 +10,7 @@ use axum::{
 use orch8_types::{delegation_definition::input::DelegationInputEnvelope, worker::WorkerClaim};
 use uuid::Uuid;
 
-#[utoipa::path(get,path="/workers/tasks/{id}/input",tag="workers",
+#[utoipa::path(get,path="/workers/tasks/{id}/input",tag="workers",operation_id="read_worker_task_input",
     params(("id"=Uuid,Path),("worker_id"=String,Query),("claim_epoch"=u64,Query)),
     responses((status=200,description="Exact-byte input bound to the current claim and publication request",body=DelegationInputEnvelope),
         (status=403,description="Different or unattributed reporter"),(status=409,description="Stale claim, owner, or unavailable historical snapshot")))]

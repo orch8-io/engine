@@ -481,6 +481,8 @@ pub trait WorkerStore: Send + Sync + 'static {
     ) -> Result<Vec<WorkerTask>, StorageError>;
 
     /// List worker tasks with optional filtering and pagination.
+    /// Allow one lookahead row beyond the public 1000-task page size.
+    /// Break timestamp ties by ID so offsets are stable for a fixed dataset.
     async fn list_worker_tasks(
         &self,
         filter: &orch8_types::worker_filter::WorkerTaskFilter,

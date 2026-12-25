@@ -30,7 +30,7 @@ class Orch8Config {
   /// Skip ticks while process RSS exceeds this many bytes (0 = unlimited).
   final int memoryBudgetBytes;
 
-  /// Endpoint returning a JSON array of sequences for [Orch8.loadSequencesFromUrl].
+  /// Endpoint returning a sequence array or complete page (has_more=false) for [Orch8.loadSequencesFromUrl].
   final String sequencesUrl;
 
   /// Server sync endpoint (`…/api/v1/mobile/sync`). Required for [Orch8.registerNode].

@@ -49,7 +49,7 @@ pub(crate) struct ListRoutingQuery {
     handler_name: Option<String>,
 }
 
-#[utoipa::path(post, path = "/routing-rules", tag = "routing",
+#[utoipa::path(post, path = "/routing-rules", operation_id = "create_routing_rule", tag = "routing",
     request_body = CreateRoutingRuleRequest,
     responses(
         (status = 201, description = "Rule created", body = QueueRoutingRule),
@@ -88,7 +88,7 @@ pub(crate) async fn create_rule(
     Ok((StatusCode::CREATED, Json(rule)))
 }
 
-#[utoipa::path(get, path = "/routing-rules", tag = "routing",
+#[utoipa::path(get, path = "/routing-rules", operation_id = "list_routing_rules", tag = "routing",
     params(
         ("tenant_id" = Option<String>, Query, description = "Filter by tenant"),
         ("handler_name" = Option<String>, Query, description = "Filter by handler"),
@@ -109,7 +109,7 @@ pub(crate) async fn list_rules(
     Ok(Json(rules))
 }
 
-#[utoipa::path(get, path = "/routing-rules/{id}", tag = "routing",
+#[utoipa::path(get, path = "/routing-rules/{id}", operation_id = "get_routing_rule", tag = "routing",
     params(("id" = Uuid, Path, description = "Rule id")),
     responses(
         (status = 200, description = "Rule", body = QueueRoutingRule),
@@ -135,7 +135,7 @@ pub(crate) async fn get_rule(
     Ok(Json(rule))
 }
 
-#[utoipa::path(delete, path = "/routing-rules/{id}", tag = "routing",
+#[utoipa::path(delete, path = "/routing-rules/{id}", operation_id = "delete_routing_rule", tag = "routing",
     params(("id" = Uuid, Path, description = "Rule id")),
     responses((status = 204, description = "Deleted"), (status = 404, description = "Not found"))
 )]

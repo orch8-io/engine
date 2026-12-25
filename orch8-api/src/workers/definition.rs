@@ -22,7 +22,7 @@ pub(crate) struct DefinitionQuery {
     pub(super) claim_epoch: u64,
 }
 
-#[utoipa::path(get,path="/workers/tasks/{id}/definition",tag="workers",
+#[utoipa::path(get,path="/workers/tasks/{id}/definition",tag="workers",operation_id="read_worker_task_definition",
     params(("id"=Uuid,Path),("worker_id"=String,Query),("claim_epoch"=u64,Query)),
     responses((status=200,description="Exact-byte frozen definition bundle bound to the current claim",body=DefinitionWireEnvelope),
         (status=403,description="Different or unattributed reporter"),(status=409,description="Stale claim, owner, or unavailable historical snapshot")))]

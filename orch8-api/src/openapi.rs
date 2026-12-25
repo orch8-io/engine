@@ -551,6 +551,8 @@ impl Modify for EmbedSecurity {
         crate::sequences::deprecate_sequence,
         crate::sequences::list_sequence_versions,
         crate::sequences::list_sequences,
+        crate::sequences::list_sequences_array,
+        crate::sequences::unpublish_sequence,
         crate::sequences::migrate_instance,
         // Preflight
         crate::preflight::preflight_draft,

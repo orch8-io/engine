@@ -1350,12 +1350,12 @@ impl crate::WorkerStore for SqliteStorage {
             qb.push_bind(instance_id.into_uuid().to_string());
         }
         if pagination.sort_ascending {
-            qb.push(" ORDER BY created_at ASC");
+            qb.push(" ORDER BY created_at ASC, id ASC");
         } else {
-            qb.push(" ORDER BY created_at DESC");
+            qb.push(" ORDER BY created_at DESC, id DESC");
         }
 
-        let limit = i64::from(pagination.limit.min(1000));
+        let limit = i64::from(pagination.limit.min(1001));
         let offset = i64::try_from(pagination.offset).unwrap_or(i64::MAX);
 
         qb.push(" LIMIT ");

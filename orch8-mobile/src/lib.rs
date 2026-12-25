@@ -432,10 +432,28 @@ struct WakeEnvelope {
 const MAX_SEQUENCES_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 
 fn parse_sequence_batch(body: &[u8]) -> Result<Vec<(usize, SequenceDefinition)>, MobileError> {
-    let raw_sequences: Vec<&serde_json::value::RawValue> =
-        serde_json::from_slice(body).map_err(|error| MobileError::InvalidInput {
-            detail: format!("parse sequences JSON: {error}"),
-        })?;
+    #[derive(serde::Deserialize)]
+    struct SequencePage<'a> {
+        #[serde(borrow)]
+        items: Vec<&'a serde_json::value::RawValue>,
+        has_more: bool,
+    }
+
+    let invalid = |error: serde_json::Error| MobileError::InvalidInput {
+        detail: format!("parse sequences JSON: {error}"),
+    };
+    let raw_sequences = if body.trim_ascii_start().starts_with(b"{") {
+        let page: SequencePage<'_> = serde_json::from_slice(body).map_err(invalid)?;
+        if page.has_more {
+            return Err(MobileError::InvalidInput {
+                detail: "incomplete sequence page: supply a complete batch or use signed sync"
+                    .into(),
+            });
+        }
+        page.items
+    } else {
+        serde_json::from_slice(body).map_err(invalid)?
+    };
     let mut sequences = Vec::with_capacity(raw_sequences.len());
     for raw in raw_sequences {
         let sequence =
@@ -1099,7 +1117,7 @@ impl MobileEngine {
     }
 
     /// Fetch and load sequences from a remote URL. The endpoint must return a
-    /// JSON array of sequence definition objects. Uses the URL from
+    /// JSON array or a complete page (`items` and `has_more: false`). Uses the URL from
     /// `config.sequences_url` if `url` is empty.
     ///
     /// The array is **unsigned**, so this is a development path: it is refused
@@ -2112,6 +2130,12 @@ mod tests {
 
         let parsed = parse_sequence_batch(body.as_bytes()).unwrap();
 
+        let page = format!(r#"{{"items":{body},"has_more":false}}"#);
+        let paged = parse_sequence_batch(page.as_bytes()).unwrap();
+        assert_eq!(paged.len(), 2);
+        assert_eq!(paged[0].0, first.len());
+        assert_eq!(paged[1].1.name, "two");
+        assert!(parse_sequence_batch(br#"{"items":[],"has_more":true}"#).is_err());
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].0, first.len());
         assert_eq!(parsed[0].1.name, "one");

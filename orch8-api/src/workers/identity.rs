@@ -5,7 +5,7 @@ use orch8_types::{
     continuity::RuntimeKind,
     worker_identity::{WorkerIdentityRequest, WorkerIdentityResponse},
 };
-#[utoipa::path(post,path="/workers/identity",tag="workers",request_body=WorkerIdentityRequest,
+#[utoipa::path(post,path="/workers/identity",tag="workers",operation_id="read_worker_identity",request_body=WorkerIdentityRequest,
     responses((status=200,description="Fresh authenticated mobile runtime identity; not an execution grant",body=WorkerIdentityResponse),(status=403,description="A live device session is required")))]
 pub(crate) async fn read(
     binding: OptionalBinding,
