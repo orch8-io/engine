@@ -238,7 +238,8 @@ jobs:
   test:
     name: Unit Tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Cold builds can take 27 minutes before the backend matrix starts.
+    timeout-minutes: 90
     services:
       postgres:
         image: postgres:16
