@@ -1460,7 +1460,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_load_sequence_from_json() and 0xFFFF) != 18537) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_load_sequences_from_url() and 0xFFFF) != 33965) {
+    if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_load_sequences_from_url() and 0xFFFF) != 4777) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orch8_mobile_checksum_method_mobileengine_loaded_sequences() and 0xFFFF) != 30285) {
@@ -4858,7 +4858,7 @@ public interface MobileEngineInterface {
 
     /**
      * Fetch and load sequences from a remote URL. The endpoint must return a
-     * JSON array of sequence definition objects. Uses the URL from
+     * JSON array or a complete page (`items` and `has_more: false`). Uses the URL from
      * `config.sequences_url` if `url` is empty.
      *
      * The array is **unsigned**, so this is a development path: it is refused
@@ -5553,7 +5553,7 @@ open class MobileEngine: Disposable, AutoCloseable, MobileEngineInterface
 
     /**
      * Fetch and load sequences from a remote URL. The endpoint must return a
-     * JSON array of sequence definition objects. Uses the URL from
+     * JSON array or a complete page (`items` and `has_more: false`). Uses the URL from
      * `config.sequences_url` if `url` is empty.
      *
      * The array is **unsigned**, so this is a development path: it is refused
@@ -8142,8 +8142,8 @@ data class MobileEngineConfig (
     ,
     /**
      * URL to fetch sequence definitions from. The endpoint must return a JSON
-     * array of sequence objects. If empty, no remote loading is performed.
-     * The array is unsigned: `load_sequences_from_url` is refused while
+     * array or a complete page (`items`, `has_more: false`).
+     * The batch is unsigned: `load_sequences_from_url` is refused while
      * `root_public_key` is set (use signed `sync` instead).
      * Example: `https://api.orch8.io/api/mobile/apps/{id}/sequences`
      */

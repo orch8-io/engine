@@ -2386,7 +2386,7 @@ public protocol MobileEngineProtocol: AnyObject, Sendable {
 
     /**
      * Fetch and load sequences from a remote URL. The endpoint must return a
-     * JSON array of sequence definition objects. Uses the URL from
+     * JSON array or a complete page (`items` and `has_more: false`). Uses the URL from
      * `config.sequences_url` if `url` is empty.
      *
      * The array is **unsigned**, so this is a development path: it is refused
@@ -2932,7 +2932,7 @@ open func loadSequenceFromJson(json: String)throws   {try rustCallWithError(FfiC
 
     /**
      * Fetch and load sequences from a remote URL. The endpoint must return a
-     * JSON array of sequence definition objects. Uses the URL from
+     * JSON array or a complete page (`items` and `has_more: false`). Uses the URL from
      * `config.sequences_url` if `url` is empty.
      *
      * The array is **unsigned**, so this is a development path: it is refused
@@ -5478,8 +5478,8 @@ public struct MobileEngineConfig: Equatable, Hashable {
     public let memoryBudgetBytes: UInt64
     /**
      * URL to fetch sequence definitions from. The endpoint must return a JSON
-     * array of sequence objects. If empty, no remote loading is performed.
-     * The array is unsigned: `load_sequences_from_url` is refused while
+     * array or a complete page (`items`, `has_more: false`).
+     * The batch is unsigned: `load_sequences_from_url` is refused while
      * `root_public_key` is set (use signed `sync` instead).
      * Example: `https://api.orch8.io/api/mobile/apps/{id}/sequences`
      */
@@ -5556,8 +5556,8 @@ public struct MobileEngineConfig: Equatable, Hashable {
          */memoryBudgetBytes: UInt64,
         /**
          * URL to fetch sequence definitions from. The endpoint must return a JSON
-         * array of sequence objects. If empty, no remote loading is performed.
-         * The array is unsigned: `load_sequences_from_url` is refused while
+         * array or a complete page (`items`, `has_more: false`).
+         * The batch is unsigned: `load_sequences_from_url` is refused while
          * `root_public_key` is set (use signed `sync` instead).
          * Example: `https://api.orch8.io/api/mobile/apps/{id}/sequences`
          */sequencesUrl: String,
@@ -7746,7 +7746,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orch8_mobile_checksum_method_mobileengine_load_sequence_from_json() != 18537) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_orch8_mobile_checksum_method_mobileengine_load_sequences_from_url() != 33965) {
+    if (uniffi_orch8_mobile_checksum_method_mobileengine_load_sequences_from_url() != 4777) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orch8_mobile_checksum_method_mobileengine_loaded_sequences() != 30285) {
