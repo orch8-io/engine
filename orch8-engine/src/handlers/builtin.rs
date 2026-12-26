@@ -1355,11 +1355,9 @@ mod tests {
     async fn http_request_parse_json_body_structures_the_response() {
         let (url, server) = start_body_server(r#"{"price":42.5,"symbol":"BTC"}"#).await;
         mark_url_safe_for_test(&url).await;
-        let out = handle_http_request(
-            test_ctx(json!({"url": url, "parse_json_body": true})).await,
-        )
-        .await
-        .unwrap();
+        let out = handle_http_request(test_ctx(json!({"url": url, "parse_json_body": true})).await)
+            .await
+            .unwrap();
         assert_eq!(out["status"], 200);
         assert_eq!(out["body_parsed"], true);
         // Field access is the whole point: this is what `outputs.x.body.price`
@@ -1373,11 +1371,9 @@ mod tests {
     async fn http_request_parse_json_body_degrades_on_non_json() {
         let (url, server) = start_body_server("<html>502 from proxy</html>").await;
         mark_url_safe_for_test(&url).await;
-        let out = handle_http_request(
-            test_ctx(json!({"url": url, "parse_json_body": true})).await,
-        )
-        .await
-        .unwrap();
+        let out = handle_http_request(test_ctx(json!({"url": url, "parse_json_body": true})).await)
+            .await
+            .unwrap();
         assert_eq!(out["body_parsed"], false);
         assert_eq!(out["body"], "<html>502 from proxy</html>");
         server.abort();
