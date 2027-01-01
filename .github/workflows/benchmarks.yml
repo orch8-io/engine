@@ -26,7 +26,7 @@ jobs:
       - name: Run engine and storage benchmarks
         run: cargo bench --locked -p orch8-engine -p orch8-storage -- --output-format bencher | tee bench-output.txt
       - name: Track benchmark results
-        uses: benchmark-action/github-action-benchmark@d48d326b4ca9ba73ca0cd0d59f108f9e02a381c7 # v1.20.4
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           tool: cargo
           output-file-path: bench-output.txt
